@@ -340,7 +340,7 @@ func (s *coreService) broadcastSnapshot() {
 func (s *coreService) broadcast(snap protocol.PlayerSnapshot) {
 	s.subMu.Lock()
 	defer s.subMu.Unlock()
-	for ch := range s.subMu {
+	for ch := range s.subscribers {
 		select {
 		case ch <- snap:
 		default:
