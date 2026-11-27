@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/buger/jsonparser"
 	"github.com/go-musicfox/netease-music/service"
@@ -84,8 +85,21 @@ func (c *Client) CheckQRLogin(unikey string) (protocol.QRCheckResponse, error) {
 		if c.jar != nil {
 			c.jar.SaveNow()
 		}
-		if prof, err := c.AccountInfo(); err == nil {
-			res.Profile = prof
+		var accErr error
+		for attempt := 0; attempt < 3; attempt++ {
+			prof, err := c.AccountInfo()
+			if err == nil && prof != nil {
+				res.Profile = prof
+				accErr = nil
+				break
+			}
+			accErr = err
+			if attempt < 2 {
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		if res.Profile == nil && accErr != nil {
+			res.Message = accErr.Error()
 		}
 	}
 	return res, nil
@@ -147,6 +161,18 @@ func (c *Client) IsLiked(id int64) bool {
 	c.likeMu.RLock()
 	defer c.likeMu.RUnlock()
 	return c.likedID[id]
+}
+
+func (c *Client) LikedIDs() []int64 {
+	c.likeMu.RLock()
+	defer c.likeMu.RUnlock()
+	ids := make([]int64, 0, len(c.likedID))
+	for id, liked := range c.likedID {
+		if liked {
+			ids = append(ids, id)
+		}
+	}
+	return ids
 }
 
 func (c *Client) SetLike(id int64, like bool) error {

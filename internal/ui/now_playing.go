@@ -21,8 +21,8 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 )
 
-func (a *App) layoutNowPlaying(gtx layout.Context) layout.Dimensions {
-	snap := a.snap
+func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimensions {
+	snap := v.snap
 	now := gtx.Now
 	dt := now.Sub(a.lastAnimTime).Seconds()
 	if dt <= 0 || dt > 0.1 {
@@ -48,21 +48,6 @@ func (a *App) layoutNowPlaying(gtx layout.Context) layout.Dimensions {
 		coverOp, pal, coverReady = a.covers.Get(snap.Current.PicURL, 500)
 	}
 
-	// Auto-follow active lyric line unless user manually scrolled within last 4 seconds.
-	if snap.ActiveLine >= 0 && snap.ActiveLine != a.lastLyricLine {
-		a.lastLyricLine = snap.ActiveLine
-		if now.Sub(a.manualScrollAt) > 4*time.Second {
-			target := snap.ActiveLine - 2
-			if target < 0 {
-				target = 0
-			}
-			a.lyricList.List.ScrollTo(target)
-		}
-	}
-	if a.lyricList.List.Dragging() {
-		a.manualScrollAt = now
-	}
-
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			bgOp := a.covers.RenderFluidBackground(pal, a.fluidPhase)
@@ -80,11 +65,11 @@ func (a *App) layoutNowPlaying(gtx layout.Context) layout.Dimensions {
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Flexed(0.43, func(gtx layout.Context) layout.Dimensions {
-								return a.layoutNowPlayingLeft(gtx, snap, coverOp, coverReady)
+								return a.layoutNowPlayingLeft(gtx, v, coverOp, coverReady)
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(28)}.Layout),
 							layout.Flexed(0.57, func(gtx layout.Context) layout.Dimensions {
-								return a.layoutNowPlayingLyrics(gtx, snap)
+								return a.layoutNowPlayingLyrics(gtx, snap, now)
 							}),
 						)
 					}),
@@ -125,7 +110,8 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, snap protocol.PlayerSna
 	)
 }
 
-func (a *App) layoutNowPlayingLeft(gtx layout.Context, snap protocol.PlayerSnapshot, coverOp paint.ImageOp, coverReady bool) layout.Dimensions {
+func (a *App) layoutNowPlayingLeft(gtx layout.Context, v frameView, coverOp paint.ImageOp, coverReady bool) layout.Dimensions {
+	snap := v.snap
 	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			maxCover := gtx.Dp(unit.Dp(310))
@@ -239,6 +225,7 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, snap protocol.PlayerSnaps
 					}
 					return a.btnNpPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						sz := image.Pt(gtx.Dp(unit.Dp(54)), gtx.Dp(unit.Dp(54)))
+						gtx.Constraints = layout.Exact(sz)
 						c := color.NRGBA{R: 255, G: 255, B: 255, A: 240}
 						if a.btnNpPlay.Hovered() {
 							c = colAccent
@@ -258,15 +245,17 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, snap protocol.PlayerSnaps
 					})
 				}),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.layoutVolumeSlider(gtx, 95)
+					return a.layoutVolumeSlider(gtx, v, 95)
 				}),
 			)
 		}),
 	)
 }
 
-func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSnapshot) layout.Dimensions {
+func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSnapshot, now time.Time) layout.Dimensions {
 	if len(snap.Lyrics) == 0 {
+		a.lastLyricCount = 0
+		a.lastLyricLine = -1
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(a.th, unit.Sp(18), "暂无滚动歌词")
 			lbl.Color = color.NRGBA{R: 255, G: 255, B: 255, A: 140}
@@ -277,8 +266,26 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		a.lyricClicks = make([]widget.Clickable, len(snap.Lyrics))
 	}
 
+	// Auto-follow active lyric line unless user manually scrolled within last 4 seconds.
+	didAutoScroll := false
+	if snap.ActiveLine >= 0 && snap.ActiveLine != a.lastLyricLine {
+		a.lastLyricLine = snap.ActiveLine
+		if now.Sub(a.manualScrollAt) > 4*time.Second {
+			target := snap.ActiveLine - 2
+			if target < 0 {
+				target = 0
+			}
+			a.lyricList.List.ScrollTo(target)
+			didAutoScroll = true
+		}
+	}
+
+	sameCount := a.lastLyricCount == len(snap.Lyrics)
+	a.lastLyricCount = len(snap.Lyrics)
+	posBefore := a.lyricList.List.Position
+
 	ls := material.List(a.th, &a.lyricList)
-	return ls.Layout(gtx, len(snap.Lyrics), func(gtx layout.Context, idx int) layout.Dimensions {
+	dims := ls.Layout(gtx, len(snap.Lyrics), func(gtx layout.Context, idx int) layout.Dimensions {
 		line := snap.Lyrics[idx]
 		isActive := idx == snap.ActiveLine
 		clk := &a.lyricClicks[idx]
@@ -307,52 +314,71 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			if isActive {
 				padV = unit.Dp(14)
 			}
-			return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				if isActive {
-					fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), color.NRGBA{R: 255, G: 255, B: 255, A: 14})
-				} else if clk.Hovered() {
-					alpha = 0.85
-				}
+			if !isActive && clk.Hovered() {
+				alpha = 0.85
+			}
+			return layout.Stack{Alignment: layout.W}.Layout(gtx,
+				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+					if isActive {
+						fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), color.NRGBA{R: 255, G: 255, B: 255, A: 18})
+					} else if clk.Hovered() {
+						fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), color.NRGBA{R: 255, G: 255, B: 255, A: 8})
+					}
+					return layout.Dimensions{Size: gtx.Constraints.Min}
+				}),
+				layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						opStack := paint.PushOpacity(gtx.Ops, alpha)
+						defer opStack.Pop()
 
-				opStack := paint.PushOpacity(gtx.Ops, alpha)
-				defer opStack.Pop()
-
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if isActive && len(line.Words) > 0 {
-							return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, unit.Sp(24))
-						}
-						sz := unit.Sp(19)
-						w := font.Medium
-						c := color.NRGBA{R: 241, G: 245, B: 249, A: 255}
-						if isActive {
-							sz = unit.Sp(24)
-							w = font.Bold
-							c = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-						}
-						lbl := material.Label(a.th, sz, line.Text)
-						lbl.Font.Weight = w
-						lbl.Color = c
-						return lbl.Layout(gtx)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if line.Translation == "" {
-							return layout.Dimensions{}
-						}
-						return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							subSize := unit.Sp(14)
-							if isActive {
-								subSize = unit.Sp(16)
-							}
-							lbl := material.Label(a.th, subSize, line.Translation)
-							lbl.Color = color.NRGBA{R: 203, G: 213, B: 225, A: 230}
-							return lbl.Layout(gtx)
-						})
-					}),
-				)
-			})
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if isActive && len(line.Words) > 0 {
+									return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, unit.Sp(24))
+								}
+								sz := unit.Sp(19)
+								w := font.Medium
+								c := color.NRGBA{R: 241, G: 245, B: 249, A: 255}
+								if isActive {
+									sz = unit.Sp(24)
+									w = font.Bold
+									c = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+								}
+								lbl := material.Label(a.th, sz, line.Text)
+								lbl.Font.Weight = w
+								lbl.Color = c
+								return lbl.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if line.Translation == "" {
+									return layout.Dimensions{}
+								}
+								return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									subSize := unit.Sp(14)
+									if isActive {
+										subSize = unit.Sp(16)
+									}
+									lbl := material.Label(a.th, subSize, line.Translation)
+									lbl.Color = color.NRGBA{R: 203, G: 213, B: 225, A: 230}
+									return lbl.Layout(gtx)
+								})
+							}),
+						)
+					})
+				}),
+			)
 		})
 	})
+
+	posAfter := a.lyricList.List.Position
+	if a.lyricList.List.Dragging() ||
+		a.lyricList.Scrollbar.Dragging() ||
+		a.lyricList.Scrollbar.ScrollDistance() != 0 ||
+		(!didAutoScroll && sameCount && (posAfter.First != posBefore.First || posAfter.Offset != posBefore.Offset)) {
+		a.manualScrollAt = now
+	}
+	return dims
 }
 
 // layoutWrappedYRCWords renders word-level highlighted karaoke lines with clean multi-row wrapping.

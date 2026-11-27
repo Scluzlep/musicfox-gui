@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gopxl/beep/v2"
@@ -25,9 +26,10 @@ const outputSampleRate = beep.SampleRate(44100)
 
 type Engine struct {
 	mu          sync.Mutex
+	speakerOpMu sync.Mutex
+	gen         atomic.Uint64
+	playing     atomic.Bool
 	speakerInit bool
-	playing     bool
-	generation  uint64
 
 	ctrl       *beep.Ctrl
 	vol        *effects.Volume
@@ -36,10 +38,22 @@ type Engine struct {
 	streamFile *progressiveFile
 	cancelDL   context.CancelFunc
 
+	pendingCancel context.CancelFunc
+	pendingFile   *progressiveFile
+
 	volumeLevel float64
 	durationMs  int64
 	onEnded     func()
 	httpClient  *http.Client
+}
+
+type detachedState struct {
+	speakerInit   bool
+	cancelDL      context.CancelFunc
+	pendingCancel context.CancelFunc
+	streamFile    *progressiveFile
+	pendingFile   *progressiveFile
+	streamer      beep.StreamSeekCloser
 }
 
 func NewEngine(initialVolume float64, onEnded func()) *Engine {
@@ -52,18 +66,31 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 	return &Engine{
 		volumeLevel: initialVolume,
 		onEnded:     onEnded,
-		httpClient:  &http.Client{Timeout: 0},
+		httpClient: &http.Client{
+			Timeout: 0,
+			Transport: &http.Transport{
+				ResponseHeaderTimeout: 20 * time.Second,
+			},
+		},
 	}
 }
 
-func (e *Engine) ensureSpeakerLocked() error {
-	if e.speakerInit {
+func (e *Engine) ensureSpeaker() error {
+	e.speakerOpMu.Lock()
+	defer e.speakerOpMu.Unlock()
+
+	e.mu.Lock()
+	alreadyInit := e.speakerInit
+	e.mu.Unlock()
+	if alreadyInit {
 		return nil
 	}
 	if err := speaker.Init(outputSampleRate, outputSampleRate.N(120*time.Millisecond)); err != nil {
 		return err
 	}
+	e.mu.Lock()
 	e.speakerInit = true
+	e.mu.Unlock()
 	return nil
 }
 
@@ -88,13 +115,16 @@ func (e *Engine) SetVolume(v float64) {
 	e.mu.Lock()
 	e.volumeLevel = v
 	vol := e.vol
+	curGen := e.gen.Load()
 	e.mu.Unlock()
 
 	if vol != nil {
 		gain, silent := volumeToGain(v)
 		speaker.Lock()
-		vol.Volume = gain
-		vol.Silent = silent
+		if e.gen.Load() == curGen {
+			vol.Volume = gain
+			vol.Silent = silent
+		}
 		speaker.Unlock()
 	}
 }
@@ -106,33 +136,44 @@ func (e *Engine) Volume() float64 {
 }
 
 func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error {
+	ctx, cancel := context.WithCancel(context.Background())
+
 	e.mu.Lock()
-	e.generation++
-	gen := e.generation
-	e.stopLocked()
-	if err := e.ensureSpeakerLocked(); err != nil {
-		e.mu.Unlock()
-		return err
-	}
+	myGen := e.gen.Add(1)
+	prev := e.detachLocked()
+	e.pendingCancel = cancel
 	volLevel := e.volumeLevel
 	e.durationMs = fallbackDurationMs
 	e.mu.Unlock()
 
-	ctx, cancel := context.WithCancel(context.Background())
+	e.cleanupDetached(prev)
+
+	if err := e.ensureSpeaker(); err != nil {
+		cancel()
+		e.clearPendingIfGen(myGen)
+		return err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		cancel()
+		e.clearPendingIfGen(myGen)
 		return err
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
 	resp, err := e.httpClient.Do(req)
 	if err != nil {
 		cancel()
+		e.clearPendingIfGen(myGen)
+		if e.gen.Load() != myGen {
+			return nil
+		}
 		return err
 	}
 	if resp.StatusCode >= 400 {
 		resp.Body.Close()
 		cancel()
+		e.clearPendingIfGen(myGen)
 		return fmt.Errorf("audio download http %d", resp.StatusCode)
 	}
 
@@ -140,8 +181,20 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 	if err != nil {
 		resp.Body.Close()
 		cancel()
+		e.clearPendingIfGen(myGen)
 		return err
 	}
+
+	e.mu.Lock()
+	if e.gen.Load() != myGen {
+		e.mu.Unlock()
+		resp.Body.Close()
+		cancel()
+		_ = pf.Close()
+		return nil
+	}
+	e.pendingFile = pf
+	e.mu.Unlock()
 
 	go func() {
 		defer resp.Body.Close()
@@ -152,17 +205,18 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 	if err := pf.waitForBytes(ctx, 96*1024); err != nil {
 		cancel()
 		_ = pf.Close()
+		e.clearPendingIfGen(myGen)
+		if e.gen.Load() != myGen {
+			return nil
+		}
 		return err
 	}
 
-	e.mu.Lock()
-	if e.generation != gen {
-		e.mu.Unlock()
+	if e.gen.Load() != myGen {
 		cancel()
 		_ = pf.Close()
 		return nil
 	}
-	e.mu.Unlock()
 
 	formatKind := detectFormat(pf.peekHeader(), extHint, rawURL)
 	_, _ = pf.Seek(0, io.SeekStart)
@@ -184,6 +238,10 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 	if err != nil {
 		cancel()
 		_ = pf.Close()
+		e.clearPendingIfGen(myGen)
+		if e.gen.Load() != myGen {
+			return nil
+		}
 		return fmt.Errorf("decode %s failed: %w", formatKind, err)
 	}
 
@@ -203,51 +261,66 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 		Paused:   false,
 	}
 
+	e.speakerOpMu.Lock()
+	defer e.speakerOpMu.Unlock()
+
 	e.mu.Lock()
-	if e.generation != gen {
+	if e.gen.Load() != myGen {
 		e.mu.Unlock()
 		cancel()
 		_ = decoded.Close()
+		_ = pf.Close()
 		return nil
 	}
+	e.pendingCancel = nil
+	e.pendingFile = nil
 	e.cancelDL = cancel
 	e.streamFile = pf
 	e.streamer = decoded
 	e.format = format
 	e.vol = vol
 	e.ctrl = ctrl
-	e.playing = true
+	e.playing.Store(true)
 	if format.SampleRate > 0 && decoded.Len() > 0 {
 		e.durationMs = format.SampleRate.D(decoded.Len()).Milliseconds()
 	}
+	cb := e.onEnded
 	e.mu.Unlock()
 
 	speaker.Play(beep.Seq(ctrl, beep.Callback(func() {
-		e.mu.Lock()
-		isCurrent := e.generation == gen
-		if isCurrent {
-			e.playing = false
-		}
-		cb := e.onEnded
-		e.mu.Unlock()
-		if isCurrent && cb != nil {
-			go cb()
+		if e.gen.Load() == myGen {
+			e.playing.Store(false)
+			if cb != nil {
+				go cb()
+			}
 		}
 	})))
 
 	return nil
 }
 
+func (e *Engine) clearPendingIfGen(gen uint64) {
+	e.mu.Lock()
+	if e.gen.Load() == gen {
+		e.pendingCancel = nil
+		e.pendingFile = nil
+	}
+	e.mu.Unlock()
+}
+
 func (e *Engine) Pause() {
 	e.mu.Lock()
 	ctrl := e.ctrl
+	curGen := e.gen.Load()
 	if ctrl != nil {
-		e.playing = false
+		e.playing.Store(false)
 	}
 	e.mu.Unlock()
 	if ctrl != nil {
 		speaker.Lock()
-		ctrl.Paused = true
+		if e.gen.Load() == curGen {
+			ctrl.Paused = true
+		}
 		speaker.Unlock()
 	}
 }
@@ -255,20 +328,23 @@ func (e *Engine) Pause() {
 func (e *Engine) Resume() {
 	e.mu.Lock()
 	ctrl := e.ctrl
+	curGen := e.gen.Load()
 	if ctrl != nil {
-		e.playing = true
+		e.playing.Store(true)
 	}
 	e.mu.Unlock()
 	if ctrl != nil {
 		speaker.Lock()
-		ctrl.Paused = false
+		if e.gen.Load() == curGen {
+			ctrl.Paused = false
+		}
 		speaker.Unlock()
 	}
 }
 
 func (e *Engine) Toggle() bool {
 	e.mu.Lock()
-	playing := e.playing
+	playing := e.playing.Load()
 	ctrl := e.ctrl
 	e.mu.Unlock()
 	if ctrl == nil {
@@ -289,11 +365,17 @@ func (e *Engine) SeekMs(ms int64) error {
 	e.mu.Lock()
 	st := e.streamer
 	fmtInfo := e.format
+	curGen := e.gen.Load()
 	e.mu.Unlock()
 	if st == nil || fmtInfo.SampleRate <= 0 {
 		return nil
 	}
 	target := fmtInfo.SampleRate.N(time.Duration(ms) * time.Millisecond)
+	speaker.Lock()
+	if e.gen.Load() != curGen {
+		speaker.Unlock()
+		return nil
+	}
 	maxLen := st.Len()
 	if maxLen > 0 && target >= maxLen {
 		target = maxLen - 1
@@ -301,7 +383,6 @@ func (e *Engine) SeekMs(ms int64) error {
 	if target < 0 {
 		target = 0
 	}
-	speaker.Lock()
 	err := st.Seek(target)
 	speaker.Unlock()
 	return err
@@ -311,13 +392,18 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 	e.mu.Lock()
 	st := e.streamer
 	fmtInfo := e.format
-	playing = e.playing
+	playing = e.playing.Load()
 	durMs = e.durationMs
+	curGen := e.gen.Load()
 	e.mu.Unlock()
 	if st == nil || fmtInfo.SampleRate <= 0 {
 		return 0, durMs, playing
 	}
 	speaker.Lock()
+	if e.gen.Load() != curGen {
+		speaker.Unlock()
+		return 0, durMs, false
+	}
 	pos := st.Position()
 	total := st.Len()
 	speaker.Unlock()
@@ -330,40 +416,68 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 
 func (e *Engine) Stop() {
 	e.mu.Lock()
-	e.generation++
-	e.stopLocked()
+	e.gen.Add(1)
+	d := e.detachLocked()
 	e.mu.Unlock()
+	e.cleanupDetached(d)
 }
 
 func (e *Engine) Close() {
 	e.Stop()
+	e.speakerOpMu.Lock()
 	e.mu.Lock()
-	if e.speakerInit {
-		speaker.Close()
-		e.speakerInit = false
-	}
+	spkInit := e.speakerInit
+	e.speakerInit = false
 	e.mu.Unlock()
+	if spkInit {
+		speaker.Close()
+	}
+	e.speakerOpMu.Unlock()
 }
 
-func (e *Engine) stopLocked() {
-	e.playing = false
-	if e.speakerInit {
-		speaker.Clear()
+func (e *Engine) detachLocked() detachedState {
+	e.playing.Store(false)
+	d := detachedState{
+		speakerInit:   e.speakerInit,
+		cancelDL:      e.cancelDL,
+		pendingCancel: e.pendingCancel,
+		streamFile:    e.streamFile,
+		pendingFile:   e.pendingFile,
+		streamer:      e.streamer,
 	}
-	if e.cancelDL != nil {
-		e.cancelDL()
-		e.cancelDL = nil
-	}
-	if e.streamer != nil {
-		_ = e.streamer.Close()
-		e.streamer = nil
-	}
-	if e.streamFile != nil {
-		_ = e.streamFile.Close()
-		e.streamFile = nil
-	}
+	e.cancelDL = nil
+	e.pendingCancel = nil
+	e.streamFile = nil
+	e.pendingFile = nil
+	e.streamer = nil
 	e.ctrl = nil
 	e.vol = nil
+	return d
+}
+
+func (e *Engine) cleanupDetached(d detachedState) {
+	// Cancel downloads and close progressiveFiles BEFORE speaker.Clear() so any
+	// audio/seek goroutine holding speaker.mu unblocks from p.cond.Wait() immediately.
+	if d.cancelDL != nil {
+		d.cancelDL()
+	}
+	if d.pendingCancel != nil {
+		d.pendingCancel()
+	}
+	if d.streamFile != nil {
+		_ = d.streamFile.Close()
+	}
+	if d.pendingFile != nil && d.pendingFile != d.streamFile {
+		_ = d.pendingFile.Close()
+	}
+	if d.speakerInit {
+		e.speakerOpMu.Lock()
+		speaker.Clear()
+		e.speakerOpMu.Unlock()
+	}
+	if d.streamer != nil {
+		_ = d.streamer.Close()
+	}
 }
 
 func detectFormat(hdr []byte, extHint, rawURL string) string {

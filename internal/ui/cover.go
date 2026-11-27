@@ -2,6 +2,7 @@ package ui
 
 import (
 	"bytes"
+	"container/list"
 	"image"
 	"image/color"
 	_ "image/jpeg"
@@ -11,12 +12,15 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"gioui.org/op/paint"
 	"golang.org/x/image/draw"
 )
 
 type coverEntry struct {
+	url     string
+	elem    *list.Element
 	op      paint.ImageOp
 	palette [4]color.NRGBA
 	ready   bool
@@ -26,7 +30,7 @@ type coverEntry struct {
 type CoverManager struct {
 	mu           sync.Mutex
 	cache        map[string]*coverEntry
-	order        []string
+	order        *list.List
 	maxEntries   int
 	onInvalidate func()
 	httpClient   *http.Client
@@ -44,9 +48,10 @@ var defaultFluidPalette = [4]color.NRGBA{
 func NewCoverManager(onInvalidate func()) *CoverManager {
 	return &CoverManager{
 		cache:        make(map[string]*coverEntry),
+		order:        list.New(),
 		maxEntries:   160,
 		onInvalidate: onInvalidate,
-		httpClient:   &http.Client{},
+		httpClient:   &http.Client{Timeout: 15 * time.Second},
 		fluidBuf:     image.NewRGBA(image.Rect(0, 0, 48, 32)),
 	}
 }
@@ -60,19 +65,29 @@ func (m *CoverManager) Get(rawURL string, sizeParam int) (paint.ImageOp, [4]colo
 	m.mu.Lock()
 	entry, ok := m.cache[url]
 	if ok {
+		if entry.elem != nil {
+			m.order.MoveToBack(entry.elem)
+		}
 		op := entry.op
 		pal := entry.palette
 		ready := entry.ready
 		m.mu.Unlock()
 		return op, pal, ready
 	}
-	entry = &coverEntry{loading: true, palette: defaultFluidPalette}
+	entry = &coverEntry{url: url, loading: true, palette: defaultFluidPalette}
+	entry.elem = m.order.PushBack(entry)
 	m.cache[url] = entry
-	m.order = append(m.order, url)
-	if len(m.order) > m.maxEntries {
-		evict := m.order[0]
-		m.order = m.order[1:]
-		delete(m.cache, evict)
+	for m.order.Len() > m.maxEntries {
+		front := m.order.Front()
+		if front == nil {
+			break
+		}
+		evict := front.Value.(*coverEntry)
+		m.order.Remove(front)
+		evict.elem = nil
+		if cur, exists := m.cache[evict.url]; exists && cur == evict {
+			delete(m.cache, evict.url)
+		}
 	}
 	m.mu.Unlock()
 
@@ -93,6 +108,21 @@ func normalizeCoverURL(raw string, sizeParam int) string {
 }
 
 func (m *CoverManager) fetch(url string, entry *coverEntry) {
+	ok := false
+	defer func() {
+		if !ok {
+			m.mu.Lock()
+			if cur, exists := m.cache[url]; exists && cur == entry {
+				delete(m.cache, url)
+			}
+			if entry.elem != nil {
+				m.order.Remove(entry.elem)
+				entry.elem = nil
+			}
+			m.mu.Unlock()
+		}
+	}()
+
 	resp, err := m.httpClient.Get(url)
 	if err != nil {
 		return
@@ -129,6 +159,7 @@ func (m *CoverManager) fetch(url string, entry *coverEntry) {
 	entry.palette = pal
 	entry.ready = true
 	entry.loading = false
+	ok = true
 	m.mu.Unlock()
 
 	if m.onInvalidate != nil {

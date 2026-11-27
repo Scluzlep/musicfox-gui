@@ -177,7 +177,33 @@ func RemoveDaemonInfo() {
 	if err != nil {
 		return
 	}
+	fileMu.Lock()
+	defer fileMu.Unlock()
 	_ = os.Remove(filepath.Join(dir, "daemon.json"))
+}
+
+func RemoveDaemonInfoIfPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	dir, err := DataDir()
+	if err != nil {
+		return
+	}
+	path := filepath.Join(dir, "daemon.json")
+	fileMu.Lock()
+	defer fileMu.Unlock()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var info DaemonInfo
+	if err := json.Unmarshal(data, &info); err != nil {
+		return
+	}
+	if info.PID == pid {
+		_ = os.Remove(path)
+	}
 }
 
 func NewToken() string {

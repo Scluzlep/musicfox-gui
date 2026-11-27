@@ -40,6 +40,8 @@ const (
 	wmLButtonDblClk   = 0x0203
 	wmRButtonUp       = 0x0205
 	wmMouseWheel      = 0x020A
+	wmCaptureChanged  = 0x0215
+	wmDpiChanged      = 0x02E0
 	wmHotKey          = 0x0312
 	wmInput           = 0x00FF
 	wmAppUpdateLyric  = 0x8001
@@ -297,11 +299,37 @@ func globalWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	activeManagerMu.Lock()
 	m := activeManager
 	activeManagerMu.Unlock()
-	if m == nil || (m.hwnd != 0 && m.hwnd != hwnd) {
+	if m == nil {
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		return r
+	}
+	m.mu.RLock()
+	mHwnd := m.hwnd
+	ready := m.overlay != nil && m.hotkeys != nil && m.tray != nil
+	m.mu.RUnlock()
+	if mHwnd == 0 || mHwnd != hwnd || !ready {
 		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
 		return r
 	}
 	return m.handleMessage(hwnd, uMsg, wParam, lParam)
+}
+
+func (m *Manager) finishDrag() {
+	x := m.overlay.winX
+	y := m.overlay.winY
+	if x == -1 {
+		// Avoid colliding with the -1 horizontal-center sentinel on negative multi-monitor drag.
+		x = -2
+		m.overlay.moveTo(x, y)
+	}
+	m.mu.Lock()
+	m.cfg.Lyric.X = x
+	m.cfg.Lyric.Y = y
+	m.mu.Unlock()
+	if m.cb.OnPositionSaved != nil {
+		fontSize := m.overlay.fontSize
+		go m.cb.OnPositionSaved(x, y, fontSize)
+	}
 }
 
 func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
@@ -314,11 +342,23 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		cfg := m.cfg
 		st := m.state
 		m.mu.RUnlock()
+		if cfg.Lyric.Locked && m.dragging {
+			m.dragging = false
+			_, _, _ = procReleaseCapture.Call()
+		}
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
 		m.overlay.applyConfig(cfg)
 		m.overlay.render(st)
 		m.hotkeys.updateRawInput(cfg)
 		m.tray.updateConfig(cfg)
+		return 0
+	case wmDpiChanged:
+		m.mu.RLock()
+		cfg := m.cfg
+		st := m.state
+		m.mu.RUnlock()
+		m.overlay.applyConfig(cfg)
+		m.overlay.render(st)
 		return 0
 	case wmAppQuit:
 		_, _, _ = procDestroyWindow.Call(hwnd)
@@ -332,10 +372,8 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		m.hotkeys.handleHotKey(int(wParam))
 		return 0
 	case wmInput:
-		m.mu.RLock()
 		x, y, w, h := m.overlay.winX, m.overlay.winY, m.overlay.winW, m.overlay.winH
 		visible := m.overlay.visible
-		m.mu.RUnlock()
 		if visible {
 			m.hotkeys.handleRawInput(lParam, x, y, w, h)
 		}
@@ -378,12 +416,12 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 			newX := m.dragWinX + int(pt.X-m.dragCurX)
 			newY := m.dragWinY + int(pt.Y-m.dragCurY)
-			_, scrH := ScreenSize()
-			if newY < -20 {
-				newY = -20
+			_, monTop, _, monBottom := MonitorRectAtPoint(pt.X, pt.Y)
+			if newY < monTop-20 {
+				newY = monTop - 20
 			}
-			if newY > scrH-24 {
-				newY = scrH - 24
+			if newY > monBottom-24 {
+				newY = monBottom - 24
 			}
 			m.overlay.moveTo(newX, newY)
 		}
@@ -392,9 +430,13 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		if m.dragging {
 			m.dragging = false
 			_, _, _ = procReleaseCapture.Call()
-			if m.cb.OnPositionSaved != nil {
-				go m.cb.OnPositionSaved(m.overlay.winX, m.overlay.winY, m.overlay.fontSize)
-			}
+			m.finishDrag()
+		}
+		return 0
+	case wmCaptureChanged:
+		if m.dragging && lParam != hwnd {
+			m.dragging = false
+			m.finishDrag()
 		}
 		return 0
 	case wmMouseWheel:
@@ -415,6 +457,14 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 				newSize = 52
 			}
 			m.mu.Lock()
+			if m.dragging {
+				x := m.overlay.winX
+				if x == -1 {
+					x = -2
+				}
+				m.cfg.Lyric.X = x
+				m.cfg.Lyric.Y = m.overlay.winY
+			}
 			m.cfg.Lyric.FontSize = newSize
 			cfg := m.cfg
 			st := m.state
@@ -422,7 +472,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			m.overlay.applyConfig(cfg)
 			m.overlay.render(st)
 			if m.cb.OnPositionSaved != nil {
-				go m.cb.OnPositionSaved(m.overlay.winX, m.overlay.winY, newSize)
+				go m.cb.OnPositionSaved(cfg.Lyric.X, cfg.Lyric.Y, newSize)
 			}
 		}
 		return 0

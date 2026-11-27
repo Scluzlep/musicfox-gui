@@ -7,7 +7,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 )
 
 type savedCookie struct {
@@ -15,12 +17,18 @@ type savedCookie struct {
 	Cookies []*http.Cookie `json:"cookies"`
 }
 
-// PersistentCookieJar wraps standard net/http/cookiejar.Jar and persists cookies for music.163.com.
+type storedCookie struct {
+	originURL string
+	cookie    *http.Cookie
+}
+
+// PersistentCookieJar wraps standard net/http/cookiejar.Jar and persists cookies with full metadata.
 type PersistentCookieJar struct {
-	mu   sync.Mutex
-	jar  *cookiejar.Jar
-	path string
-	urls []string
+	mu     sync.Mutex
+	jar    *cookiejar.Jar
+	path   string
+	urls   []string
+	stored map[string]storedCookie
 }
 
 var defaultCookieURLs = []string{
@@ -38,18 +46,78 @@ func NewPersistentCookieJar() (*PersistentCookieJar, error) {
 		return nil, err
 	}
 	p := &PersistentCookieJar{
-		jar:  jar,
-		path: filepath.Join(dir, "cookies.json"),
-		urls: defaultCookieURLs,
+		jar:    jar,
+		path:   filepath.Join(dir, "cookies.json"),
+		urls:   defaultCookieURLs,
+		stored: make(map[string]storedCookie),
 	}
 	p.load()
 	return p, nil
+}
+
+func cookieStorageKey(u *url.URL, c *http.Cookie) string {
+	domain := strings.ToLower(strings.TrimSpace(c.Domain))
+	if domain == "" {
+		if u != nil {
+			domain = strings.ToLower(u.Hostname()) + "|host"
+		}
+	} else {
+		domain = "." + strings.TrimPrefix(domain, ".")
+	}
+	path := c.Path
+	if path == "" {
+		path = "/"
+	}
+	return domain + "|" + path + "|" + c.Name
+}
+
+func cloneNormalizedCookie(c *http.Cookie, now time.Time) (*http.Cookie, bool) {
+	if c == nil || c.Name == "" {
+		return nil, false
+	}
+	if c.MaxAge < 0 {
+		return nil, false
+	}
+	cp := *c
+	if cp.MaxAge > 0 {
+		cp.Expires = now.Add(time.Duration(cp.MaxAge) * time.Second)
+		cp.MaxAge = 0
+	}
+	if !cp.Expires.IsZero() && !cp.Expires.After(now) {
+		return nil, false
+	}
+	if cp.Path == "" {
+		cp.Path = "/"
+	}
+	return &cp, true
 }
 
 func (p *PersistentCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.jar.SetCookies(u, cookies)
+	if u != nil {
+		now := time.Now()
+		origin := u.Scheme + "://" + u.Host
+		if origin == "://" {
+			origin = u.String()
+		}
+		for _, c := range cookies {
+			if c == nil || c.Name == "" {
+				continue
+			}
+			key := cookieStorageKey(u, c)
+			cp, valid := cloneNormalizedCookie(c, now)
+			if !valid {
+				delete(p.stored, key)
+				continue
+			}
+			p.stored[key] = storedCookie{
+				originURL: origin,
+				cookie:    cp,
+			}
+		}
+	}
 	p.saveLocked()
 }
 
@@ -62,10 +130,15 @@ func (p *PersistentCookieJar) Cookies(u *url.URL) []*http.Cookie {
 func (p *PersistentCookieJar) HasMusicU() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	u, _ := url.Parse("https://music.163.com")
-	for _, c := range p.jar.Cookies(u) {
-		if c.Name == "MUSIC_U" && c.Value != "" {
-			return true
+	for _, rawURL := range p.urls {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			continue
+		}
+		for _, c := range p.jar.Cookies(u) {
+			if c.Name == "MUSIC_U" && c.Value != "" {
+				return true
+			}
 		}
 	}
 	return false
@@ -78,6 +151,7 @@ func (p *PersistentCookieJar) Clear() {
 	if err == nil {
 		p.jar = jar
 	}
+	p.stored = make(map[string]storedCookie)
 	_ = os.Remove(p.path)
 }
 
@@ -96,33 +170,64 @@ func (p *PersistentCookieJar) load() {
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return
 	}
+	now := time.Now()
 	for _, entry := range entries {
 		u, err := url.Parse(entry.URL)
 		if err != nil || len(entry.Cookies) == 0 {
 			continue
 		}
-		p.jar.SetCookies(u, entry.Cookies)
+		validCookies := make([]*http.Cookie, 0, len(entry.Cookies))
+		for _, c := range entry.Cookies {
+			cp, ok := cloneNormalizedCookie(c, now)
+			if !ok {
+				continue
+			}
+			validCookies = append(validCookies, cp)
+			p.stored[cookieStorageKey(u, cp)] = storedCookie{
+				originURL: entry.URL,
+				cookie:    cp,
+			}
+		}
+		if len(validCookies) > 0 {
+			p.jar.SetCookies(u, validCookies)
+		}
 	}
 }
 
 func (p *PersistentCookieJar) saveLocked() {
-	entries := make([]savedCookie, 0, len(p.urls))
-	for _, rawURL := range p.urls {
-		u, err := url.Parse(rawURL)
-		if err != nil {
+	now := time.Now()
+	byURL := make(map[string][]*http.Cookie)
+	var urlOrder []string
+
+	for key, sc := range p.stored {
+		if sc.cookie == nil || (!sc.cookie.Expires.IsZero() && !sc.cookie.Expires.After(now)) {
+			delete(p.stored, key)
 			continue
 		}
-		cookies := p.jar.Cookies(u)
-		if len(cookies) > 0 {
-			entries = append(entries, savedCookie{
-				URL:     rawURL,
-				Cookies: cookies,
-			})
+		origin := sc.originURL
+		if origin == "" {
+			origin = p.urls[0]
 		}
+		if _, exists := byURL[origin]; !exists {
+			urlOrder = append(urlOrder, origin)
+		}
+		cp := *sc.cookie
+		byURL[origin] = append(byURL[origin], &cp)
 	}
-	if len(entries) == 0 {
+
+	if len(byURL) == 0 {
+		_ = os.Remove(p.path)
 		return
 	}
+
+	entries := make([]savedCookie, 0, len(urlOrder))
+	for _, origin := range urlOrder {
+		entries = append(entries, savedCookie{
+			URL:     origin,
+			Cookies: byURL[origin],
+		})
+	}
+
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return

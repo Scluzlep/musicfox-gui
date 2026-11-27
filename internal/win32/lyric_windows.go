@@ -101,6 +101,9 @@ type lyricOverlay struct {
 
 	fontMain uintptr
 	fontSub  uintptr
+	line1H   int
+	subH     int
+	lineGap  int
 	allocW   int
 	allocH   int
 
@@ -115,7 +118,7 @@ type lyricOverlay struct {
 func newLyricOverlay(hwnd uintptr, cfg config.Config) *lyricOverlay {
 	return &lyricOverlay{
 		hwnd:     hwnd,
-		dpiScale: SystemDPI(),
+		dpiScale: WindowDPI(hwnd),
 		enabled:  cfg.Lyric.Enabled,
 	}
 }
@@ -127,7 +130,7 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	if o.fontSize <= 0 {
 		o.fontSize = 24
 	}
-	o.dpiScale = SystemDPI()
+	o.dpiScale = WindowDPI(o.hwnd)
 
 	scrW, _ := ScreenSize()
 	w := int(float32(cfg.Lyric.Width) * o.dpiScale)
@@ -140,14 +143,30 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 
 	pxMain := int(o.fontSize * o.dpiScale * 1.42)
 	pxSub := int(o.fontSize * o.dpiScale * 0.80 * 1.42)
-	line1H := pxMain + 12
-	h := line1H + 6
+	o.rebuildFonts(pxMain, pxSub)
+
+	line1H := o.measureFontHeight(o.fontMain, int(float32(pxMain)*1.38)+4)
+	subH := o.measureFontHeight(o.fontSub, int(float32(pxSub)*1.38)+4)
+	padBottom := int(5 * o.dpiScale)
+	if padBottom < 5 {
+		padBottom = 5
+	}
+	gap := int(2 * o.dpiScale)
+	if gap < 2 {
+		gap = 2
+	}
+	o.line1H = line1H
+	o.subH = subH
+	o.lineGap = gap
+
+	// 1px top margin + line1 height + bottom outline/shadow/border padding
+	h := 1 + line1H + padBottom + 2
 	if o.doubleLine {
-		h = line1H + pxSub + 14
+		h = 1 + line1H + gap + subH + padBottom + 2
 	}
 
 	x := cfg.Lyric.X
-	if x < 0 {
+	if x == -1 {
 		x = (scrW - w) / 2
 	}
 	y := cfg.Lyric.Y
@@ -158,8 +177,38 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	o.winH = h
 
 	o.ensureBuffers(w, h)
-	o.rebuildFonts(pxMain, pxSub)
 	o.lastSize = -1 // force redraw
+}
+
+func (o *lyricOverlay) measureFontHeight(font uintptr, minFallback int) int {
+	h := minFallback
+	if font == 0 {
+		return h
+	}
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return h
+	}
+	defer procReleaseDC.Call(0, screenDC)
+
+	dc, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if dc == 0 {
+		return h
+	}
+	defer procDeleteDC.Call(dc)
+
+	oldFont, _, _ := procSelectObject.Call(dc, font)
+	defer procSelectObject.Call(dc, oldFont)
+
+	u16, _ := syscall.UTF16FromString("Ag中文qy")
+	if len(u16) > 1 {
+		var sz winSize
+		r, _, _ := procGetTextExtentPoint32W.Call(dc, uintptr(unsafe.Pointer(&u16[0])), uintptr(len(u16)-1), uintptr(unsafe.Pointer(&sz)))
+		if r != 0 && int(sz.CY) > h {
+			h = int(sz.CY)
+		}
+	}
+	return h
 }
 
 func (o *lyricOverlay) ensureBuffers(w, h int) {
@@ -331,20 +380,19 @@ func (o *lyricOverlay) render(st OverlayState) {
 	// Draw line1 starting at y=1 inside buffer (leaving 1px top outline margin; window Y=-3 kisses screen top Y=0).
 	_, _, line1End := drawTextLine(line1, o.fontMain, 1)
 	if line2 != "" {
-		subTop := line1End + 2
-		if line1Bottom > subTop {
-			subTop = line1Bottom + 2
+		gap := o.lineGap
+		if gap < 2 {
+			gap = 2
+		}
+		subTop := line1End + gap
+		if line1Bottom > line1End {
+			subTop = line1Bottom + gap
 		}
 		drawTextLine(line2, o.fontSub, subTop)
 	}
 	_, _, _ = procGdiFlush.Call()
 
 	o.compositePremultiplied(line1End+1, quantSweep, !st.Locked)
-
-	if !o.visible {
-		_, _, _ = procShowWindow.Call(o.hwnd, swShowNA)
-		o.visible = true
-	}
 
 	screenDC, _, _ := procGetDC.Call(0)
 	defer procReleaseDC.Call(0, screenDC)
@@ -368,16 +416,25 @@ func (o *lyricOverlay) render(st OverlayState) {
 		uintptr(unsafe.Pointer(&blend)),
 		ulwAlpha,
 	)
+
+	if !o.visible {
+		_, _, _ = procShowWindow.Call(o.hwnd, swShowNA)
+		o.visible = true
+	}
 }
 
 func (o *lyricOverlay) measureAndDrawLine1Only(txt string) (startX, width, bottom int) {
+	fallbackBottom := o.line1H + 1
+	if fallbackBottom < 24 {
+		fallbackBottom = 24
+	}
 	if txt == "" || o.fontMain == 0 {
-		return 0, 0, 24
+		return 0, 0, fallbackBottom
 	}
 	u16, _ := syscall.UTF16FromString(txt)
 	n := len(u16) - 1
 	if n <= 0 {
-		return 0, 0, 24
+		return 0, 0, fallbackBottom
 	}
 	oldFont, _, _ := procSelectObject.Call(o.maskDC, o.fontMain)
 	var sz winSize

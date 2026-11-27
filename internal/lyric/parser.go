@@ -143,36 +143,30 @@ func parseBracketYRCLine(line string) *protocol.LyricLine {
 
 	i := 0
 	for i < len(rest) {
-		if rest[i] != '(' {
+		start, dur, consumed, ok := parseYRCWordMeta(rest[i:])
+		if !ok {
 			i++
 			continue
 		}
-		endMeta := strings.IndexByte(rest[i:], ')')
-		if endMeta == -1 {
-			break
-		}
-		meta := rest[i+1 : i+endMeta]
-		metaParts := strings.Split(meta, ",")
-		if len(metaParts) < 2 {
-			i += endMeta + 1
-			continue
-		}
-		wStart, e1 := strconv.ParseInt(strings.TrimSpace(metaParts[0]), 10, 64)
-		wDur, e2 := strconv.ParseInt(strings.TrimSpace(metaParts[1]), 10, 64)
-		i += endMeta + 1
+		i += consumed
 		wordStart := i
-		for i < len(rest) && rest[i] != '(' {
+		for i < len(rest) {
+			if rest[i] == '(' {
+				if _, _, _, isNextMeta := parseYRCWordMeta(rest[i:]); isNextMeta {
+					break
+				}
+			}
 			i++
 		}
 		wordText := rest[wordStart:i]
-		if e1 != nil || e2 != nil || wordText == "" {
+		if wordText == "" {
 			continue
 		}
 		sb.WriteString(wordText)
 		words = append(words, protocol.LyricWord{
 			Text:    wordText,
-			StartMs: wStart,
-			EndMs:   wStart + wDur,
+			StartMs: start,
+			EndMs:   start + dur,
 		})
 	}
 	if len(words) == 0 {
@@ -192,6 +186,38 @@ func parseBracketYRCLine(line string) *protocol.LyricLine {
 		Text:    sb.String(),
 		Words:   words,
 	}
+}
+
+func parseYRCWordMeta(s string) (startMs, durMs int64, consumed int, ok bool) {
+	if len(s) < 5 || s[0] != '(' {
+		return 0, 0, 0, false
+	}
+	endMeta := strings.IndexByte(s, ')')
+	if endMeta <= 1 {
+		return 0, 0, 0, false
+	}
+	meta := s[1:endMeta]
+	parts := strings.Split(meta, ",")
+	if len(parts) < 2 {
+		return 0, 0, 0, false
+	}
+	for _, p := range parts {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return 0, 0, 0, false
+		}
+		for j := 0; j < len(trimmed); j++ {
+			if trimmed[j] < '0' || trimmed[j] > '9' {
+				return 0, 0, 0, false
+			}
+		}
+	}
+	wStart, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	wDur, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, 0, false
+	}
+	return wStart, wDur, endMeta + 1, true
 }
 
 func parseLRC(data string) []protocol.LyricLine {
@@ -299,24 +325,11 @@ func alignLRCByTime(dst []protocol.LyricLine, lrcData string, isRomaji bool) {
 		}
 	}
 	for i := range dst {
-		if txt, ok := byTime[dst[i].StartMs]; ok {
+		if txt, ok := findNearestLineText(dst[i].StartMs, byTime, parsed, 80); ok {
 			if isRomaji {
 				dst[i].Romaji = txt
 			} else {
 				dst[i].Translation = txt
-			}
-			continue
-		}
-		// Allow small +/-80ms drift between YRC and LRC timestamps.
-		for _, p := range parsed {
-			diff := p.StartMs - dst[i].StartMs
-			if diff >= -80 && diff <= 80 && p.Text != "" {
-				if isRomaji {
-					dst[i].Romaji = p.Text
-				} else {
-					dst[i].Translation = p.Text
-				}
-				break
 			}
 		}
 	}
@@ -331,22 +344,79 @@ func alignTranslationFuzzy(yrc []protocol.LyricLine, origLRC, transLRC string) {
 	}
 	transByTime := make(map[int64]string, len(trans))
 	for _, t := range trans {
-		transByTime[t.StartMs] = t.Text
+		if t.Text != "" {
+			transByTime[t.StartMs] = t.Text
+		}
+	}
+	type alignedOrig struct {
+		startMs int64
+		text    string
+		trans   string
+	}
+	origPairs := make([]alignedOrig, 0, len(orig))
+	for _, o := range orig {
+		normOrig := strings.TrimSpace(o.Text)
+		if normOrig == "" {
+			continue
+		}
+		if tr, ok := findNearestLineText(o.StartMs, transByTime, trans, 80); ok {
+			origPairs = append(origPairs, alignedOrig{
+				startMs: o.StartMs,
+				text:    normOrig,
+				trans:   tr,
+			})
+		}
 	}
 	for i := range yrc {
 		normYRC := strings.TrimSpace(yrc[i].Text)
 		if normYRC == "" {
 			continue
 		}
-		for _, o := range orig {
-			if o.Text == normYRC {
-				if tr, ok := transByTime[o.StartMs]; ok {
-					yrc[i].Translation = tr
-					break
-				}
+		bestDiff := int64(1<<62 - 1)
+		bestTrans := ""
+		for _, pair := range origPairs {
+			if pair.text != normYRC {
+				continue
+			}
+			diff := pair.startMs - yrc[i].StartMs
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff < bestDiff {
+				bestDiff = diff
+				bestTrans = pair.trans
 			}
 		}
+		if bestTrans != "" {
+			yrc[i].Translation = bestTrans
+			continue
+		}
+		if tr, ok := findNearestLineText(yrc[i].StartMs, transByTime, trans, 80); ok {
+			yrc[i].Translation = tr
+		}
 	}
+}
+
+func findNearestLineText(targetMs int64, exactMap map[int64]string, lines []protocol.LyricLine, maxDriftMs int64) (string, bool) {
+	if txt, ok := exactMap[targetMs]; ok && txt != "" {
+		return txt, true
+	}
+	bestDiff := maxDriftMs + 1
+	bestText := ""
+	for _, l := range lines {
+		if l.Text == "" {
+			continue
+		}
+		diff := l.StartMs - targetMs
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= maxDriftMs && diff < bestDiff {
+			bestDiff = diff
+			bestText = l.Text
+		}
+	}
+	return bestText, bestText != ""
 }
 
 // ComputeProgress returns active line index and line sweep progress in [0, 1].

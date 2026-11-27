@@ -78,6 +78,7 @@ type PlayerSnapshot struct {
 	IsAdmin      bool         `json:"is_admin"`
 	StatusNote   string       `json:"status_note,omitempty"`
 	User         *UserProfile `json:"user,omitempty"`
+	LikeVer      uint64       `json:"like_ver,omitempty"`
 }
 
 type ControlRequest struct {
@@ -218,6 +219,12 @@ func (c *Client) Playlists(ctx context.Context) ([]Playlist, error) {
 func (c *Client) PlaylistTracks(ctx context.Context, pid int64) ([]Track, error) {
 	var res []Track
 	err := c.do(ctx, http.MethodGet, "/api/playlist/tracks?id="+strconv.FormatInt(pid, 10), nil, &res)
+	return res, err
+}
+
+func (c *Client) LikedIDs(ctx context.Context) ([]int64, error) {
+	var res []int64
+	err := c.do(ctx, http.MethodGet, "/api/likes", nil, &res)
 	return res, err
 }
 

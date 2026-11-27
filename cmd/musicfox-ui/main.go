@@ -36,9 +36,11 @@ func ensureCoreRunning() *protocol.Client {
 		return nil
 	}
 	corePath := filepath.Join(filepath.Dir(exe), "musicfox-core.exe")
-	if _, err := win32.StartDetached(corePath); err != nil {
+	proc, err := win32.StartDetached(corePath)
+	if err != nil {
 		return nil
 	}
+	_ = proc.Release()
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {

@@ -33,15 +33,48 @@ const (
 	tabSettings
 )
 
+type frameView struct {
+	snap                 protocol.PlayerSnapshot
+	asyncErr             string
+	likedLoaded          bool
+	likedLoading         bool
+	likedTracks          []protocol.Track
+	playlistsLoaded      bool
+	playlistsLoading     bool
+	playlists            []protocol.Playlist
+	selectedPlaylist     *protocol.Playlist
+	playlistTracks       []protocol.Track
+	playlistTrackLoading bool
+	cloudLoaded          bool
+	cloudLoading         bool
+	cloudTotal           int
+	cloudHasMore         bool
+	cloudTracks          []protocol.Track
+	searchLoading        bool
+	searchSongs          []protocol.Track
+	searchPlaylists      []protocol.Playlist
+	qrVisible            bool
+	qrOp                 paint.ImageOp
+	qrReady              bool
+	qrStatus             string
+}
+
 type App struct {
 	win    *app.Window
 	th     *material.Theme
 	client *protocol.Client
 	covers *CoverManager
 
-	mu       sync.Mutex
-	snap     protocol.PlayerSnapshot
-	asyncErr string
+	mu          sync.Mutex
+	snap        protocol.PlayerSnapshot
+	asyncErr    string
+	lastLikeVer uint64
+	likeSyncing bool
+
+	volMu       sync.Mutex
+	volTarget   float64
+	volDirty    bool
+	volInFlight bool
 
 	activeTab      navTab
 	showNowPlaying bool
@@ -134,6 +167,9 @@ type App struct {
 	seekPreview    float32
 	volFloat       widget.Float
 	volDragging    bool
+	volLastSentAt  time.Time
+	volLastSentVal float32
+	volHoldUntil   time.Time
 	btnMiniExpand  widget.Clickable
 	btnMiniExpand2 widget.Clickable
 	btnMiniPrev    widget.Clickable
@@ -153,6 +189,7 @@ type App struct {
 	lyricList      widget.List
 	lyricClicks    []widget.Clickable
 	lastLyricLine  int
+	lastLyricCount int
 	manualScrollAt time.Time
 
 	fluidPhase   float64
@@ -170,13 +207,14 @@ func Run(client *protocol.Client) {
 		)
 
 		a := &App{
-			win:          w,
-			th:           NewTheme(),
-			client:       client,
-			activeTab:    tabLiked,
-			searchType:   1,
-			coverScale:   0.92,
-			lastAnimTime: time.Now(),
+			win:           w,
+			th:            NewTheme(),
+			client:        client,
+			activeTab:     tabLiked,
+			searchType:    1,
+			coverScale:    0.92,
+			lastAnimTime:  time.Now(),
+			lastLyricLine: -1,
 		}
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
@@ -216,6 +254,36 @@ func Run(client *protocol.Client) {
 	app.Main()
 }
 
+func (a *App) snapshotView() frameView {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return frameView{
+		snap:                 a.snap,
+		asyncErr:             a.asyncErr,
+		likedLoaded:          a.likedLoaded,
+		likedLoading:         a.likedLoading,
+		likedTracks:          a.likedTracks,
+		playlistsLoaded:      a.playlistsLoaded,
+		playlistsLoading:     a.playlistsLoading,
+		playlists:            a.playlists,
+		selectedPlaylist:     a.selectedPlaylist,
+		playlistTracks:       a.playlistTracks,
+		playlistTrackLoading: a.playlistTrackLoading,
+		cloudLoaded:          a.cloudLoaded,
+		cloudLoading:         a.cloudLoading,
+		cloudTotal:           a.cloudTotal,
+		cloudHasMore:         a.cloudHasMore,
+		cloudTracks:          a.cloudTracks,
+		searchLoading:        a.searchLoading,
+		searchSongs:          a.searchSongs,
+		searchPlaylists:      a.searchPlaylists,
+		qrVisible:            a.qrVisible,
+		qrOp:                 a.qrOp,
+		qrReady:              a.qrReady,
+		qrStatus:             a.qrStatus,
+	}
+}
+
 func (a *App) handleGlobalKeys(gtx layout.Context) {
 	for {
 		ev, ok := gtx.Event(
@@ -233,14 +301,12 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 }
 
 func (a *App) renderFrame(gtx layout.Context) {
-	a.mu.Lock()
-	snapCopy := a.snap
-	errText := a.asyncErr
-	a.mu.Unlock()
+	v := a.snapshotView()
 
 	// Sync initial user playlists automatically once logged in.
-	if snapCopy.User != nil && snapCopy.User.UserID != 0 && !a.likedLoaded && !a.likedLoading {
+	if v.snap.User != nil && v.snap.User.UserID != 0 && !v.likedLoaded && !v.likedLoading {
 		a.ensureLikedLoaded()
+		v = a.snapshotView()
 	}
 
 	paint.FillShape(gtx.Ops, colBg, clip.Rect{Max: gtx.Constraints.Max}.Op())
@@ -248,21 +314,21 @@ func (a *App) renderFrame(gtx layout.Context) {
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if a.showNowPlaying {
-				return a.layoutNowPlaying(gtx)
+				return a.layoutNowPlaying(gtx, v)
 			}
-			return a.layoutMainWorkspace(gtx)
+			return a.layoutMainWorkspace(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if a.qrVisible {
-				return a.layoutQRModal(gtx)
+			if v.qrVisible {
+				return a.layoutQRModal(gtx, v)
 			}
 			if a.addTargetTrack != nil {
-				return a.layoutAddPlaylistModal(gtx)
+				return a.layoutAddPlaylistModal(gtx, v)
 			}
 			return layout.Dimensions{}
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if errText == "" {
+			if v.asyncErr == "" {
 				return layout.Dimensions{}
 			}
 			return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -274,7 +340,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 						}),
 						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 							return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Label(a.th, unit.Sp(12), errText)
+								lbl := material.Label(a.th, unit.Sp(12), v.asyncErr)
 								lbl.Color = colTextPrimary
 								return lbl.Layout(gtx)
 							})
@@ -286,22 +352,27 @@ func (a *App) renderFrame(gtx layout.Context) {
 	)
 }
 
+func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
+	a.mu.Lock()
+	a.snap = s
+	needSync := s.LikeVer > 0 && s.LikeVer != a.lastLikeVer && !a.likeSyncing
+	a.mu.Unlock()
+	a.win.Invalidate()
+	if needSync {
+		a.maybeSyncLikes(s.LikeVer)
+	}
+}
+
 func (a *App) subscribeLoop(ctx context.Context) {
 	if s, err := a.client.State(ctx); err == nil {
-		a.mu.Lock()
-		a.snap = s
-		a.mu.Unlock()
-		a.win.Invalidate()
+		a.applySnapshot(s)
 	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		err := a.client.StreamEvents(ctx, func(s protocol.PlayerSnapshot) {
-			a.mu.Lock()
-			a.snap = s
-			a.mu.Unlock()
-			a.win.Invalidate()
+			a.applySnapshot(s)
 		})
 		if err != nil && ctx.Err() == nil {
 			time.Sleep(500 * time.Millisecond)
@@ -337,6 +408,146 @@ func (a *App) sendControl(req protocol.ControlRequest) {
 	}()
 }
 
+func (a *App) sendVolume(vol float64) {
+	a.volMu.Lock()
+	a.volTarget = vol
+	a.volDirty = true
+	if a.volInFlight {
+		a.volMu.Unlock()
+		return
+	}
+	a.volInFlight = true
+	a.volMu.Unlock()
+
+	go func() {
+		for {
+			a.volMu.Lock()
+			if !a.volDirty {
+				a.volInFlight = false
+				a.volMu.Unlock()
+				return
+			}
+			target := a.volTarget
+			a.volDirty = false
+			a.volMu.Unlock()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			err := a.client.Control(ctx, protocol.ControlRequest{
+				Action: "volume",
+				Volume: target,
+			})
+			cancel()
+			if err != nil {
+				a.setError(err.Error())
+			}
+		}
+	}()
+}
+
+func (a *App) toggleTrackLike(trackID int64, nextLike bool) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.Control(ctx, protocol.ControlRequest{
+			Action:  "like",
+			TrackID: trackID,
+			Liked:   &nextLike,
+		}); err != nil {
+			a.setError("红心操作失败: " + err.Error())
+			return
+		}
+		a.mu.Lock()
+		a.likedTracks = cloneTracksWithLikedID(a.likedTracks, trackID, nextLike)
+		a.searchSongs = cloneTracksWithLikedID(a.searchSongs, trackID, nextLike)
+		a.playlistTracks = cloneTracksWithLikedID(a.playlistTracks, trackID, nextLike)
+		a.cloudTracks = cloneTracksWithLikedID(a.cloudTracks, trackID, nextLike)
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) maybeSyncLikes(ver uint64) {
+	if ver == 0 {
+		return
+	}
+	a.mu.Lock()
+	if ver == a.lastLikeVer || a.likeSyncing {
+		a.mu.Unlock()
+		return
+	}
+	a.likeSyncing = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ids, err := a.client.LikedIDs(ctx)
+		a.mu.Lock()
+		a.likeSyncing = false
+		if err != nil {
+			a.mu.Unlock()
+			return
+		}
+		a.lastLikeVer = ver
+		likedSet := make(map[int64]bool, len(ids))
+		for _, id := range ids {
+			likedSet[id] = true
+		}
+		a.likedTracks = cloneTracksWithLikedSet(a.likedTracks, likedSet)
+		a.searchSongs = cloneTracksWithLikedSet(a.searchSongs, likedSet)
+		a.playlistTracks = cloneTracksWithLikedSet(a.playlistTracks, likedSet)
+		a.cloudTracks = cloneTracksWithLikedSet(a.cloudTracks, likedSet)
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
+}
+
+func cloneTracksWithLikedID(src []protocol.Track, id int64, liked bool) []protocol.Track {
+	if len(src) == 0 {
+		return src
+	}
+	changed := false
+	for _, tr := range src {
+		if tr.ID == id && tr.Liked != liked {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return src
+	}
+	cp := make([]protocol.Track, len(src))
+	copy(cp, src)
+	for i := range cp {
+		if cp[i].ID == id {
+			cp[i].Liked = liked
+		}
+	}
+	return cp
+}
+
+func cloneTracksWithLikedSet(src []protocol.Track, likedSet map[int64]bool) []protocol.Track {
+	if len(src) == 0 {
+		return src
+	}
+	changed := false
+	for _, tr := range src {
+		if tr.Liked != likedSet[tr.ID] {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return src
+	}
+	cp := make([]protocol.Track, len(src))
+	copy(cp, src)
+	for i := range cp {
+		cp[i].Liked = likedSet[cp[i].ID]
+	}
+	return cp
+}
+
 func (a *App) playQueue(tracks []protocol.Track, idx int) {
 	cp := make([]protocol.Track, len(tracks))
 	copy(cp, tracks)
@@ -348,39 +559,51 @@ func (a *App) playQueue(tracks []protocol.Track, idx int) {
 }
 
 func (a *App) ensureLikedLoaded() {
-	if a.likedLoaded || a.likedLoading {
+	a.mu.Lock()
+	skip := a.likedLoaded || a.likedLoading
+	a.mu.Unlock()
+	if skip {
 		return
 	}
 	a.loadLikedTracks(false)
 }
 
 func (a *App) loadLikedTracks(force bool) {
+	a.mu.Lock()
 	if a.likedLoading && !force {
+		a.mu.Unlock()
 		return
 	}
 	a.likedLoading = true
+	a.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		pls, err := a.client.Playlists(ctx)
 		if err != nil {
+			a.mu.Lock()
 			a.likedLoading = false
+			a.mu.Unlock()
 			a.setError("获取红心歌单失败: " + err.Error())
 			a.win.Invalidate()
 			return
 		}
 		var liked []protocol.Track
+		var tracksErr error
 		if len(pls) > 0 {
-			liked, err = a.client.PlaylistTracks(ctx, pls[0].ID)
-			if err != nil {
-				a.setError("加载红心歌曲失败: " + err.Error())
+			liked, tracksErr = a.client.PlaylistTracks(ctx, pls[0].ID)
+			if tracksErr != nil {
+				a.setError("加载红心歌曲失败: " + tracksErr.Error())
 			}
 		}
 		a.mu.Lock()
 		a.playlists = pls
 		a.playlistsLoaded = true
-		a.likedTracks = liked
-		a.likedLoaded = true
+		if tracksErr == nil {
+			a.likedTracks = liked
+			a.likedLoaded = true
+		}
 		a.likedLoading = false
 		a.mu.Unlock()
 		a.win.Invalidate()
@@ -388,17 +611,24 @@ func (a *App) loadLikedTracks(force bool) {
 }
 
 func (a *App) ensurePlaylistsLoaded() {
-	if a.playlistsLoaded || a.playlistsLoading {
+	a.mu.Lock()
+	skip := a.playlistsLoaded || a.playlistsLoading
+	a.mu.Unlock()
+	if skip {
 		return
 	}
 	a.loadPlaylists(false)
 }
 
 func (a *App) loadPlaylists(force bool) {
+	a.mu.Lock()
 	if a.playlistsLoading && !force {
+		a.mu.Unlock()
 		return
 	}
 	a.playlistsLoading = true
+	a.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -417,11 +647,22 @@ func (a *App) loadPlaylists(force bool) {
 	}()
 }
 
+func (a *App) clearSelectedPlaylist() {
+	a.mu.Lock()
+	a.selectedPlaylist = nil
+	a.playlistTracks = nil
+	a.playlistTrackLoading = false
+	a.mu.Unlock()
+}
+
 func (a *App) openPlaylistDetail(pl protocol.Playlist) {
 	p := pl
+	a.mu.Lock()
 	a.selectedPlaylist = &p
 	a.playlistTrackLoading = true
 	a.playlistTracks = nil
+	a.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -430,22 +671,31 @@ func (a *App) openPlaylistDetail(pl protocol.Playlist) {
 			a.setError("加载歌单详情失败: " + err.Error())
 		}
 		a.mu.Lock()
-		a.playlistTracks = tracks
-		a.playlistTrackLoading = false
+		if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pl.ID {
+			if err == nil {
+				a.playlistTracks = tracks
+			}
+			a.playlistTrackLoading = false
+		}
 		a.mu.Unlock()
 		a.win.Invalidate()
 	}()
 }
 
 func (a *App) ensureCloudLoaded() {
-	if a.cloudLoaded || a.cloudLoading {
+	a.mu.Lock()
+	skip := a.cloudLoaded || a.cloudLoading
+	a.mu.Unlock()
+	if skip {
 		return
 	}
 	a.loadCloud(true)
 }
 
 func (a *App) loadCloud(reset bool) {
+	a.mu.Lock()
 	if a.cloudLoading {
+		a.mu.Unlock()
 		return
 	}
 	a.cloudLoading = true
@@ -453,6 +703,8 @@ func (a *App) loadCloud(reset bool) {
 	if !reset {
 		offset = len(a.cloudTracks)
 	}
+	a.mu.Unlock()
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -465,7 +717,10 @@ func (a *App) loadCloud(reset bool) {
 			if reset {
 				a.cloudTracks = res.Tracks
 			} else {
-				a.cloudTracks = append(a.cloudTracks, res.Tracks...)
+				merged := make([]protocol.Track, len(a.cloudTracks)+len(res.Tracks))
+				copy(merged, a.cloudTracks)
+				copy(merged[len(a.cloudTracks):], res.Tracks)
+				a.cloudTracks = merged
 			}
 			a.cloudTotal = res.Total
 			a.cloudHasMore = res.HasMore
@@ -479,10 +734,17 @@ func (a *App) loadCloud(reset bool) {
 
 func (a *App) doSearch() {
 	q := a.searchEditor.Text()
-	if q == "" || a.searchLoading {
+	if q == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.searchLoading {
+		a.mu.Unlock()
 		return
 	}
 	a.searchLoading = true
+	a.mu.Unlock()
+
 	typ := a.searchType
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -519,8 +781,15 @@ func (a *App) manipulatePlaylist(op string, pid, trackID int64) {
 			a.setError("歌单操作失败: " + err.Error())
 			return
 		}
+		a.mu.Lock()
+		var reopen *protocol.Playlist
 		if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pid {
-			a.openPlaylistDetail(*a.selectedPlaylist)
+			cp := *a.selectedPlaylist
+			reopen = &cp
+		}
+		a.mu.Unlock()
+		if reopen != nil {
+			a.openPlaylistDetail(*reopen)
 		}
 	}()
 }
@@ -535,8 +804,11 @@ func (a *App) doLogout() {
 		a.likedLoaded = false
 		a.playlists = nil
 		a.playlistsLoaded = false
+		a.selectedPlaylist = nil
+		a.playlistTracks = nil
 		a.cloudTracks = nil
 		a.cloudLoaded = false
+		a.lastLikeVer = 0
 		a.mu.Unlock()
 		a.win.Invalidate()
 	}()
@@ -545,16 +817,21 @@ func (a *App) doLogout() {
 func (a *App) startQRModal() {
 	a.closeQRModal()
 	ctx, cancel := context.WithCancel(context.Background())
+
+	a.mu.Lock()
 	a.qrCancel = cancel
 	a.qrVisible = true
 	a.qrReady = false
 	a.qrStatus = "正在获取二维码..."
+	a.mu.Unlock()
 
 	go func() {
 		startRes, err := a.client.QRStart(ctx)
 		if err != nil {
 			a.mu.Lock()
-			a.qrStatus = "获取二维码失败: " + err.Error()
+			if ctx.Err() == nil {
+				a.qrStatus = "获取二维码失败: " + err.Error()
+			}
 			a.mu.Unlock()
 			a.win.Invalidate()
 			return
@@ -563,9 +840,11 @@ func (a *App) startQRModal() {
 		if err == nil {
 			if img, err := png.Decode(bytes.NewReader(pngData)); err == nil {
 				a.mu.Lock()
-				a.qrOp = paint.NewImageOp(img)
-				a.qrReady = true
-				a.qrStatus = "请用手机网易云音乐扫一扫"
+				if ctx.Err() == nil {
+					a.qrOp = paint.NewImageOp(img)
+					a.qrReady = true
+					a.qrStatus = "请用手机网易云音乐扫一扫"
+				}
 				a.mu.Unlock()
 				a.win.Invalidate()
 			}
@@ -585,25 +864,47 @@ func (a *App) startQRModal() {
 				switch chk.Code {
 				case 800:
 					a.mu.Lock()
-					a.qrStatus = "二维码已过期，请关闭重试"
+					if ctx.Err() == nil {
+						a.qrStatus = "二维码已过期，请关闭重试"
+					}
 					a.mu.Unlock()
 					a.win.Invalidate()
 					return
 				case 801:
 					a.mu.Lock()
-					a.qrStatus = "等待扫码..."
+					if ctx.Err() == nil {
+						a.qrStatus = "等待扫码..."
+					}
 					a.mu.Unlock()
 				case 802:
 					a.mu.Lock()
-					a.qrStatus = "扫码成功，请在手机上确认登录"
+					if ctx.Err() == nil {
+						a.qrStatus = "扫码成功，请在手机上确认登录"
+					}
 					a.mu.Unlock()
 					a.win.Invalidate()
 				case 803:
+					if chk.Profile == nil {
+						msg := "登录成功，但获取账号信息失败"
+						if chk.Message != "" {
+							msg += ": " + chk.Message
+						}
+						a.mu.Lock()
+						if ctx.Err() == nil {
+							a.qrStatus = msg
+						}
+						a.mu.Unlock()
+						a.win.Invalidate()
+						return
+					}
 					a.mu.Lock()
-					a.qrVisible = false
-					a.likedLoaded = false
-					a.playlistsLoaded = false
-					a.cloudLoaded = false
+					if ctx.Err() == nil {
+						a.qrVisible = false
+						a.qrCancel = nil
+						a.likedLoaded = false
+						a.playlistsLoaded = false
+						a.cloudLoaded = false
+					}
 					a.mu.Unlock()
 					a.ensureLikedLoaded()
 					a.win.Invalidate()
@@ -615,9 +916,12 @@ func (a *App) startQRModal() {
 }
 
 func (a *App) closeQRModal() {
-	if a.qrCancel != nil {
-		a.qrCancel()
-		a.qrCancel = nil
-	}
+	a.mu.Lock()
+	cancel := a.qrCancel
+	a.qrCancel = nil
 	a.qrVisible = false
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }

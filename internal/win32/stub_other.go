@@ -5,6 +5,7 @@ package win32
 import (
 	"os"
 	"os/exec"
+	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
@@ -59,3 +60,5 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 }
 
 func FocusWindowByTitle(title string) bool { return false }
+
+func WaitPIDExit(pid int, timeout time.Duration) {}

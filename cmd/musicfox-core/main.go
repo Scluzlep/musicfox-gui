@@ -41,6 +41,7 @@ type coreService struct {
 	current    *protocol.Track
 	lyrics     []protocol.LyricLine
 	statusNote string
+	likeVer    uint64
 
 	subMu       sync.Mutex
 	subscribers map[chan protocol.PlayerSnapshot]struct{}
@@ -58,6 +59,10 @@ func main() {
 	win32.EnableDPIAwareness()
 
 	if len(os.Args) > 1 && os.Args[1] == "--elevated-relaunch" {
+		var oldPID int
+		if info, err := config.LoadDaemonInfo(); err == nil {
+			oldPID = info.PID
+		}
 		if c, err := protocol.NewClientFromDaemonFile(); err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			_ = c.Control(ctx, protocol.ControlRequest{Action: "quit"})
@@ -71,6 +76,9 @@ func main() {
 					break
 				}
 			}
+		}
+		if oldPID > 0 && oldPID != os.Getpid() {
+			win32.WaitPIDExit(oldPID, 3*time.Second)
 		}
 	} else if c, err := protocol.NewClientFromDaemonFile(); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
@@ -107,7 +115,11 @@ func main() {
 		if prof, err := ncm.AccountInfo(); err == nil {
 			svc.user = prof
 			go func(uid int64) {
-				_ = svc.ncm.RefreshLikes(uid)
+				if err := svc.ncm.RefreshLikes(uid); err == nil {
+					svc.mu.Lock()
+					svc.likeVer++
+					svc.mu.Unlock()
+				}
 				svc.refreshQueueLikeFlags()
 			}(prof.UserID)
 		}
@@ -131,7 +143,7 @@ func main() {
 		OnToggle:       svc.togglePlay,
 		OnNext:         func() { svc.stepTrack(1) },
 		OnPrev:         func() { svc.stepTrack(-1) },
-		OnLike:         svc.toggleLikeCurrent,
+		OnLike:         func() { _ = svc.toggleLikeCurrent() },
 		OnToggleLock:   svc.toggleLyricLock,
 		OnToggleDouble: svc.toggleDoubleLine,
 		OnToggleTriple: svc.toggleTripleClick,
@@ -149,6 +161,7 @@ func main() {
 		},
 	})
 	if err != nil {
+		config.RemoveDaemonInfoIfPID(os.Getpid())
 		os.Exit(1)
 	}
 	svc.winMgr = mgr
@@ -163,14 +176,14 @@ func main() {
 }
 
 func (s *coreService) cleanup() {
-	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	_ = s.server.Shutdown(ctx)
-	cancel()
+	config.RemoveDaemonInfoIfPID(os.Getpid())
 	s.player.Close()
 	if s.winMgr != nil {
 		s.winMgr.Close()
 	}
-	config.RemoveDaemonInfo()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = s.server.Shutdown(ctx)
+	cancel()
 }
 
 func (s *coreService) shutdown() {
@@ -323,6 +336,7 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		IsAdmin:      win32.IsElevated(),
 		StatusNote:   s.statusNote,
 		User:         userCopy,
+		LikeVer:      s.likeVer,
 	}
 	if !lite && len(s.queue) > 0 {
 		snap.Queue = make([]protocol.Track, len(s.queue))
@@ -486,16 +500,26 @@ func (s *coreService) onTrackEnded() {
 	}
 }
 
-func (s *coreService) toggleLikeCurrent() {
+func (s *coreService) toggleLikeCurrent() error {
 	s.mu.RLock()
 	cur := s.current
 	s.mu.RUnlock()
 	if cur == nil {
-		return
+		return nil
 	}
 	next := !s.ncm.IsLiked(cur.ID)
-	_ = s.ncm.SetLike(cur.ID, next)
+	if err := s.ncm.SetLike(cur.ID, next); err != nil {
+		s.mu.Lock()
+		s.statusNote = "红心操作失败: " + err.Error()
+		s.mu.Unlock()
+		s.broadcastSnapshot()
+		return err
+	}
+	s.mu.Lock()
+	s.likeVer++
+	s.mu.Unlock()
 	s.refreshQueueLikeFlags()
+	return nil
 }
 
 func (s *coreService) toggleLyricLock() {
@@ -551,13 +575,6 @@ func (s *coreService) openUI() {
 	if win32.FocusWindowByTitle("Musicfox GUI") {
 		return
 	}
-	s.uiMu.Lock()
-	if s.uiPid != 0 {
-		if proc, err := os.FindProcess(s.uiPid); err == nil {
-			_ = proc
-		}
-	}
-	s.uiMu.Unlock()
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -568,8 +585,10 @@ func (s *coreService) openUI() {
 	if err != nil {
 		return
 	}
+	pid := proc.Pid
+	_ = proc.Release()
 	s.uiMu.Lock()
-	s.uiPid = proc.Pid
+	s.uiPid = pid
 	s.uiMu.Unlock()
 }
 
@@ -638,8 +657,15 @@ func (s *coreService) routes() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		s.handleControl(req)
+		if err := s.handleControl(req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/likes", auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.ncm.LikedIDs())
 	}))
 
 	mux.HandleFunc("/api/login/qr/start", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -664,12 +690,25 @@ func (s *coreService) routes() http.Handler {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		if res.Code == 803 && res.Profile != nil {
-			s.mu.Lock()
-			s.user = res.Profile
-			s.mu.Unlock()
-			_ = s.ncm.RefreshLikes(res.Profile.UserID)
-			s.refreshQueueLikeFlags()
+		if res.Code == 803 {
+			if res.Profile == nil {
+				if prof, accErr := s.ncm.AccountInfo(); accErr == nil && prof != nil {
+					res.Profile = prof
+				} else if accErr != nil && res.Message == "" {
+					res.Message = accErr.Error()
+				}
+			}
+			if res.Profile != nil {
+				s.mu.Lock()
+				s.user = res.Profile
+				s.mu.Unlock()
+				if err := s.ncm.RefreshLikes(res.Profile.UserID); err == nil {
+					s.mu.Lock()
+					s.likeVer++
+					s.mu.Unlock()
+				}
+				s.refreshQueueLikeFlags()
+			}
 		}
 		writeJSON(w, http.StatusOK, res)
 	}))
@@ -678,6 +717,7 @@ func (s *coreService) routes() http.Handler {
 		s.ncm.Logout()
 		s.mu.Lock()
 		s.user = nil
+		s.likeVer++
 		s.mu.Unlock()
 		s.broadcastSnapshot()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -691,7 +731,11 @@ func (s *coreService) routes() http.Handler {
 			http.Error(w, "not logged in", http.StatusUnauthorized)
 			return
 		}
-		_ = s.ncm.RefreshLikes(u.UserID)
+		if err := s.ncm.RefreshLikes(u.UserID); err == nil {
+			s.mu.Lock()
+			s.likeVer++
+			s.mu.Unlock()
+		}
 		pls, err := s.ncm.UserPlaylists(u.UserID)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -761,7 +805,7 @@ func (s *coreService) routes() http.Handler {
 	return mux
 }
 
-func (s *coreService) handleControl(req protocol.ControlRequest) {
+func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	switch req.Action {
 	case "play":
 		s.player.Resume()
@@ -821,11 +865,16 @@ func (s *coreService) handleControl(req protocol.ControlRequest) {
 			if req.Liked != nil {
 				like = *req.Liked
 			}
-			_ = s.ncm.SetLike(req.TrackID, like)
+			if err := s.ncm.SetLike(req.TrackID, like); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.likeVer++
+			s.mu.Unlock()
 			s.refreshQueueLikeFlags()
-		} else {
-			s.toggleLikeCurrent()
+			return nil
 		}
+		return s.toggleLikeCurrent()
 	case "lyric_lock":
 		if req.Locked != nil {
 			s.mu.Lock()
@@ -858,6 +907,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) {
 	case "quit":
 		s.shutdown()
 	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

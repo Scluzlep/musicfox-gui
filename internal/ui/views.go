@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"strings"
+	"time"
 
 	"gioui.org/font"
 	"gioui.org/layout"
@@ -17,38 +19,38 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 )
 
-func (a *App) layoutMainWorkspace(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutMainWorkspace(gtx layout.Context, v frameView) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.layoutSidebar(gtx)
+					return a.layoutSidebar(gtx, v)
 				}),
 				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(12), Left: unit.Dp(22), Right: unit.Dp(22)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 						switch a.activeTab {
 						case tabSearch:
-							return a.layoutSearchView(gtx)
+							return a.layoutSearchView(gtx, v)
 						case tabPlaylists:
-							return a.layoutPlaylistsView(gtx)
+							return a.layoutPlaylistsView(gtx, v)
 						case tabCloud:
-							return a.layoutCloudView(gtx)
+							return a.layoutCloudView(gtx, v)
 						case tabSettings:
-							return a.layoutSettingsView(gtx)
+							return a.layoutSettingsView(gtx, v)
 						default:
-							return a.layoutLikedView(gtx)
+							return a.layoutLikedView(gtx, v)
 						}
 					})
 				}),
 			)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutBottomBar(gtx)
+			return a.layoutBottomBar(gtx, v)
 		}),
 	)
 }
 
-func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutSidebar(gtx layout.Context, v frameView) layout.Dimensions {
 	width := gtx.Dp(unit.Dp(210))
 	gtx.Constraints.Min.X = width
 	gtx.Constraints.Max.X = width
@@ -95,7 +97,7 @@ func (a *App) layoutSidebar(gtx layout.Context) layout.Dimensions {
 				)
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.layoutUserBox(gtx)
+				return a.layoutUserBox(gtx, v)
 			}),
 		)
 	})
@@ -138,8 +140,8 @@ func (a *App) navButton(gtx layout.Context, clk *widget.Clickable, title string,
 	})
 }
 
-func (a *App) layoutUserBox(gtx layout.Context) layout.Dimensions {
-	if a.snap.User != nil && a.snap.User.UserID > 0 {
+func (a *App) layoutUserBox(gtx layout.Context, v frameView) layout.Dimensions {
+	if v.snap.User != nil && v.snap.User.UserID > 0 {
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Stack{}.Layout(gtx,
@@ -151,7 +153,7 @@ func (a *App) layoutUserBox(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Label(a.th, unit.Sp(13), a.snap.User.Nickname)
+									lbl := material.Label(a.th, unit.Sp(13), v.snap.User.Nickname)
 									lbl.Font.Weight = font.SemiBold
 									lbl.Color = colTextPrimary
 									lbl.MaxLines = 1
@@ -175,7 +177,7 @@ func (a *App) layoutUserBox(gtx layout.Context) layout.Dimensions {
 	})
 }
 
-func (a *App) layoutSearchView(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutSearchView(gtx layout.Context, v frameView) layout.Dimensions {
 	for {
 		ev, ok := a.searchEditor.Update(gtx)
 		if !ok {
@@ -231,49 +233,49 @@ func (a *App) layoutSearchView(gtx layout.Context) layout.Dimensions {
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			if a.searchLoading {
+			if v.searchLoading {
 				return a.centerMsg(gtx, "正在检索网易云曲库...")
 			}
 			if a.searchType == 1000 {
-				return a.layoutPlaylistList(gtx, a.searchPlaylists, &a.searchPlList, &a.searchPlClicks, func(p protocol.Playlist) {
+				return a.layoutPlaylistList(gtx, v.searchPlaylists, &a.searchPlList, &a.searchPlClicks, func(p protocol.Playlist) {
 					a.openPlaylistDetail(p)
 					a.activeTab = tabPlaylists
 				})
 			}
-			if len(a.searchSongs) == 0 {
+			if len(v.searchSongs) == 0 {
 				return a.centerMsg(gtx, "输入关键词回车搜索单曲或歌单")
 			}
-			return a.layoutTrackTable(gtx, a.searchSongs, &a.searchTrackList, &a.searchRowState, false, 0)
+			return a.layoutTrackTable(gtx, v, v.searchSongs, &a.searchTrackList, &a.searchRowState, false, 0)
 		}),
 	)
 }
 
-func (a *App) layoutLikedView(gtx layout.Context) layout.Dimensions {
-	if a.snap.User == nil || a.snap.User.UserID == 0 {
+func (a *App) layoutLikedView(gtx layout.Context, v frameView) layout.Dimensions {
+	if v.snap.User == nil || v.snap.User.UserID == 0 {
 		return a.centerLoginPrompt(gtx, "请先扫码登录网易云账号以查看「我喜欢的音乐」")
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.viewHeader(gtx, "我喜欢的音乐", fmt.Sprintf("共 %d 首", len(a.likedTracks)), &a.btnRefreshLiked, "刷新", func() {
+			return a.viewHeader(gtx, "我喜欢的音乐", fmt.Sprintf("共 %d 首", len(v.likedTracks)), &a.btnRefreshLiked, "刷新", func() {
 				a.loadLikedTracks(true)
 			})
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			if a.likedLoading {
+			if v.likedLoading {
 				return a.centerMsg(gtx, "正在加载红心歌单...")
 			}
-			if len(a.likedTracks) == 0 {
+			if len(v.likedTracks) == 0 {
 				return a.centerMsg(gtx, "暂无红心曲目或点击右上角刷新")
 			}
-			return a.layoutTrackTable(gtx, a.likedTracks, &a.likedTrackList, &a.likedRowState, false, 0)
+			return a.layoutTrackTable(gtx, v, v.likedTracks, &a.likedTrackList, &a.likedRowState, false, 0)
 		}),
 	)
 }
 
-func (a *App) layoutPlaylistsView(gtx layout.Context) layout.Dimensions {
-	if a.selectedPlaylist != nil {
-		pid := a.selectedPlaylist.ID
+func (a *App) layoutPlaylistsView(gtx layout.Context, v frameView) layout.Dimensions {
+	if v.selectedPlaylist != nil {
+		pid := v.selectedPlaylist.ID
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
@@ -281,12 +283,12 @@ func (a *App) layoutPlaylistsView(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.pillButton(gtx, &a.btnPlBack, "← 所有歌单", false, func() {
-									a.selectedPlaylist = nil
+									a.clearSelectedPlaylist()
 								})
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Label(a.th, unit.Sp(18), a.selectedPlaylist.Name)
+								lbl := material.Label(a.th, unit.Sp(18), v.selectedPlaylist.Name)
 								lbl.Font.Weight = font.Bold
 								lbl.Color = colTextPrimary
 								lbl.MaxLines = 1
@@ -295,53 +297,53 @@ func (a *App) layoutPlaylistsView(gtx layout.Context) layout.Dimensions {
 						)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if len(a.playlistTracks) == 0 {
+						if len(v.playlistTracks) == 0 {
 							return layout.Dimensions{}
 						}
 						return a.pillButton(gtx, &a.btnPlPlayAll, "▶ 播放全部", true, func() {
-							a.playQueue(a.playlistTracks, 0)
+							a.playQueue(v.playlistTracks, 0)
 						})
 					}),
 				)
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				if a.playlistTrackLoading {
+				if v.playlistTrackLoading {
 					return a.centerMsg(gtx, "正在加载歌单曲目...")
 				}
-				return a.layoutTrackTable(gtx, a.playlistTracks, &a.plDetailList, &a.plDetailRowState, true, pid)
+				return a.layoutTrackTable(gtx, v, v.playlistTracks, &a.plDetailList, &a.plDetailRowState, true, pid)
 			}),
 		)
 	}
 
-	if a.snap.User == nil || a.snap.User.UserID == 0 {
+	if v.snap.User == nil || v.snap.User.UserID == 0 {
 		return a.centerLoginPrompt(gtx, "请先扫码登录查看你的歌单")
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.viewHeader(gtx, "我的歌单", fmt.Sprintf("%d 个歌单", len(a.playlists)), &a.btnRefreshPl, "刷新", func() {
+			return a.viewHeader(gtx, "我的歌单", fmt.Sprintf("%d 个歌单", len(v.playlists)), &a.btnRefreshPl, "刷新", func() {
 				a.loadPlaylists(true)
 			})
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			if a.playlistsLoading {
+			if v.playlistsLoading {
 				return a.centerMsg(gtx, "正在加载歌单...")
 			}
-			return a.layoutPlaylistList(gtx, a.playlists, &a.playlistsList, &a.playlistClicks, func(p protocol.Playlist) {
+			return a.layoutPlaylistList(gtx, v.playlists, &a.playlistsList, &a.playlistClicks, func(p protocol.Playlist) {
 				a.openPlaylistDetail(p)
 			})
 		}),
 	)
 }
 
-func (a *App) layoutCloudView(gtx layout.Context) layout.Dimensions {
-	if a.snap.User == nil || a.snap.User.UserID == 0 {
+func (a *App) layoutCloudView(gtx layout.Context, v frameView) layout.Dimensions {
+	if v.snap.User == nil || v.snap.User.UserID == 0 {
 		return a.centerLoginPrompt(gtx, "请先扫码登录查看网易云音乐云盘")
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			sub := fmt.Sprintf("已加载 %d / 共 %d 首", len(a.cloudTracks), a.cloudTotal)
+			sub := fmt.Sprintf("已加载 %d / 共 %d 首", len(v.cloudTracks), v.cloudTotal)
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
@@ -362,7 +364,7 @@ func (a *App) layoutCloudView(gtx layout.Context) layout.Dimensions {
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if !a.cloudHasMore {
+							if !v.cloudHasMore {
 								return layout.Dimensions{}
 							}
 							return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -382,19 +384,19 @@ func (a *App) layoutCloudView(gtx layout.Context) layout.Dimensions {
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			if a.cloudLoading && len(a.cloudTracks) == 0 {
+			if v.cloudLoading && len(v.cloudTracks) == 0 {
 				return a.centerMsg(gtx, "正在加载音乐云盘...")
 			}
-			if len(a.cloudTracks) == 0 {
+			if len(v.cloudTracks) == 0 {
 				return a.centerMsg(gtx, "云盘为空")
 			}
-			return a.layoutTrackTable(gtx, a.cloudTracks, &a.cloudTrackList, &a.cloudRowState, false, 0)
+			return a.layoutTrackTable(gtx, v, v.cloudTracks, &a.cloudTrackList, &a.cloudRowState, false, 0)
 		}),
 	)
 }
 
-func (a *App) layoutSettingsView(gtx layout.Context) layout.Dimensions {
-	snap := a.snap
+func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensions {
+	snap := v.snap
 	ls := material.List(a.th, &a.settingsList)
 	items := []layout.Widget{
 		func(gtx layout.Context) layout.Dimensions {
@@ -616,13 +618,13 @@ type trackRowWidgets struct {
 	extraBtn widget.Clickable
 }
 
-func (a *App) layoutTrackTable(gtx layout.Context, tracks []protocol.Track, listState *widget.List, rowStates *[]trackRowWidgets, inPlaylist bool, pid int64) layout.Dimensions {
+func (a *App) layoutTrackTable(gtx layout.Context, v frameView, tracks []protocol.Track, listState *widget.List, rowStates *[]trackRowWidgets, inPlaylist bool, pid int64) layout.Dimensions {
 	if len(*rowStates) != len(tracks) {
 		*rowStates = make([]trackRowWidgets, len(tracks))
 	}
 	var curID int64
-	if a.snap.Current != nil {
-		curID = a.snap.Current.ID
+	if v.snap.Current != nil {
+		curID = v.snap.Current.ID
 	}
 
 	ls := material.List(a.th, listState)
@@ -636,13 +638,7 @@ func (a *App) layoutTrackTable(gtx layout.Context, tracks []protocol.Track, list
 				a.playQueue(tracks, idx)
 			}
 			if rw.heartBtn.Clicked(gtx) {
-				nextLike := !tr.Liked
-				tracks[idx].Liked = nextLike
-				a.sendControl(protocol.ControlRequest{
-					Action:  "like",
-					TrackID: tr.ID,
-					Liked:   &nextLike,
-				})
+				a.toggleTrackLike(tr.ID, !tr.Liked)
 			}
 			if rw.extraBtn.Clicked(gtx) {
 				if inPlaylist {
@@ -736,7 +732,7 @@ func (a *App) layoutTrackTable(gtx layout.Context, tracks []protocol.Track, list
 								})
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if len(a.playlists) == 0 && !inPlaylist {
+								if len(v.playlists) == 0 && !inPlaylist {
 									return layout.Dimensions{}
 								}
 								lblTxt := "+"
@@ -762,8 +758,8 @@ func (a *App) layoutTrackTable(gtx layout.Context, tracks []protocol.Track, list
 	})
 }
 
-func (a *App) layoutBottomBar(gtx layout.Context) layout.Dimensions {
-	snap := a.snap
+func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions {
+	snap := v.snap
 	h := gtx.Dp(unit.Dp(74))
 	gtx.Constraints.Min.Y = h
 	gtx.Constraints.Max.Y = h
@@ -845,7 +841,7 @@ func (a *App) layoutBottomBar(gtx layout.Context) layout.Dimensions {
 			layout.Flexed(0.30, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceStart}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutVolumeSlider(gtx, 85)
+						return a.layoutVolumeSlider(gtx, v, 85)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -922,15 +918,30 @@ func (a *App) layoutSeekSlider(gtx layout.Context, snap protocol.PlayerSnapshot,
 	)
 }
 
-func (a *App) layoutVolumeSlider(gtx layout.Context, dpWidth int) layout.Dimensions {
-	if a.volFloat.Update(gtx) {
-		a.volDragging = a.volFloat.Dragging()
-		a.sendControl(protocol.ControlRequest{Action: "volume", Volume: float64(a.volFloat.Value)})
-	} else {
-		a.volDragging = a.volFloat.Dragging()
+func (a *App) layoutVolumeSlider(gtx layout.Context, v frameView, dpWidth int) layout.Dimensions {
+	now := gtx.Now
+	changed := a.volFloat.Update(gtx)
+	dragging := a.volFloat.Dragging()
+	if changed {
+		a.volHoldUntil = now.Add(450 * time.Millisecond)
+		if !dragging || now.Sub(a.volLastSentAt) >= 80*time.Millisecond {
+			if !dragging || math.Abs(float64(a.volFloat.Value-a.volLastSentVal)) >= 0.005 {
+				a.volLastSentAt = now
+				a.volLastSentVal = a.volFloat.Value
+				a.sendVolume(float64(a.volFloat.Value))
+			}
+		}
+	} else if a.volDragging && !dragging {
+		a.volHoldUntil = now.Add(450 * time.Millisecond)
+		if math.Abs(float64(a.volFloat.Value-a.volLastSentVal)) >= 0.001 {
+			a.volLastSentAt = now
+			a.volLastSentVal = a.volFloat.Value
+			a.sendVolume(float64(a.volFloat.Value))
+		}
 	}
-	if !a.volDragging {
-		a.volFloat.Value = float32(a.snap.Volume)
+	a.volDragging = dragging
+	if !dragging && !now.Before(a.volHoldUntil) {
+		a.volFloat.Value = float32(v.snap.Volume)
 	}
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1046,7 +1057,7 @@ func (a *App) centerLoginPrompt(gtx layout.Context, txt string) layout.Dimension
 	})
 }
 
-func (a *App) layoutQRModal(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutQRModal(gtx layout.Context, v frameView) layout.Dimensions {
 	paint.FillShape(gtx.Ops, color.NRGBA{R: 5, G: 8, B: 14, A: 195}, clip.Rect{Max: gtx.Constraints.Max}.Op())
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Stack{}.Layout(gtx,
@@ -1068,9 +1079,9 @@ func (a *App) layoutQRModal(gtx layout.Context) layout.Dimensions {
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							sz := image.Pt(gtx.Dp(unit.Dp(220)), gtx.Dp(unit.Dp(220)))
 							gtx.Constraints = layout.Exact(sz)
-							if a.qrReady {
+							if v.qrReady {
 								defer clip.UniformRRect(image.Rectangle{Max: sz}, gtx.Dp(unit.Dp(10))).Push(gtx.Ops).Pop()
-								return widget.Image{Src: a.qrOp, Fit: widget.Contain, Position: layout.Center}.Layout(gtx)
+								return widget.Image{Src: v.qrOp, Fit: widget.Contain, Position: layout.Center}.Layout(gtx)
 							}
 							fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(10)), colSurfaceHi)
 							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1081,7 +1092,7 @@ func (a *App) layoutQRModal(gtx layout.Context) layout.Dimensions {
 						}),
 						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(13), a.qrStatus)
+							lbl := material.Label(a.th, unit.Sp(13), v.qrStatus)
 							lbl.Color = colAccent
 							return lbl.Layout(gtx)
 						}),
@@ -1098,7 +1109,7 @@ func (a *App) layoutQRModal(gtx layout.Context) layout.Dimensions {
 	})
 }
 
-func (a *App) layoutAddPlaylistModal(gtx layout.Context) layout.Dimensions {
+func (a *App) layoutAddPlaylistModal(gtx layout.Context, v frameView) layout.Dimensions {
 	if a.addTargetTrack == nil {
 		return layout.Dimensions{}
 	}
@@ -1115,8 +1126,8 @@ func (a *App) layoutAddPlaylistModal(gtx layout.Context) layout.Dimensions {
 			}),
 			layout.Stacked(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(16), Left: unit.Dp(20), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					if len(a.addPlClicks) != len(a.playlists) {
-						a.addPlClicks = make([]widget.Clickable, len(a.playlists))
+					if len(a.addPlClicks) != len(v.playlists) {
+						a.addPlClicks = make([]widget.Clickable, len(v.playlists))
 					}
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1129,13 +1140,15 @@ func (a *App) layoutAddPlaylistModal(gtx layout.Context) layout.Dimensions {
 						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							ls := material.List(a.th, &a.addPlList)
-							return ls.Layout(gtx, len(a.playlists), func(gtx layout.Context, i int) layout.Dimensions {
-								pl := a.playlists[i]
+							return ls.Layout(gtx, len(v.playlists), func(gtx layout.Context, i int) layout.Dimensions {
+								pl := v.playlists[i]
 								clk := &a.addPlClicks[i]
 								return a.navButton(gtx, clk, pl.Name, false, func() {
-									tid := a.addTargetTrack.ID
-									a.addTargetTrack = nil
-									a.manipulatePlaylist("add", pl.ID, tid)
+									if a.addTargetTrack != nil {
+										tid := a.addTargetTrack.ID
+										a.addTargetTrack = nil
+										a.manipulatePlaylist("add", pl.ID, tid)
+									}
 								})
 							})
 						}),
