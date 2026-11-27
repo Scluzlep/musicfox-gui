@@ -1,0 +1,876 @@
+package main
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+	"github.com/Scluzlep/musicfox-gui/internal/lyric"
+	"github.com/Scluzlep/musicfox-gui/internal/netease"
+	"github.com/Scluzlep/musicfox-gui/internal/player"
+	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
+)
+
+type coreService struct {
+	mu       sync.RWMutex
+	cfg      config.Config
+	ncm      *netease.Client
+	player   *player.Engine
+	winMgr   *win32.Manager
+	token    string
+	addr     string
+	server   *http.Server
+	quitOnce sync.Once
+	quitCh   chan struct{}
+
+	user       *protocol.UserProfile
+	queue      []protocol.Track
+	queueIndex int
+	current    *protocol.Track
+	lyrics     []protocol.LyricLine
+	statusNote string
+
+	subMu       sync.Mutex
+	subscribers map[chan protocol.PlayerSnapshot]struct{}
+
+	uiMu  sync.Mutex
+	uiPid int
+}
+
+type persistedQueue struct {
+	Queue []protocol.Track `json:"queue"`
+	Index int              `json:"index"`
+}
+
+func main() {
+	win32.EnableDPIAwareness()
+
+	if len(os.Args) > 1 && os.Args[1] == "--elevated-relaunch" {
+		if c, err := protocol.NewClientFromDaemonFile(); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = c.Control(ctx, protocol.ControlRequest{Action: "quit"})
+			cancel()
+			for i := 0; i < 20; i++ {
+				time.Sleep(100 * time.Millisecond)
+				ctx2, cancel2 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+				err := c.Ping(ctx2)
+				cancel2()
+				if err != nil {
+					break
+				}
+			}
+		}
+	} else if c, err := protocol.NewClientFromDaemonFile(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := c.Ping(ctx)
+		cancel()
+		if err == nil {
+			// Core already running: focus/open UI and exit duplicate launch cleanly.
+			ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+			_ = c.Control(ctx2, protocol.ControlRequest{Action: "open_ui"})
+			cancel2()
+			return
+		}
+	}
+
+	jar, err := config.NewPersistentCookieJar()
+	if err != nil {
+		os.Exit(1)
+	}
+	cfg := config.LoadConfig()
+	ncm := netease.NewClient(jar)
+
+	svc := &coreService{
+		cfg:         cfg,
+		ncm:         ncm,
+		token:       config.NewToken(),
+		quitCh:      make(chan struct{}),
+		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
+		queueIndex:  -1,
+	}
+	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
+	svc.loadSavedQueue()
+
+	if ncm.HasLoginCookie() {
+		if prof, err := ncm.AccountInfo(); err == nil {
+			svc.user = prof
+			go func(uid int64) {
+				_ = svc.ncm.RefreshLikes(uid)
+				svc.refreshQueueLikeFlags()
+			}(prof.UserID)
+		}
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		os.Exit(1)
+	}
+	svc.addr = ln.Addr().String()
+	svc.server = &http.Server{Handler: svc.routes()}
+	if err := config.SaveDaemonInfo(config.DaemonInfo{
+		Addr:  svc.addr,
+		Token: svc.token,
+		PID:   os.Getpid(),
+	}); err != nil {
+		os.Exit(1)
+	}
+
+	mgr, err := win32.StartManager(cfg, win32.ActionCallbacks{
+		OnToggle:       svc.togglePlay,
+		OnNext:         func() { svc.stepTrack(1) },
+		OnPrev:         func() { svc.stepTrack(-1) },
+		OnLike:         svc.toggleLikeCurrent,
+		OnToggleLock:   svc.toggleLyricLock,
+		OnToggleDouble: svc.toggleDoubleLine,
+		OnToggleTriple: svc.toggleTripleClick,
+		OnResetTopEdge: svc.resetTopEdge,
+		OnOpenUI:       svc.openUI,
+		OnQuit:         svc.shutdown,
+		OnPositionSaved: func(x, y int, fontSize float32) {
+			svc.mu.Lock()
+			svc.cfg.Lyric.X = x
+			svc.cfg.Lyric.Y = y
+			svc.cfg.Lyric.FontSize = fontSize
+			c := svc.cfg
+			svc.mu.Unlock()
+			_ = config.SaveConfig(c)
+		},
+	})
+	if err != nil {
+		os.Exit(1)
+	}
+	svc.winMgr = mgr
+
+	go func() {
+		_ = svc.server.Serve(ln)
+	}()
+	go svc.tickerLoop()
+
+	<-svc.quitCh
+	svc.cleanup()
+}
+
+func (s *coreService) cleanup() {
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	_ = s.server.Shutdown(ctx)
+	cancel()
+	s.player.Close()
+	if s.winMgr != nil {
+		s.winMgr.Close()
+	}
+	config.RemoveDaemonInfo()
+}
+
+func (s *coreService) shutdown() {
+	s.quitOnce.Do(func() {
+		close(s.quitCh)
+	})
+}
+
+func (s *coreService) loadSavedQueue() {
+	dir, err := config.DataDir()
+	if err != nil {
+		return
+	}
+	var saved persistedQueue
+	if err := config.ReadJSON(filepath.Join(dir, "queue.json"), &saved); err != nil {
+		return
+	}
+	if len(saved.Queue) == 0 {
+		return
+	}
+	s.queue = saved.Queue
+	if saved.Index >= 0 && saved.Index < len(saved.Queue) {
+		s.queueIndex = saved.Index
+		tr := saved.Queue[saved.Index]
+		s.current = &tr
+	}
+}
+
+func (s *coreService) saveQueueAsync() {
+	s.mu.RLock()
+	cp := make([]protocol.Track, len(s.queue))
+	copy(cp, s.queue)
+	idx := s.queueIndex
+	s.mu.RUnlock()
+
+	go func() {
+		dir, err := config.DataDir()
+		if err != nil {
+			return
+		}
+		_ = config.WriteJSONAtomic(filepath.Join(dir, "queue.json"), persistedQueue{
+			Queue: cp,
+			Index: idx,
+		})
+	}()
+}
+
+func (s *coreService) refreshQueueLikeFlags() {
+	s.mu.Lock()
+	for i := range s.queue {
+		s.queue[i].Liked = s.ncm.IsLiked(s.queue[i].ID)
+	}
+	if s.current != nil {
+		s.current.Liked = s.ncm.IsLiked(s.current.ID)
+	}
+	s.mu.Unlock()
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) tickerLoop() {
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+
+	tickCount := 0
+	for {
+		select {
+		case <-s.quitCh:
+			return
+		case <-ticker.C:
+			tickCount++
+			snap := s.buildSnapshot(true)
+			s.pushOverlay(snap)
+			if snap.Playing || tickCount%6 == 0 {
+				s.broadcast(snap)
+			}
+		}
+	}
+}
+
+func (s *coreService) pushOverlay(snap protocol.PlayerSnapshot) {
+	if s.winMgr == nil {
+		return
+	}
+	var line1, line2 string
+	if snap.ActiveLine >= 0 && snap.ActiveLine < len(snap.Lyrics) {
+		cur := snap.Lyrics[snap.ActiveLine]
+		line1 = cur.Text
+		if snap.DoubleLine {
+			if cur.Translation != "" {
+				line2 = cur.Translation
+			} else if snap.ActiveLine+1 < len(snap.Lyrics) {
+				line2 = snap.Lyrics[snap.ActiveLine+1].Text
+			}
+		}
+	} else if snap.Current != nil && len(snap.Lyrics) == 0 {
+		line1 = snap.Current.Name
+		if snap.DoubleLine {
+			line2 = snap.Current.Artist
+		}
+	}
+	s.winMgr.UpdateLyric(win32.OverlayState{
+		Line1:      line1,
+		Line2:      line2,
+		SweepRatio: snap.WordProgress,
+		Locked:     snap.LyricLocked,
+		DoubleLine: snap.DoubleLine,
+		Playing:    snap.Playing,
+	})
+}
+
+func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
+	posMs, durMs, playing := s.player.PositionMs()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if durMs <= 0 && s.current != nil {
+		durMs = s.current.DurationMs
+	}
+	activeLine, sweep := lyric.ComputeProgress(s.lyrics, posMs+s.cfg.Lyric.OffsetMs)
+
+	var curCopy *protocol.Track
+	if s.current != nil {
+		c := *s.current
+		c.Liked = s.ncm.IsLiked(c.ID)
+		curCopy = &c
+	}
+	var userCopy *protocol.UserProfile
+	if s.user != nil {
+		u := *s.user
+		userCopy = &u
+	}
+
+	snap := protocol.PlayerSnapshot{
+		Playing:      playing,
+		PositionMs:   posMs,
+		DurationMs:   durMs,
+		Volume:       s.player.Volume(),
+		PlayMode:     s.cfg.PlayMode,
+		Quality:      s.cfg.Quality,
+		Current:      curCopy,
+		QueueIndex:   s.queueIndex,
+		Lyrics:       s.lyrics,
+		ActiveLine:   activeLine,
+		WordProgress: sweep,
+		LyricLocked:  s.cfg.Lyric.Locked,
+		DoubleLine:   s.cfg.Lyric.DoubleLine,
+		TripleClick:  s.cfg.Lyric.TripleClickControl,
+		OffsetMs:     s.cfg.Lyric.OffsetMs,
+		IsAdmin:      win32.IsElevated(),
+		StatusNote:   s.statusNote,
+		User:         userCopy,
+	}
+	if !lite && len(s.queue) > 0 {
+		snap.Queue = make([]protocol.Track, len(s.queue))
+		copy(snap.Queue, s.queue)
+	}
+	return snap
+}
+
+func (s *coreService) broadcastSnapshot() {
+	snap := s.buildSnapshot(true)
+	s.pushOverlay(snap)
+	s.broadcast(snap)
+}
+
+func (s *coreService) broadcast(snap protocol.PlayerSnapshot) {
+	s.subMu.Lock()
+	defer s.subMu.Unlock()
+	for ch := range s.subMu {
+		select {
+		case ch <- snap:
+		default:
+			// Drop stale frame if slow consumer
+			select {
+			case <-ch:
+			default:
+			}
+			select {
+			case ch <- snap:
+			default:
+			}
+		}
+	}
+}
+
+func (s *coreService) playAtIndex(idx int) {
+	s.mu.Lock()
+	if idx < 0 || idx >= len(s.queue) {
+		s.mu.Unlock()
+		return
+	}
+	s.queueIndex = idx
+	tr := s.queue[idx]
+	tr.Liked = s.ncm.IsLiked(tr.ID)
+	s.current = &tr
+	s.lyrics = nil
+	s.statusNote = ""
+	quality := s.cfg.Quality
+	s.mu.Unlock()
+
+	s.saveQueueAsync()
+	s.broadcastSnapshot()
+
+	// Fetch lyrics concurrently with audio stream resolution.
+	go func(songID int64) {
+		lines, err := s.ncm.Lyrics(songID)
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.current != nil && s.current.ID == songID {
+			s.lyrics = lines
+		}
+		s.mu.Unlock()
+		s.broadcastSnapshot()
+	}(tr.ID)
+
+	go func(track protocol.Track, qual string) {
+		audioURL, ext, err := s.ncm.SongURL(track.ID, qual)
+		if err != nil {
+			s.mu.Lock()
+			if s.current != nil && s.current.ID == track.ID {
+				s.statusNote = "播放失败: " + err.Error()
+			}
+			s.mu.Unlock()
+			s.broadcastSnapshot()
+			return
+		}
+		s.mu.RLock()
+		stillSame := s.current != nil && s.current.ID == track.ID
+		s.mu.RUnlock()
+		if !stillSame {
+			return
+		}
+		if err := s.player.PlayURL(audioURL, ext, track.DurationMs); err != nil {
+			s.mu.Lock()
+			if s.current != nil && s.current.ID == track.ID {
+				s.statusNote = "解码失败: " + err.Error()
+			}
+			s.mu.Unlock()
+		}
+		s.broadcastSnapshot()
+	}(tr, quality)
+}
+
+func (s *coreService) togglePlay() {
+	s.mu.RLock()
+	cur := s.current
+	idx := s.queueIndex
+	s.mu.RUnlock()
+
+	_, _, playing := s.player.PositionMs()
+	if playing {
+		s.player.Pause()
+		s.broadcastSnapshot()
+		return
+	}
+	// Resume if loaded, else start saved queue track
+	posMs, durMs, _ := s.player.PositionMs()
+	if posMs > 0 || durMs > 0 {
+		s.player.Resume()
+		if _, _, nowPlaying := s.player.PositionMs(); nowPlaying {
+			s.broadcastSnapshot()
+			return
+		}
+	}
+	if cur != nil && idx >= 0 {
+		s.playAtIndex(idx)
+	}
+}
+
+func (s *coreService) stepTrack(delta int) {
+	s.mu.RLock()
+	n := len(s.queue)
+	idx := s.queueIndex
+	mode := s.cfg.PlayMode
+	s.mu.RUnlock()
+	if n == 0 {
+		return
+	}
+	var next int
+	if mode == "shuffle" && n > 1 {
+		next = rand.IntN(n)
+		if next == idx {
+			next = (idx + 1) % n
+		}
+	} else {
+		next = (idx + delta) % n
+		if next < 0 {
+			next += n
+		}
+	}
+	s.playAtIndex(next)
+}
+
+func (s *coreService) onTrackEnded() {
+	s.mu.RLock()
+	n := len(s.queue)
+	idx := s.queueIndex
+	mode := s.cfg.PlayMode
+	s.mu.RUnlock()
+	if n == 0 {
+		return
+	}
+	switch mode {
+	case "single":
+		s.playAtIndex(idx)
+	case "shuffle":
+		s.stepTrack(1)
+	default:
+		s.stepTrack(1)
+	}
+}
+
+func (s *coreService) toggleLikeCurrent() {
+	s.mu.RLock()
+	cur := s.current
+	s.mu.RUnlock()
+	if cur == nil {
+		return
+	}
+	next := !s.ncm.IsLiked(cur.ID)
+	_ = s.ncm.SetLike(cur.ID, next)
+	s.refreshQueueLikeFlags()
+}
+
+func (s *coreService) toggleLyricLock() {
+	s.mu.Lock()
+	s.cfg.Lyric.Locked = !s.cfg.Lyric.Locked
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(cfg)
+	}
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) toggleDoubleLine() {
+	s.mu.Lock()
+	s.cfg.Lyric.DoubleLine = !s.cfg.Lyric.DoubleLine
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(cfg)
+	}
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) toggleTripleClick() {
+	s.mu.Lock()
+	s.cfg.Lyric.TripleClickControl = !s.cfg.Lyric.TripleClickControl
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(cfg)
+	}
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) resetTopEdge() {
+	s.mu.Lock()
+	s.cfg.Lyric.X = -1
+	s.cfg.Lyric.Y = -3
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(cfg)
+	}
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) openUI() {
+	if win32.FocusWindowByTitle("Musicfox GUI") {
+		return
+	}
+	s.uiMu.Lock()
+	if s.uiPid != 0 {
+		if proc, err := os.FindProcess(s.uiPid); err == nil {
+			_ = proc
+		}
+	}
+	s.uiMu.Unlock()
+
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	uiPath := filepath.Join(filepath.Dir(exe), "musicfox-ui.exe")
+	proc, err := win32.StartDetached(uiPath)
+	if err != nil {
+		return
+	}
+	s.uiMu.Lock()
+	s.uiPid = proc.Pid
+	s.uiMu.Unlock()
+}
+
+func (s *coreService) routes() http.Handler {
+	mux := http.NewServeMux()
+	auth := func(next http.HandlerFunc) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			tok := r.Header.Get(protocol.TokenHeader)
+			if subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next(w, r)
+		}
+	}
+
+	mux.HandleFunc("/api/ping", auth(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	}))
+
+	mux.HandleFunc("/api/state", auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, s.buildSnapshot(false))
+	}))
+
+	mux.HandleFunc("/api/events", auth(func(w http.ResponseWriter, r *http.Request) {
+		flusher, ok := w.(http.Flusher)
+		if !ok {
+			http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+
+		ch := make(chan protocol.PlayerSnapshot, 4)
+		s.subMu.Lock()
+		s.subscribers[ch] = struct{}{}
+		s.subMu.Unlock()
+		defer func() {
+			s.subMu.Lock()
+			delete(s.subscribers, ch)
+			s.subMu.Unlock()
+		}()
+
+		writeSSE(w, flusher, s.buildSnapshot(true))
+		for {
+			select {
+			case <-r.Context().Done():
+				return
+			case <-s.quitCh:
+				return
+			case snap := <-ch:
+				writeSSE(w, flusher, snap)
+			}
+		}
+	}))
+
+	mux.HandleFunc("/api/control", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.ControlRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		s.handleControl(req)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/login/qr/start", auth(func(w http.ResponseWriter, r *http.Request) {
+		res, err := s.ncm.StartQRLogin()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/login/qr/check", auth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			UniKey string `json:"unikey"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := s.ncm.CheckQRLogin(body.UniKey)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		if res.Code == 803 && res.Profile != nil {
+			s.mu.Lock()
+			s.user = res.Profile
+			s.mu.Unlock()
+			_ = s.ncm.RefreshLikes(res.Profile.UserID)
+			s.refreshQueueLikeFlags()
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/logout", auth(func(w http.ResponseWriter, r *http.Request) {
+		s.ncm.Logout()
+		s.mu.Lock()
+		s.user = nil
+		s.mu.Unlock()
+		s.broadcastSnapshot()
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/playlists", auth(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		u := s.user
+		s.mu.RUnlock()
+		if u == nil || u.UserID == 0 {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		}
+		_ = s.ncm.RefreshLikes(u.UserID)
+		pls, err := s.ncm.UserPlaylists(u.UserID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, pls)
+	}))
+
+	mux.HandleFunc("/api/playlist/tracks", auth(func(w http.ResponseWriter, r *http.Request) {
+		pid, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || pid <= 0 {
+			http.Error(w, "invalid playlist id", http.StatusBadRequest)
+			return
+		}
+		tracks, err := s.ncm.PlaylistTracks(pid)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, tracks)
+	}))
+
+	mux.HandleFunc("/api/cloud", auth(func(w http.ResponseWriter, r *http.Request) {
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if limit <= 0 {
+			limit = 100
+		}
+		res, err := s.ncm.CloudTracks(limit, offset)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/search", auth(func(w http.ResponseWriter, r *http.Request) {
+		q := strings.TrimSpace(r.URL.Query().Get("q"))
+		typ, _ := strconv.Atoi(r.URL.Query().Get("type"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if q == "" {
+			writeJSON(w, http.StatusOK, protocol.SearchResponse{})
+			return
+		}
+		res, err := s.ncm.Search(q, typ, limit, offset)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/playlist/manipulate", auth(func(w http.ResponseWriter, r *http.Request) {
+		var req protocol.ManipulatePlaylistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.ManipulatePlaylist(req.Op, req.Pid, req.TrackID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	return mux
+}
+
+func (s *coreService) handleControl(req protocol.ControlRequest) {
+	switch req.Action {
+	case "play":
+		s.player.Resume()
+		s.broadcastSnapshot()
+	case "pause":
+		s.player.Pause()
+		s.broadcastSnapshot()
+	case "toggle":
+		s.togglePlay()
+	case "next":
+		s.stepTrack(1)
+	case "prev":
+		s.stepTrack(-1)
+	case "seek":
+		_ = s.player.SeekMs(req.Position)
+		s.broadcastSnapshot()
+	case "volume":
+		s.player.SetVolume(req.Volume)
+		s.mu.Lock()
+		s.cfg.Volume = s.player.Volume()
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "mode":
+		if req.Mode == "list" || req.Mode == "single" || req.Mode == "shuffle" {
+			s.mu.Lock()
+			s.cfg.PlayMode = req.Mode
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "quality":
+		if req.Quality != "" {
+			s.mu.Lock()
+			s.cfg.Quality = req.Quality
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "play_queue":
+		if len(req.Queue) > 0 {
+			idx := req.Index
+			if idx < 0 || idx >= len(req.Queue) {
+				idx = 0
+			}
+			s.mu.Lock()
+			s.queue = req.Queue
+			s.mu.Unlock()
+			s.playAtIndex(idx)
+		}
+	case "like":
+		if req.TrackID > 0 {
+			like := !s.ncm.IsLiked(req.TrackID)
+			if req.Liked != nil {
+				like = *req.Liked
+			}
+			_ = s.ncm.SetLike(req.TrackID, like)
+			s.refreshQueueLikeFlags()
+		} else {
+			s.toggleLikeCurrent()
+		}
+	case "lyric_lock":
+		if req.Locked != nil {
+			s.mu.Lock()
+			s.cfg.Lyric.Locked = *req.Locked
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			if s.winMgr != nil {
+				s.winMgr.ApplyConfig(cfg)
+			}
+			s.broadcastSnapshot()
+		} else {
+			s.toggleLyricLock()
+		}
+	case "lyric_double_line":
+		s.toggleDoubleLine()
+	case "lyric_triple_click":
+		s.toggleTripleClick()
+	case "lyric_reset_top":
+		s.resetTopEdge()
+	case "lyric_offset":
+		s.mu.Lock()
+		s.cfg.Lyric.OffsetMs += req.DeltaMs
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "open_ui":
+		s.openUI()
+	case "quit":
+		s.shutdown()
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeSSE(w http.ResponseWriter, flusher http.Flusher, snap protocol.PlayerSnapshot) {
+	data, err := json.Marshal(snap)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	flusher.Flush()
+}

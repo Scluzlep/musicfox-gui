@@ -1,0 +1,448 @@
+//go:build windows
+
+package win32
+
+import (
+	"fmt"
+	"runtime"
+	"sync"
+	"syscall"
+	"unsafe"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+)
+
+const (
+	wsPopup           = 0x80000000
+	wsExTopmost       = 0x00000008
+	wsExTransparent   = 0x00000020
+	wsExToolWindow    = 0x00000080
+	wsExLayered       = 0x00080000
+	wsExNoActivate    = 0x08000000
+	swShowNA          = 8
+	swHide            = 0
+	swpNoSize         = 0x0001
+	swpNoMove         = 0x0002
+	swpNoActivate     = 0x0010
+	swpFrameChanged   = 0x0020
+	gwlExStyle        = -20
+	hwndTopmost       = ^uintptr(0) // (HWND)-1
+	wmDestroy         = 0x0002
+	wmPaint           = 0x000F
+	wmClose           = 0x0010
+	wmMouseActivate   = 0x0021
+	wmNcHitTest       = 0x0084
+	wmCommand         = 0x0111
+	wmTimer           = 0x0113
+	wmMouseMove       = 0x0200
+	wmLButtonDown     = 0x0201
+	wmLButtonUp       = 0x0202
+	wmLButtonDblClk   = 0x0203
+	wmRButtonUp       = 0x0205
+	wmMouseWheel      = 0x020A
+	wmHotKey          = 0x0312
+	wmInput           = 0x00FF
+	wmAppUpdateLyric  = 0x8001
+	wmAppApplyConfig  = 0x8002
+	wmAppQuit         = 0x8003
+	wmTrayCallback    = 0x8010
+	maNoActivate      = 3
+	htClient          = 1
+	htTransparent     = ^uintptr(0) // -1
+	timerTopmostGuard = 1
+)
+
+var (
+	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
+	procDestroyWindow      = user32.NewProc("DestroyWindow")
+	procDefWindowProcW     = user32.NewProc("DefWindowProcW")
+	procGetMessageW        = user32.NewProc("GetMessageW")
+	procTranslateMessage   = user32.NewProc("TranslateMessage")
+	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
+	procPostMessageW       = user32.NewProc("PostMessageW")
+	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
+	procShowWindow         = user32.NewProc("ShowWindow")
+	procSetWindowPos       = user32.NewProc("SetWindowPos")
+	procGetWindowLongPtrW  = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW  = user32.NewProc("SetWindowLongPtrW")
+	procGetCursorPos       = user32.NewProc("GetCursorPos")
+	procSetCapture         = user32.NewProc("SetCapture")
+	procReleaseCapture     = user32.NewProc("ReleaseCapture")
+	procSetTimer           = user32.NewProc("SetTimer")
+	procKillTimer          = user32.NewProc("KillTimer")
+	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+)
+
+type ActionCallbacks struct {
+	OnToggle        func()
+	OnNext          func()
+	OnPrev          func()
+	OnLike          func()
+	OnToggleLock    func()
+	OnToggleDouble  func()
+	OnToggleTriple  func()
+	OnResetTopEdge  func()
+	OnOpenUI        func()
+	OnQuit          func()
+	OnPositionSaved func(x, y int, fontSize float32)
+}
+
+type OverlayState struct {
+	Line1      string
+	Line2      string
+	SweepRatio float64
+	Locked     bool
+	DoubleLine bool
+	Playing    bool
+}
+
+type Manager struct {
+	mu       sync.RWMutex
+	cfg      config.Config
+	state    OverlayState
+	cb       ActionCallbacks
+	hwnd     uintptr
+	ready    chan error
+	done     chan struct{}
+	overlay  *lyricOverlay
+	hotkeys  *hotkeyManager
+	tray     *trayManager
+	dragging bool
+	dragCurX int32
+	dragCurY int32
+	dragWinX int
+	dragWinY int
+}
+
+var (
+	activeManagerMu sync.Mutex
+	activeManager   *Manager
+	wndProcCB       = syscall.NewCallback(globalWndProc)
+)
+
+type wndClassExW struct {
+	Size       uint32
+	Style      uint32
+	WndProc    uintptr
+	ClsExtra   int32
+	WndExtra   int32
+	Instance   uintptr
+	Icon       uintptr
+	Cursor     uintptr
+	Background uintptr
+	MenuName   *uint16
+	ClassName  *uint16
+	IconSm     uintptr
+}
+
+type point struct {
+	X int32
+	Y int32
+}
+
+type msg struct {
+	HWnd    uintptr
+	Message uint32
+	WParam  uintptr
+	LParam  uintptr
+	Time    uint32
+	Pt      point
+}
+
+func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
+	m := &Manager{
+		cfg:   cfg,
+		cb:    cb,
+		ready: make(chan error, 1),
+		done:  make(chan struct{}),
+		state: OverlayState{
+			Locked:     cfg.Lyric.Locked,
+			DoubleLine: cfg.Lyric.DoubleLine,
+		},
+	}
+	activeManagerMu.Lock()
+	activeManager = m
+	activeManagerMu.Unlock()
+
+	go m.runLoop()
+	if err := <-m.ready; err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+func (m *Manager) UpdateLyric(st OverlayState) {
+	m.mu.Lock()
+	m.state = st
+	hwnd := m.hwnd
+	m.mu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateLyric, 0, 0)
+	}
+}
+
+func (m *Manager) ApplyConfig(cfg config.Config) {
+	m.mu.Lock()
+	m.cfg = cfg
+	m.state.Locked = cfg.Lyric.Locked
+	m.state.DoubleLine = cfg.Lyric.DoubleLine
+	hwnd := m.hwnd
+	m.mu.Unlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppApplyConfig, 0, 0)
+	}
+}
+
+func (m *Manager) Close() {
+	m.mu.RLock()
+	hwnd := m.hwnd
+	m.mu.RUnlock()
+	if hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppQuit, 0, 0)
+		<-m.done
+	}
+}
+
+func (m *Manager) runLoop() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	defer close(m.done)
+
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	className := utf16Ptr("MusicfoxLyricOverlayClass")
+
+	wc := wndClassExW{
+		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
+		Style:     0x0003, // CS_HREDRAW | CS_VREDRAW
+		WndProc:   wndProcCB,
+		Instance:  hInst,
+		ClassName: className,
+	}
+	atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	if atom == 0 {
+		// Ignore ERROR_CLASS_ALREADY_EXISTS (1410)
+		if errno, ok := err.(syscall.Errno); !ok || errno != 1410 {
+			m.ready <- fmt.Errorf("RegisterClassExW: %v", err)
+			return
+		}
+	}
+
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+
+	exStyle := uintptr(wsExLayered | wsExTopmost | wsExToolWindow | wsExNoActivate)
+	if cfg.Lyric.Locked {
+		exStyle |= wsExTransparent
+	}
+
+	hwnd, _, err := procCreateWindowExW.Call(
+		exStyle,
+		uintptr(unsafe.Pointer(className)),
+		uintptr(unsafe.Pointer(utf16Ptr("Musicfox Lyric"))),
+		wsPopup,
+		0, 0, 800, 80,
+		0, 0, hInst, 0,
+	)
+	if hwnd == 0 {
+		m.ready <- fmt.Errorf("CreateWindowExW: %v", err)
+		return
+	}
+
+	m.mu.Lock()
+	m.hwnd = hwnd
+	m.overlay = newLyricOverlay(hwnd, cfg)
+	m.hotkeys = newHotkeyManager(hwnd, cfg, m.cb)
+	m.tray = newTrayManager(hwnd, cfg, m.cb)
+	m.mu.Unlock()
+
+	m.overlay.applyConfig(cfg)
+	m.overlay.render(m.snapshotState())
+	m.hotkeys.registerAll(cfg)
+	m.tray.install()
+	_, _, _ = procSetTimer.Call(hwnd, timerTopmostGuard, 1500, 0)
+
+	m.ready <- nil
+
+	var message msg
+	for {
+		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&message)), 0, 0, 0)
+		if int32(ret) <= 0 {
+			break
+		}
+		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&message)))
+		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&message)))
+	}
+
+	_, _, _ = procKillTimer.Call(hwnd, timerTopmostGuard)
+	if m.tray != nil {
+		m.tray.remove()
+	}
+	if m.hotkeys != nil {
+		m.hotkeys.cleanup()
+	}
+	if m.overlay != nil {
+		m.overlay.cleanup()
+	}
+}
+
+func (m *Manager) snapshotState() OverlayState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.state
+}
+
+func globalWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+	activeManagerMu.Lock()
+	m := activeManager
+	activeManagerMu.Unlock()
+	if m == nil || (m.hwnd != 0 && m.hwnd != hwnd) {
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		return r
+	}
+	return m.handleMessage(hwnd, uMsg, wParam, lParam)
+}
+
+func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+	switch uMsg {
+	case wmAppUpdateLyric:
+		m.overlay.render(m.snapshotState())
+		return 0
+	case wmAppApplyConfig:
+		m.mu.RLock()
+		cfg := m.cfg
+		st := m.state
+		m.mu.RUnlock()
+		m.setClickThrough(hwnd, cfg.Lyric.Locked)
+		m.overlay.applyConfig(cfg)
+		m.overlay.render(st)
+		m.hotkeys.updateRawInput(cfg)
+		m.tray.updateConfig(cfg)
+		return 0
+	case wmAppQuit:
+		_, _, _ = procDestroyWindow.Call(hwnd)
+		return 0
+	case wmTimer:
+		if wParam == timerTopmostGuard {
+			m.overlay.ensureTopmost()
+		}
+		return 0
+	case wmHotKey:
+		m.hotkeys.handleHotKey(int(wParam))
+		return 0
+	case wmInput:
+		m.mu.RLock()
+		x, y, w, h := m.overlay.winX, m.overlay.winY, m.overlay.winW, m.overlay.winH
+		visible := m.overlay.visible
+		m.mu.RUnlock()
+		if visible {
+			m.hotkeys.handleRawInput(lParam, x, y, w, h)
+		}
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		return r
+	case wmTrayCallback:
+		m.tray.handleTrayEvent(lParam)
+		return 0
+	case wmCommand:
+		m.tray.handleCommand(uint16(wParam & 0xffff))
+		return 0
+	case wmMouseActivate:
+		return maNoActivate
+	case wmNcHitTest:
+		m.mu.RLock()
+		locked := m.cfg.Lyric.Locked
+		m.mu.RUnlock()
+		if locked {
+			return htTransparent
+		}
+		return htClient
+	case wmLButtonDown:
+		m.mu.RLock()
+		locked := m.cfg.Lyric.Locked
+		m.mu.RUnlock()
+		if !locked {
+			var pt point
+			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			m.dragging = true
+			m.dragCurX = pt.X
+			m.dragCurY = pt.Y
+			m.dragWinX = m.overlay.winX
+			m.dragWinY = m.overlay.winY
+			_, _, _ = procSetCapture.Call(hwnd)
+		}
+		return 0
+	case wmMouseMove:
+		if m.dragging {
+			var pt point
+			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			newX := m.dragWinX + int(pt.X-m.dragCurX)
+			newY := m.dragWinY + int(pt.Y-m.dragCurY)
+			_, scrH := ScreenSize()
+			if newY < -20 {
+				newY = -20
+			}
+			if newY > scrH-24 {
+				newY = scrH - 24
+			}
+			m.overlay.moveTo(newX, newY)
+		}
+		return 0
+	case wmLButtonUp:
+		if m.dragging {
+			m.dragging = false
+			_, _, _ = procReleaseCapture.Call()
+			if m.cb.OnPositionSaved != nil {
+				go m.cb.OnPositionSaved(m.overlay.winX, m.overlay.winY, m.overlay.fontSize)
+			}
+		}
+		return 0
+	case wmMouseWheel:
+		m.mu.RLock()
+		locked := m.cfg.Lyric.Locked
+		m.mu.RUnlock()
+		if !locked {
+			delta := int16(wParam >> 16)
+			step := float32(1.5)
+			if delta < 0 {
+				step = -1.5
+			}
+			newSize := m.overlay.fontSize + step
+			if newSize < 14 {
+				newSize = 14
+			}
+			if newSize > 52 {
+				newSize = 52
+			}
+			m.mu.Lock()
+			m.cfg.Lyric.FontSize = newSize
+			cfg := m.cfg
+			st := m.state
+			m.mu.Unlock()
+			m.overlay.applyConfig(cfg)
+			m.overlay.render(st)
+			if m.cb.OnPositionSaved != nil {
+				go m.cb.OnPositionSaved(m.overlay.winX, m.overlay.winY, newSize)
+			}
+		}
+		return 0
+	case wmDestroy:
+		_, _, _ = procPostQuitMessage.Call(0)
+		return 0
+	default:
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		return r
+	}
+}
+
+func (m *Manager) setClickThrough(hwnd uintptr, locked bool) {
+	style, _, _ := procGetWindowLongPtrW.Call(hwnd, ^uintptr(19)) // GWL_EXSTYLE = -20
+	if locked {
+		style |= wsExTransparent | wsExNoActivate
+	} else {
+		style &^= wsExTransparent
+		style |= wsExNoActivate
+	}
+	_, _, _ = procSetWindowLongPtrW.Call(hwnd, ^uintptr(19), style)
+	_, _, _ = procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpFrameChanged)
+}

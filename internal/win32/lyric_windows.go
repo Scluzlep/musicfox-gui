@@ -1,0 +1,610 @@
+//go:build windows
+
+package win32
+
+import (
+	"syscall"
+	"unsafe"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+)
+
+var (
+	procUpdateLayeredWindow    = user32.NewProc("UpdateLayeredWindow")
+	procGetDC                  = user32.NewProc("GetDC")
+	procReleaseDC              = user32.NewProc("ReleaseDC")
+	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC               = gdi32.NewProc("DeleteDC")
+	procCreateDIBSection       = gdi32.NewProc("CreateDIBSection")
+	procSelectObject           = gdi32.NewProc("SelectObject")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procCreateFontW            = gdi32.NewProc("CreateFontW")
+	procSetBkMode              = gdi32.NewProc("SetBkMode")
+	procSetTextColor           = gdi32.NewProc("SetTextColor")
+	procGetTextExtentPoint32W  = gdi32.NewProc("GetTextExtentPoint32W")
+	procExtTextOutW            = gdi32.NewProc("ExtTextOutW")
+	procGdiFlush               = gdi32.NewProc("GdiFlush")
+)
+
+const (
+	ulwAlpha           = 0x00000002
+	acSrcOver          = 0x00
+	acSrcAlpha         = 0x01
+	dibRGBColors       = 0
+	transparentBkMode  = 1
+	etoClipped         = 0x0004
+	fwBold             = 700
+	fwSemiBold         = 600
+	defaultCharset     = 1
+	antialiasedQuality = 4
+)
+
+type bitmapInfoHeader struct {
+	Size          uint32
+	Width         int32
+	Height        int32
+	Planes        uint16
+	BitCount      uint16
+	Compression   uint32
+	SizeImage     uint32
+	XPelsPerMeter int32
+	YPelsPerMeter int32
+	ClrUsed       uint32
+	ClrImportant  uint32
+}
+
+type bitmapInfo struct {
+	Header bitmapInfoHeader
+	Colors [1]uint32
+}
+
+type blendFunction struct {
+	BlendOp             byte
+	BlendFlags          byte
+	SourceConstantAlpha byte
+	AlphaFormat         byte
+}
+
+type winSize struct {
+	CX int32
+	CY int32
+}
+
+type rect struct {
+	Left   int32
+	Top    int32
+	Right  int32
+	Bottom int32
+}
+
+type lyricOverlay struct {
+	hwnd       uintptr
+	winX       int
+	winY       int
+	winW       int
+	winH       int
+	fontSize   float32
+	dpiScale   float32
+	doubleLine bool
+	enabled    bool
+	visible    bool
+
+	maskDC   uintptr
+	maskBmp  uintptr
+	maskOld  uintptr
+	maskBits []byte
+
+	outDC   uintptr
+	outBmp  uintptr
+	outOld  uintptr
+	outBits []byte
+
+	fontMain uintptr
+	fontSub  uintptr
+	allocW   int
+	allocH   int
+
+	lastLine1   string
+	lastLine2   string
+	lastSweepPx int
+	lastLocked  bool
+	lastDouble  bool
+	lastSize    float32
+}
+
+func newLyricOverlay(hwnd uintptr, cfg config.Config) *lyricOverlay {
+	return &lyricOverlay{
+		hwnd:     hwnd,
+		dpiScale: SystemDPI(),
+		enabled:  cfg.Lyric.Enabled,
+	}
+}
+
+func (o *lyricOverlay) applyConfig(cfg config.Config) {
+	o.enabled = cfg.Lyric.Enabled
+	o.doubleLine = cfg.Lyric.DoubleLine
+	o.fontSize = cfg.Lyric.FontSize
+	if o.fontSize <= 0 {
+		o.fontSize = 24
+	}
+	o.dpiScale = SystemDPI()
+
+	scrW, _ := ScreenSize()
+	w := int(float32(cfg.Lyric.Width) * o.dpiScale)
+	if w <= 0 || w > scrW {
+		w = scrW - 40
+	}
+	if w < 360 {
+		w = 360
+	}
+
+	pxMain := int(o.fontSize * o.dpiScale * 1.42)
+	pxSub := int(o.fontSize * o.dpiScale * 0.80 * 1.42)
+	line1H := pxMain + 12
+	h := line1H + 6
+	if o.doubleLine {
+		h = line1H + pxSub + 14
+	}
+
+	x := cfg.Lyric.X
+	if x < 0 {
+		x = (scrW - w) / 2
+	}
+	y := cfg.Lyric.Y
+
+	o.winX = x
+	o.winY = y
+	o.winW = w
+	o.winH = h
+
+	o.ensureBuffers(w, h)
+	o.rebuildFonts(pxMain, pxSub)
+	o.lastSize = -1 // force redraw
+}
+
+func (o *lyricOverlay) ensureBuffers(w, h int) {
+	if o.allocW == w && o.allocH == h && o.outDC != 0 && o.maskDC != 0 {
+		return
+	}
+	o.releaseBuffers()
+
+	screenDC, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screenDC)
+
+	o.maskDC, o.maskBmp, o.maskOld, o.maskBits = createTopDownDIB(screenDC, w, h)
+	o.outDC, o.outBmp, o.outOld, o.outBits = createTopDownDIB(screenDC, w, h)
+	o.allocW = w
+	o.allocH = h
+}
+
+func createTopDownDIB(refDC uintptr, w, h int) (dc, bmp, oldBmp uintptr, bits []byte) {
+	dc, _, _ = procCreateCompatibleDC.Call(refDC)
+	bmi := bitmapInfo{
+		Header: bitmapInfoHeader{
+			Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+			Width:       int32(w),
+			Height:      -int32(h), // negative => top-down DIB
+			Planes:      1,
+			BitCount:    32,
+			Compression: 0, // BI_RGB
+		},
+	}
+	var ptr unsafe.Pointer
+	bmp, _, _ = procCreateDIBSection.Call(refDC, uintptr(unsafe.Pointer(&bmi)), dibRGBColors, uintptr(unsafe.Pointer(&ptr)), 0, 0)
+	if bmp != 0 && ptr != nil {
+		oldBmp, _, _ = procSelectObject.Call(dc, bmp)
+		size := w * h * 4
+		bits = unsafe.Slice((*byte)(ptr), size)
+	}
+	return dc, bmp, oldBmp, bits
+}
+
+func (o *lyricOverlay) rebuildFonts(pxMain, pxSub int) {
+	if o.fontMain != 0 {
+		_, _, _ = procDeleteObject.Call(o.fontMain)
+		o.fontMain = 0
+	}
+	if o.fontSub != 0 {
+		_, _, _ = procDeleteObject.Call(o.fontSub)
+		o.fontSub = 0
+	}
+	face := utf16Ptr("Microsoft YaHei UI")
+	o.fontMain, _, _ = procCreateFontW.Call(
+		uintptr(uint32(-int32(pxMain))), 0, 0, 0,
+		fwBold, 0, 0, 0,
+		defaultCharset, 0, 0, antialiasedQuality, 0,
+		uintptr(unsafe.Pointer(face)),
+	)
+	o.fontSub, _, _ = procCreateFontW.Call(
+		uintptr(uint32(-int32(pxSub))), 0, 0, 0,
+		fwSemiBold, 0, 0, 0,
+		defaultCharset, 0, 0, antialiasedQuality, 0,
+		uintptr(unsafe.Pointer(face)),
+	)
+}
+
+func (o *lyricOverlay) moveTo(x, y int) {
+	o.winX = x
+	o.winY = y
+	_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
+}
+
+func (o *lyricOverlay) ensureTopmost() {
+	if !o.visible {
+		return
+	}
+	_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+}
+
+func (o *lyricOverlay) render(st OverlayState) {
+	if !o.enabled {
+		if o.visible {
+			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
+			o.visible = false
+		}
+		return
+	}
+
+	line1 := st.Line1
+	line2 := st.Line2
+	if !st.DoubleLine {
+		line2 = ""
+	}
+	if line1 == "" && line2 == "" {
+		if !st.Locked {
+			line1 = "拖动歌词调整位置 · 滚轮调节字号 · 托盘/快捷键锁定"
+		} else if o.visible {
+			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
+			o.visible = false
+			return
+		} else {
+			return
+		}
+	}
+
+	if o.outBits == nil || o.maskBits == nil || o.winW <= 0 || o.winH <= 0 {
+		return
+	}
+
+	textX1, textW1, line1Bottom := o.measureAndDrawLine1Only(line1)
+	sweepPx := textX1 + int(float64(textW1)*st.SweepRatio)
+	// Quantize sweep to 2px steps so idle/slow lines skip redundant renders.
+	quantSweep := (sweepPx / 2) * 2
+	if o.visible &&
+		line1 == o.lastLine1 &&
+		line2 == o.lastLine2 &&
+		quantSweep == o.lastSweepPx &&
+		st.Locked == o.lastLocked &&
+		st.DoubleLine == o.lastDouble &&
+		o.fontSize == o.lastSize {
+		return
+	}
+
+	o.lastLine1 = line1
+	o.lastLine2 = line2
+	o.lastSweepPx = quantSweep
+	o.lastLocked = st.Locked
+	o.lastDouble = st.DoubleLine
+	o.lastSize = o.fontSize
+
+	// Clear maskBits to zero, then render line1 + optional line2 in white.
+	clear(o.maskBits)
+	_, _, _ = procSetBkMode.Call(o.maskDC, transparentBkMode)
+	_, _, _ = procSetTextColor.Call(o.maskDC, 0x00FFFFFF)
+
+	drawTextLine := func(txt string, font uintptr, topY int) (startX, width, nextY int) {
+		if txt == "" || font == 0 {
+			return 0, 0, topY
+		}
+		u16, _ := syscall.UTF16FromString(txt)
+		n := len(u16) - 1
+		if n <= 0 {
+			return 0, 0, topY
+		}
+		oldFont, _, _ := procSelectObject.Call(o.maskDC, font)
+		var sz winSize
+		_, _, _ = procGetTextExtentPoint32W.Call(o.maskDC, uintptr(unsafe.Pointer(&u16[0])), uintptr(n), uintptr(unsafe.Pointer(&sz)))
+		x := (o.winW - int(sz.CX)) / 2
+		if x < 8 {
+			x = 8
+		}
+		rc := rect{
+			Left:   4,
+			Top:    int32(topY),
+			Right:  int32(o.winW - 4),
+			Bottom: int32(o.winH),
+		}
+		_, _, _ = procExtTextOutW.Call(
+			o.maskDC,
+			uintptr(x),
+			uintptr(topY),
+			etoClipped,
+			uintptr(unsafe.Pointer(&rc)),
+			uintptr(unsafe.Pointer(&u16[0])),
+			uintptr(n),
+			0,
+		)
+		_, _, _ = procSelectObject.Call(o.maskDC, oldFont)
+		return x, int(sz.CX), topY + int(sz.CY)
+	}
+
+	// Draw line1 starting at y=1 inside buffer (leaving 1px top outline margin; window Y=-3 kisses screen top Y=0).
+	_, _, line1End := drawTextLine(line1, o.fontMain, 1)
+	if line2 != "" {
+		subTop := line1End + 2
+		if line1Bottom > subTop {
+			subTop = line1Bottom + 2
+		}
+		drawTextLine(line2, o.fontSub, subTop)
+	}
+	_, _, _ = procGdiFlush.Call()
+
+	o.compositePremultiplied(line1End+1, quantSweep, !st.Locked)
+
+	if !o.visible {
+		_, _, _ = procShowWindow.Call(o.hwnd, swShowNA)
+		o.visible = true
+	}
+
+	screenDC, _, _ := procGetDC.Call(0)
+	defer procReleaseDC.Call(0, screenDC)
+
+	ptDst := point{X: int32(o.winX), Y: int32(o.winY)}
+	ptSrc := point{X: 0, Y: 0}
+	sz := winSize{CX: int32(o.winW), CY: int32(o.winH)}
+	blend := blendFunction{
+		BlendOp:             acSrcOver,
+		SourceConstantAlpha: 255,
+		AlphaFormat:         acSrcAlpha,
+	}
+	_, _, _ = procUpdateLayeredWindow.Call(
+		o.hwnd,
+		screenDC,
+		uintptr(unsafe.Pointer(&ptDst)),
+		uintptr(unsafe.Pointer(&sz)),
+		o.outDC,
+		uintptr(unsafe.Pointer(&ptSrc)),
+		0,
+		uintptr(unsafe.Pointer(&blend)),
+		ulwAlpha,
+	)
+}
+
+func (o *lyricOverlay) measureAndDrawLine1Only(txt string) (startX, width, bottom int) {
+	if txt == "" || o.fontMain == 0 {
+		return 0, 0, 24
+	}
+	u16, _ := syscall.UTF16FromString(txt)
+	n := len(u16) - 1
+	if n <= 0 {
+		return 0, 0, 24
+	}
+	oldFont, _, _ := procSelectObject.Call(o.maskDC, o.fontMain)
+	var sz winSize
+	_, _, _ = procGetTextExtentPoint32W.Call(o.maskDC, uintptr(unsafe.Pointer(&u16[0])), uintptr(n), uintptr(unsafe.Pointer(&sz)))
+	_, _, _ = procSelectObject.Call(o.maskDC, oldFont)
+	x := (o.winW - int(sz.CX)) / 2
+	if x < 8 {
+		x = 8
+	}
+	return x, int(sz.CX), int(sz.CY) + 1
+}
+
+func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked bool) {
+	w := o.winW
+	h := o.winH
+	n := w * h
+
+	// Build glyph coverage alpha from GDI luminance.
+	glyph := make([]uint8, n)
+	var minX, minY, maxX, maxY int = w, h, -1, -1
+	for y := 0; y < h; y++ {
+		row := y * w
+		for x := 0; x < w; x++ {
+			idx := row + x
+			off := idx * 4
+			// GDI white-on-black luminance
+			a := o.maskBits[off+1]
+			if a > 0 {
+				glyph[idx] = a
+				if x < minX {
+					minX = x
+				}
+				if x > maxX {
+					maxX = x
+				}
+				if y < minY {
+					minY = y
+				}
+				if y > maxY {
+					maxY = y
+				}
+			}
+		}
+	}
+
+	if unlocked {
+		// Semi-transparent slate panel with cyan 2px border so user can grab/drag comfortably.
+		for y := 0; y < h; y++ {
+			row := y * w
+			isBorder := y < 2 || y >= h-2
+			for x := 0; x < w; x++ {
+				off := (row + x) * 4
+				if isBorder || x < 2 || x >= w-2 {
+					// #38BDF8 @ A=220 premultiplied
+					o.outBits[off+0] = 214
+					o.outBits[off+1] = 163
+					o.outBits[off+2] = 48
+					o.outBits[off+3] = 220
+				} else {
+					// rgba(15, 23, 42, 175) premultiplied
+					o.outBits[off+0] = 29
+					o.outBits[off+1] = 16
+					o.outBits[off+2] = 10
+					o.outBits[off+3] = 175
+				}
+			}
+		}
+	} else {
+		clear(o.outBits)
+	}
+
+	if maxX < minX || maxY < minY {
+		return
+	}
+	if minX -= 3; minX < 0 {
+		minX = 0
+	}
+	if minY -= 3; minY < 0 {
+		minY = 0
+	}
+	if maxX += 4; maxX >= w {
+		maxX = w - 1
+	}
+	if maxY += 4; maxY >= h {
+		maxY = h - 1
+	}
+
+	// Neighbor kernel for crisp outline (r=2) + drop shadow (+1,+2)
+	type kOffset struct {
+		dx, dy int
+		weight uint16
+	}
+	outlineKernel := []kOffset{
+		{-1, 0, 255}, {1, 0, 255}, {0, -1, 255}, {0, 1, 255},
+		{-1, -1, 220}, {1, -1, 220}, {-1, 1, 220}, {1, 1, 220},
+		{-2, 0, 165}, {2, 0, 165}, {0, -2, 165}, {0, 2, 165},
+		{-2, -1, 110}, {2, -1, 110}, {-2, 1, 110}, {2, 1, 110},
+		{-1, -2, 110}, {1, -2, 110}, {-1, 2, 110}, {1, 2, 110},
+	}
+
+	for y := minY; y <= maxY; y++ {
+		for x := minX; x <= maxX; x++ {
+			idx := y*w + x
+			ga := glyph[idx]
+
+			var outAlpha uint32
+			for _, k := range outlineKernel {
+				nx, ny := x+k.dx, y+k.dy
+				if nx >= 0 && nx < w && ny >= 0 && ny < h {
+					v := (uint32(glyph[ny*w+nx]) * uint32(k.weight)) / 255
+					if v > outAlpha {
+						outAlpha = v
+					}
+				}
+			}
+			var shadAlpha uint32
+			if x >= 2 && y >= 2 {
+				shadAlpha = (uint32(glyph[(y-2)*w+(x-2)]) * 170) / 255
+			}
+			if ga == 0 && outAlpha == 0 && shadAlpha == 0 {
+				continue
+			}
+
+			off := idx * 4
+			dstB := uint32(o.outBits[off+0])
+			dstG := uint32(o.outBits[off+1])
+			dstR := uint32(o.outBits[off+2])
+			dstA := uint32(o.outBits[off+3])
+
+			// Blend drop shadow (0, 0, 0)
+			if shadAlpha > 0 {
+				inv := 255 - shadAlpha
+				dstB = (dstB * inv) / 255
+				dstG = (dstG * inv) / 255
+				dstR = (dstR * inv) / 255
+				dstA = shadAlpha + (dstA*inv)/255
+			}
+
+			// Blend dark outline (R=8, G=12, B=20)
+			if outAlpha > 0 {
+				oa := (outAlpha * 238) / 255
+				inv := 255 - oa
+				dstB = (20*oa)/255 + (dstB*inv)/255
+				dstG = (12*oa)/255 + (dstG*inv)/255
+				dstR = (8*oa)/255 + (dstR*inv)/255
+				dstA = oa + (dstA*inv)/255
+			}
+
+			// Blend foreground glyph
+			if ga > 0 {
+				var fgR, fgG, fgB uint32
+				if y < splitY {
+					// Line 1: smooth 4px sweep transition from cyan #38BDF8 to bright #F8FAFC
+					if x <= sweepX-2 {
+						fgR, fgG, fgB = 56, 189, 248
+					} else if x >= sweepX+2 {
+						fgR, fgG, fgB = 248, 250, 252
+					} else {
+						t := uint32(x - (sweepX - 2)) // 0..3
+						fgR = (56*(4-t) + 248*t) / 4
+						fgG = (189*(4-t) + 250*t) / 4
+						fgB = (248*(4-t) + 252*t) / 4
+					}
+				} else {
+					// Line 2 (translation/next): crisp cool slate-white #CBD5E1
+					fgR, fgG, fgB = 203, 213, 225
+				}
+				g32 := uint32(ga)
+				inv := 255 - g32
+				dstB = (fgB*g32)/255 + (dstB*inv)/255
+				dstG = (fgG*g32)/255 + (dstG*inv)/255
+				dstR = (fgR*g32)/255 + (dstR*inv)/255
+				dstA = g32 + (dstA*inv)/255
+			}
+
+			if dstA > 255 {
+				dstA = 255
+			}
+			if dstB > dstA {
+				dstB = dstA
+			}
+			if dstG > dstA {
+				dstG = dstA
+			}
+			if dstR > dstA {
+				dstR = dstA
+			}
+
+			o.outBits[off+0] = uint8(dstB)
+			o.outBits[off+1] = uint8(dstG)
+			o.outBits[off+2] = uint8(dstR)
+			o.outBits[off+3] = uint8(dstA)
+		}
+	}
+}
+
+func (o *lyricOverlay) releaseBuffers() {
+	if o.maskDC != 0 {
+		if o.maskOld != 0 {
+			_, _, _ = procSelectObject.Call(o.maskDC, o.maskOld)
+		}
+		if o.maskBmp != 0 {
+			_, _, _ = procDeleteObject.Call(o.maskBmp)
+		}
+		_, _, _ = procDeleteDC.Call(o.maskDC)
+		o.maskDC, o.maskBmp, o.maskOld, o.maskBits = 0, 0, 0, nil
+	}
+	if o.outDC != 0 {
+		if o.outOld != 0 {
+			_, _, _ = procSelectObject.Call(o.outDC, o.outOld)
+		}
+		if o.outBmp != 0 {
+			_, _, _ = procDeleteObject.Call(o.outBmp)
+		}
+		_, _, _ = procDeleteDC.Call(o.outDC)
+		o.outDC, o.outBmp, o.outOld, o.outBits = 0, 0, 0, nil
+	}
+}
+
+func (o *lyricOverlay) cleanup() {
+	o.releaseBuffers()
+	if o.fontMain != 0 {
+		_, _, _ = procDeleteObject.Call(o.fontMain)
+		o.fontMain = 0
+	}
+	if o.fontSub != 0 {
+		_, _, _ = procDeleteObject.Call(o.fontSub)
+		o.fontSub = 0
+	}
+}

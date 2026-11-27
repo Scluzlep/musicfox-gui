@@ -1,0 +1,61 @@
+//go:build !windows
+
+package win32
+
+import (
+	"os"
+	"os/exec"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+)
+
+type ActionCallbacks struct {
+	OnToggle        func()
+	OnNext          func()
+	OnPrev          func()
+	OnLike          func()
+	OnToggleLock    func()
+	OnToggleDouble  func()
+	OnToggleTriple  func()
+	OnResetTopEdge  func()
+	OnOpenUI        func()
+	OnQuit          func()
+	OnPositionSaved func(x, y int, fontSize float32)
+}
+
+type OverlayState struct {
+	Line1      string
+	Line2      string
+	SweepRatio float64
+	Locked     bool
+	DoubleLine bool
+	Playing    bool
+}
+
+type Manager struct{}
+
+func EnableDPIAwareness() {}
+
+func IsElevated() bool { return false }
+
+func RestartAsAdmin() error { return nil }
+
+func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
+	return &Manager{}, nil
+}
+
+func (m *Manager) UpdateLyric(st OverlayState) {}
+
+func (m *Manager) ApplyConfig(cfg config.Config) {}
+
+func (m *Manager) Close() {}
+
+func StartDetached(exePath string, args ...string) (*os.Process, error) {
+	cmd := exec.Command(exePath, args...)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd.Process, nil
+}
+
+func FocusWindowByTitle(title string) bool { return false }
