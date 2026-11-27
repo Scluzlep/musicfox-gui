@@ -81,6 +81,7 @@ type ActionCallbacks struct {
 	OnNext          func()
 	OnPrev          func()
 	OnLike          func()
+	OnToggleEnabled func()
 	OnToggleLock    func()
 	OnToggleDouble  func()
 	OnToggleTriple  func()
@@ -342,13 +343,14 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		cfg := m.cfg
 		st := m.state
 		m.mu.RUnlock()
-		if cfg.Lyric.Locked && m.dragging {
+		if (cfg.Lyric.Locked || !cfg.Lyric.Enabled) && m.dragging {
 			m.dragging = false
 			_, _, _ = procReleaseCapture.Call()
 		}
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
 		m.overlay.applyConfig(cfg)
 		m.overlay.render(st)
+		m.hotkeys.registerAll(cfg)
 		m.hotkeys.updateRawInput(cfg)
 		m.tray.updateConfig(cfg)
 		return 0

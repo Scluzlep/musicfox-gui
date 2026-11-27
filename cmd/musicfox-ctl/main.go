@@ -49,6 +49,38 @@ func main() {
 		must(client.Control(ctx, protocol.ControlRequest{Action: "lyric_reset_top"}))
 	case "open-ui":
 		must(client.Control(ctx, protocol.ControlRequest{Action: "open_ui"}))
+	case "show":
+		v := true
+		must(client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &v}))
+	case "hide":
+		v := false
+		must(client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &v}))
+	case "theme":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl theme <light|dark>")
+			os.Exit(1)
+		}
+		must(client.Control(ctx, protocol.ControlRequest{Action: "set_theme", Theme: strings.ToLower(os.Args[2])}))
+	case "proxy":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl proxy <direct|system>")
+			os.Exit(1)
+		}
+		must(client.Control(ctx, protocol.ControlRequest{Action: "set_proxy_mode", ProxyMode: strings.ToLower(os.Args[2])}))
+	case "clear-queue":
+		must(client.Control(ctx, protocol.ControlRequest{Action: "clear_queue"}))
+	case "recommend":
+		tracks, err := client.RecommendSongs(ctx)
+		must(err)
+		for i, t := range tracks {
+			fmt.Printf("%2d. [%d] %s - %s (%s)\n", i+1, t.ID, t.Name, t.Artist, t.Album)
+		}
+	case "fm":
+		tracks, err := client.PersonalFM(ctx)
+		must(err)
+		for i, t := range tracks {
+			fmt.Printf("%2d. [%d] %s - %s\n", i+1, t.ID, t.Name, t.Artist)
+		}
 	case "offset":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl offset <毫秒，例如 -500 或 500>")
@@ -122,11 +154,9 @@ func printUsage() {
 	fmt.Println(`musicfox-ctl - Musicfox GUI CLI 控制端
 用法:
   musicfox-ctl toggle | play | pause | next | prev | like | quit
-  musicfox-ctl lock | unlock | reset-top | line-mode | triple-click | open-ui
+  musicfox-ctl show | hide | lock | unlock | reset-top | line-mode | triple-click | open-ui
   musicfox-ctl offset <delta_ms>
-  musicfox-ctl status
-  musicfox-ctl playlists
-  musicfox-ctl cloud
-  musicfox-ctl play-cloud [序号]
+  musicfox-ctl theme <light|dark> | proxy <direct|system> | clear-queue
+  musicfox-ctl status | playlists | recommend | fm | cloud | play-cloud [序号]
   musicfox-ctl search <关键词>`)
 }

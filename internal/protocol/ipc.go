@@ -37,6 +37,33 @@ type Playlist struct {
 	Creator    string `json:"creator"`
 }
 
+type Album struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	Artist    string `json:"artist"`
+	PicURL    string `json:"pic_url"`
+	Size      int    `json:"size"`
+	PublishMs int64  `json:"publish_ms"`
+}
+
+type Artist struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	PicURL    string `json:"pic_url"`
+	AlbumSize int    `json:"album_size"`
+	MusicSize int    `json:"music_size"`
+}
+
+type AlbumDetailResponse struct {
+	Album  Album   `json:"album"`
+	Tracks []Track `json:"tracks"`
+}
+
+type ArtistDetailResponse struct {
+	Artist Artist  `json:"artist"`
+	Tracks []Track `json:"tracks"`
+}
+
 type LyricWord struct {
 	Text    string `json:"text"`
 	StartMs int64  `json:"start_ms"`
@@ -59,40 +86,52 @@ type UserProfile struct {
 }
 
 type PlayerSnapshot struct {
-	Playing      bool         `json:"playing"`
-	PositionMs   int64        `json:"position_ms"`
-	DurationMs   int64        `json:"duration_ms"`
-	Volume       float64      `json:"volume"`
-	PlayMode     string       `json:"play_mode"`
-	Quality      string       `json:"quality"`
-	Current      *Track       `json:"current,omitempty"`
-	Queue        []Track      `json:"queue,omitempty"`
-	QueueIndex   int          `json:"queue_index"`
-	Lyrics       []LyricLine  `json:"lyrics,omitempty"`
-	ActiveLine   int          `json:"active_line"`
-	WordProgress float64      `json:"word_progress"`
-	LyricLocked  bool         `json:"lyric_locked"`
-	DoubleLine   bool         `json:"double_line"`
-	TripleClick  bool         `json:"triple_click"`
-	OffsetMs     int64        `json:"offset_ms"`
-	IsAdmin      bool         `json:"is_admin"`
-	StatusNote   string       `json:"status_note,omitempty"`
-	User         *UserProfile `json:"user,omitempty"`
-	LikeVer      uint64       `json:"like_ver,omitempty"`
+	Playing        bool                 `json:"playing"`
+	PositionMs     int64                `json:"position_ms"`
+	DurationMs     int64                `json:"duration_ms"`
+	Volume         float64              `json:"volume"`
+	PlayMode       string               `json:"play_mode"`
+	Quality        string               `json:"quality"`
+	Current        *Track               `json:"current,omitempty"`
+	Queue          []Track              `json:"queue,omitempty"`
+	QueueIndex     int                  `json:"queue_index"`
+	Lyrics         []LyricLine          `json:"lyrics,omitempty"`
+	ActiveLine     int                  `json:"active_line"`
+	WordProgress   float64              `json:"word_progress"`
+	LyricEnabled   bool                 `json:"lyric_enabled"`
+	LyricLocked    bool                 `json:"lyric_locked"`
+	DoubleLine     bool                 `json:"double_line"`
+	TripleClick    bool                 `json:"triple_click"`
+	OffsetMs       int64                `json:"offset_ms"`
+	Theme          string               `json:"theme"`
+	DisableHWAccel bool                 `json:"disable_hw_accel"`
+	ProxyMode      string               `json:"proxy_mode"`
+	Hotkeys        config.HotkeysConfig `json:"hotkeys"`
+	IsAdmin        bool                 `json:"is_admin"`
+	StatusNote     string               `json:"status_note,omitempty"`
+	User           *UserProfile         `json:"user,omitempty"`
+	LikeVer        uint64               `json:"like_ver,omitempty"`
+	Quitting       bool                 `json:"quitting,omitempty"`
 }
 
 type ControlRequest struct {
-	Action   string  `json:"action"`
-	Position int64   `json:"position_ms,omitempty"`
-	Volume   float64 `json:"volume,omitempty"`
-	Mode     string  `json:"mode,omitempty"`
-	Quality  string  `json:"quality,omitempty"`
-	Queue    []Track `json:"queue,omitempty"`
-	Index    int     `json:"index,omitempty"`
-	TrackID  int64   `json:"track_id,omitempty"`
-	Liked    *bool   `json:"liked,omitempty"`
-	DeltaMs  int64   `json:"delta_ms,omitempty"`
-	Locked   *bool   `json:"locked,omitempty"`
+	Action         string                `json:"action"`
+	Position       int64                 `json:"position_ms,omitempty"`
+	Volume         float64               `json:"volume,omitempty"`
+	Mode           string                `json:"mode,omitempty"`
+	Quality        string                `json:"quality,omitempty"`
+	Queue          []Track               `json:"queue,omitempty"`
+	Index          int                   `json:"index,omitempty"`
+	TrackID        int64                 `json:"track_id,omitempty"`
+	Liked          *bool                 `json:"liked,omitempty"`
+	DeltaMs        int64                 `json:"delta_ms,omitempty"`
+	Locked         *bool                 `json:"locked,omitempty"`
+	Enabled        *bool                 `json:"enabled,omitempty"`
+	Theme          string                `json:"theme,omitempty"`
+	DisableHWAccel *bool                 `json:"disable_hw_accel,omitempty"`
+	ProxyMode      string                `json:"proxy_mode,omitempty"`
+	HotkeyAction   string                `json:"hotkey_action,omitempty"`
+	Hotkey         *config.HotkeyBinding `json:"hotkey,omitempty"`
 }
 
 type QRStartResponse struct {
@@ -116,12 +155,23 @@ type CloudResponse struct {
 type SearchResponse struct {
 	Songs     []Track    `json:"songs,omitempty"`
 	Playlists []Playlist `json:"playlists,omitempty"`
+	Albums    []Album    `json:"albums,omitempty"`
+	Artists   []Artist   `json:"artists,omitempty"`
 }
 
 type ManipulatePlaylistRequest struct {
 	Op      string `json:"op"` // add | del
 	Pid     int64  `json:"pid"`
 	TrackID int64  `json:"track_id"`
+}
+
+type CreatePlaylistRequest struct {
+	Name    string `json:"name"`
+	Privacy bool   `json:"privacy"`
+}
+
+type DeletePlaylistRequest struct {
+	ID int64 `json:"id"`
 }
 
 type Client struct {
@@ -136,6 +186,9 @@ func NewClient(addr, token string) *Client {
 		token:   token,
 		http: &http.Client{
 			Timeout: 15 * time.Second,
+			Transport: &http.Transport{
+				Proxy: nil,
+			},
 		},
 	}
 }
@@ -250,13 +303,78 @@ func (c *Client) ManipulatePlaylist(ctx context.Context, op string, pid, trackID
 	}, nil)
 }
 
+func (c *Client) RecommendSongs(ctx context.Context) ([]Track, error) {
+	var res []Track
+	err := c.do(ctx, http.MethodGet, "/api/recommend/songs", nil, &res)
+	return res, err
+}
+
+func (c *Client) RecommendPlaylists(ctx context.Context) ([]Playlist, error) {
+	var res []Playlist
+	err := c.do(ctx, http.MethodGet, "/api/recommend/playlists", nil, &res)
+	return res, err
+}
+
+func (c *Client) PersonalFM(ctx context.Context) ([]Track, error) {
+	var res []Track
+	err := c.do(ctx, http.MethodGet, "/api/fm", nil, &res)
+	return res, err
+}
+
+func (c *Client) Toplists(ctx context.Context) ([]Playlist, error) {
+	var res []Playlist
+	err := c.do(ctx, http.MethodGet, "/api/toplists", nil, &res)
+	return res, err
+}
+
+func (c *Client) ExplorePlaylists(ctx context.Context, cat string, limit, offset int) ([]Playlist, error) {
+	var res []Playlist
+	path := fmt.Sprintf("/api/explore/playlists?cat=%s&limit=%d&offset=%d", url.QueryEscape(cat), limit, offset)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) AlbumDetail(ctx context.Context, albumID int64) (AlbumDetailResponse, error) {
+	var res AlbumDetailResponse
+	path := "/api/album?id=" + strconv.FormatInt(albumID, 10)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) ArtistDetail(ctx context.Context, artistID int64) (ArtistDetailResponse, error) {
+	var res ArtistDetailResponse
+	path := "/api/artist?id=" + strconv.FormatInt(artistID, 10)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) CreatePlaylist(ctx context.Context, name string, privacy bool) (Playlist, error) {
+	var res Playlist
+	err := c.do(ctx, http.MethodPost, "/api/playlist/create", CreatePlaylistRequest{
+		Name:    name,
+		Privacy: privacy,
+	}, &res)
+	return res, err
+}
+
+func (c *Client) DeletePlaylist(ctx context.Context, pid int64) error {
+	return c.do(ctx, http.MethodPost, "/api/playlist/delete", DeletePlaylistRequest{
+		ID: pid,
+	}, nil)
+}
+
 func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapshot)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/events", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set(TokenHeader, c.token)
-	streamClient := &http.Client{}
+	streamClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+	defer streamClient.CloseIdleConnections()
 	resp, err := streamClient.Do(req)
 	if err != nil {
 		return err

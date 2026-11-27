@@ -132,7 +132,7 @@ func (h *hotkeyManager) handleHotKey(id int) {
 }
 
 func (h *hotkeyManager) updateRawInput(cfg config.Config) {
-	want := cfg.Lyric.TripleClickControl && cfg.Lyric.Locked
+	want := cfg.Lyric.Enabled && cfg.Lyric.TripleClickControl && cfg.Lyric.Locked
 	if want == h.rawRegistered {
 		return
 	}

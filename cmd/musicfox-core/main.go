@@ -20,6 +20,7 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/netease"
 	"github.com/Scluzlep/musicfox-gui/internal/player"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/smtc"
 	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
@@ -29,6 +30,7 @@ type coreService struct {
 	ncm      *netease.Client
 	player   *player.Engine
 	winMgr   *win32.Manager
+	smtcCtrl *smtc.Controller
 	token    string
 	addr     string
 	server   *http.Server
@@ -57,6 +59,7 @@ type persistedQueue struct {
 
 func main() {
 	win32.EnableDPIAwareness()
+	win32.SetAppUserModelID("MusicFox")
 
 	if len(os.Args) > 1 && os.Args[1] == "--elevated-relaunch" {
 		var oldPID int
@@ -98,6 +101,7 @@ func main() {
 		os.Exit(1)
 	}
 	cfg := config.LoadConfig()
+	netease.ApplyProxyMode(cfg.ProxyMode)
 	ncm := netease.NewClient(jar)
 
 	svc := &coreService{
@@ -109,7 +113,20 @@ func main() {
 		queueIndex:  -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
+	svc.player.SetProxyMode(cfg.ProxyMode)
 	svc.loadSavedQueue()
+	svc.smtcCtrl = smtc.New(smtc.Callbacks{
+		OnPlay: svc.playOrResume,
+		OnPause: func() {
+			svc.player.Pause()
+			svc.broadcastSnapshot()
+		},
+		OnNext: func() { svc.stepTrack(1) },
+		OnPrev: func() { svc.stepTrack(-1) },
+	})
+	if svc.current != nil {
+		svc.syncSMTCTrack(svc.current)
+	}
 
 	if ncm.HasLoginCookie() {
 		if prof, err := ncm.AccountInfo(); err == nil {
@@ -140,16 +157,17 @@ func main() {
 	}
 
 	mgr, err := win32.StartManager(cfg, win32.ActionCallbacks{
-		OnToggle:       svc.togglePlay,
-		OnNext:         func() { svc.stepTrack(1) },
-		OnPrev:         func() { svc.stepTrack(-1) },
-		OnLike:         func() { _ = svc.toggleLikeCurrent() },
-		OnToggleLock:   svc.toggleLyricLock,
-		OnToggleDouble: svc.toggleDoubleLine,
-		OnToggleTriple: svc.toggleTripleClick,
-		OnResetTopEdge: svc.resetTopEdge,
-		OnOpenUI:       svc.openUI,
-		OnQuit:         svc.shutdown,
+		OnToggle:        svc.togglePlay,
+		OnNext:          func() { svc.stepTrack(1) },
+		OnPrev:          func() { svc.stepTrack(-1) },
+		OnLike:          func() { _ = svc.toggleLikeCurrent() },
+		OnToggleEnabled: svc.toggleLyricEnabled,
+		OnToggleLock:    svc.toggleLyricLock,
+		OnToggleDouble:  svc.toggleDoubleLine,
+		OnToggleTriple:  svc.toggleTripleClick,
+		OnResetTopEdge:  svc.resetTopEdge,
+		OnOpenUI:        svc.openUI,
+		OnQuit:          svc.shutdown,
 		OnPositionSaved: func(x, y int, fontSize float32) {
 			svc.mu.Lock()
 			svc.cfg.Lyric.X = x
@@ -176,7 +194,17 @@ func main() {
 }
 
 func (s *coreService) cleanup() {
+	snap := s.buildSnapshot(true)
+	snap.Quitting = true
+	s.broadcast(snap)
+	time.Sleep(80 * time.Millisecond)
+
 	config.RemoveDaemonInfoIfPID(os.Getpid())
+	_ = win32.CloseWindowByTitle("MusicFox")
+
+	if s.smtcCtrl != nil {
+		s.smtcCtrl.Close()
+	}
 	s.player.Close()
 	if s.winMgr != nil {
 		s.winMgr.Close()
@@ -184,6 +212,14 @@ func (s *coreService) cleanup() {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_ = s.server.Shutdown(ctx)
 	cancel()
+
+	s.uiMu.Lock()
+	uiPid := s.uiPid
+	s.uiMu.Unlock()
+	if uiPid > 0 {
+		win32.WaitPIDExit(uiPid, 200*time.Millisecond)
+		win32.KillPID(uiPid)
+	}
 }
 
 func (s *coreService) shutdown() {
@@ -247,20 +283,55 @@ func (s *coreService) tickerLoop() {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 
-	tickCount := 0
+	wasPlaying := false
+	idleTicks := 0
 	for {
 		select {
 		case <-s.quitCh:
 			return
 		case <-ticker.C:
-			tickCount++
+			playing := s.player.IsPlaying()
+			if !playing {
+				if wasPlaying {
+					wasPlaying = false
+					idleTicks = 0
+					snap := s.buildSnapshot(true)
+					s.pushOverlay(snap)
+					if s.smtcCtrl != nil {
+						s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
+					}
+					s.broadcast(snap)
+					continue
+				}
+				idleTicks++
+				if idleTicks >= 150 { // ~6s lightweight SSE keepalive while paused/idle
+					idleTicks = 0
+					s.broadcast(s.buildSnapshot(true))
+				}
+				continue
+			}
+
+			wasPlaying = true
+			idleTicks = 0
 			snap := s.buildSnapshot(true)
 			s.pushOverlay(snap)
-			if snap.Playing || tickCount%6 == 0 {
-				s.broadcast(snap)
+			if s.smtcCtrl != nil {
+				s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
 			}
+			s.broadcast(snap)
 		}
 	}
+}
+
+func (s *coreService) syncSMTCTrack(tr *protocol.Track) {
+	if s.smtcCtrl == nil {
+		return
+	}
+	if tr == nil {
+		s.smtcCtrl.UpdateTrack(0, "", "", "", "")
+		return
+	}
+	s.smtcCtrl.UpdateTrack(tr.ID, tr.Name, tr.Artist, tr.Album, tr.PicURL)
 }
 
 func (s *coreService) pushOverlay(snap protocol.PlayerSnapshot) {
@@ -318,25 +389,30 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 	}
 
 	snap := protocol.PlayerSnapshot{
-		Playing:      playing,
-		PositionMs:   posMs,
-		DurationMs:   durMs,
-		Volume:       s.player.Volume(),
-		PlayMode:     s.cfg.PlayMode,
-		Quality:      s.cfg.Quality,
-		Current:      curCopy,
-		QueueIndex:   s.queueIndex,
-		Lyrics:       s.lyrics,
-		ActiveLine:   activeLine,
-		WordProgress: sweep,
-		LyricLocked:  s.cfg.Lyric.Locked,
-		DoubleLine:   s.cfg.Lyric.DoubleLine,
-		TripleClick:  s.cfg.Lyric.TripleClickControl,
-		OffsetMs:     s.cfg.Lyric.OffsetMs,
-		IsAdmin:      win32.IsElevated(),
-		StatusNote:   s.statusNote,
-		User:         userCopy,
-		LikeVer:      s.likeVer,
+		Playing:        playing,
+		PositionMs:     posMs,
+		DurationMs:     durMs,
+		Volume:         s.player.Volume(),
+		PlayMode:       s.cfg.PlayMode,
+		Quality:        s.cfg.Quality,
+		Current:        curCopy,
+		QueueIndex:     s.queueIndex,
+		Lyrics:         s.lyrics,
+		ActiveLine:     activeLine,
+		WordProgress:   sweep,
+		LyricEnabled:   s.cfg.Lyric.Enabled,
+		LyricLocked:    s.cfg.Lyric.Locked,
+		DoubleLine:     s.cfg.Lyric.DoubleLine,
+		TripleClick:    s.cfg.Lyric.TripleClickControl,
+		OffsetMs:       s.cfg.Lyric.OffsetMs,
+		Theme:          s.cfg.Theme,
+		DisableHWAccel: s.cfg.DisableHWAccel,
+		ProxyMode:      s.cfg.ProxyMode,
+		Hotkeys:        s.cfg.Hotkeys,
+		IsAdmin:        win32.IsElevated(),
+		StatusNote:     s.statusNote,
+		User:           userCopy,
+		LikeVer:        s.likeVer,
 	}
 	if !lite && len(s.queue) > 0 {
 		snap.Queue = make([]protocol.Track, len(s.queue))
@@ -348,6 +424,9 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 func (s *coreService) broadcastSnapshot() {
 	snap := s.buildSnapshot(true)
 	s.pushOverlay(snap)
+	if s.smtcCtrl != nil {
+		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
+	}
 	s.broadcast(snap)
 }
 
@@ -387,6 +466,7 @@ func (s *coreService) playAtIndex(idx int) {
 	s.mu.Unlock()
 
 	s.saveQueueAsync()
+	s.syncSMTCTrack(&tr)
 	s.broadcastSnapshot()
 
 	// Fetch lyrics concurrently with audio stream resolution.
@@ -431,7 +511,7 @@ func (s *coreService) playAtIndex(idx int) {
 	}(tr, quality)
 }
 
-func (s *coreService) togglePlay() {
+func (s *coreService) playOrResume() {
 	s.mu.RLock()
 	cur := s.current
 	idx := s.queueIndex
@@ -439,11 +519,8 @@ func (s *coreService) togglePlay() {
 
 	_, _, playing := s.player.PositionMs()
 	if playing {
-		s.player.Pause()
-		s.broadcastSnapshot()
 		return
 	}
-	// Resume if loaded, else start saved queue track
 	posMs, durMs, _ := s.player.PositionMs()
 	if posMs > 0 || durMs > 0 {
 		s.player.Resume()
@@ -455,6 +532,16 @@ func (s *coreService) togglePlay() {
 	if cur != nil && idx >= 0 {
 		s.playAtIndex(idx)
 	}
+}
+
+func (s *coreService) togglePlay() {
+	_, _, playing := s.player.PositionMs()
+	if playing {
+		s.player.Pause()
+		s.broadcastSnapshot()
+		return
+	}
+	s.playOrResume()
 }
 
 func (s *coreService) stepTrack(delta int) {
@@ -522,6 +609,18 @@ func (s *coreService) toggleLikeCurrent() error {
 	return nil
 }
 
+func (s *coreService) toggleLyricEnabled() {
+	s.mu.Lock()
+	s.cfg.Lyric.Enabled = !s.cfg.Lyric.Enabled
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(cfg)
+	}
+	s.broadcastSnapshot()
+}
+
 func (s *coreService) toggleLyricLock() {
 	s.mu.Lock()
 	s.cfg.Lyric.Locked = !s.cfg.Lyric.Locked
@@ -572,7 +671,7 @@ func (s *coreService) resetTopEdge() {
 }
 
 func (s *coreService) openUI() {
-	if win32.FocusWindowByTitle("Musicfox GUI") {
+	if win32.FocusWindowByTitle("MusicFox") {
 		return
 	}
 
@@ -802,14 +901,133 @@ func (s *coreService) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 
+	mux.HandleFunc("/api/recommend/songs", auth(func(w http.ResponseWriter, r *http.Request) {
+		tracks, err := s.ncm.RecommendSongs()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, tracks)
+	}))
+
+	mux.HandleFunc("/api/recommend/playlists", auth(func(w http.ResponseWriter, r *http.Request) {
+		pls, err := s.ncm.RecommendPlaylists()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, pls)
+	}))
+
+	mux.HandleFunc("/api/fm", auth(func(w http.ResponseWriter, r *http.Request) {
+		tracks, err := s.ncm.PersonalFM()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, tracks)
+	}))
+
+	mux.HandleFunc("/api/toplists", auth(func(w http.ResponseWriter, r *http.Request) {
+		pls, err := s.ncm.Toplists()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, pls)
+	}))
+
+	mux.HandleFunc("/api/explore/playlists", auth(func(w http.ResponseWriter, r *http.Request) {
+		cat := strings.TrimSpace(r.URL.Query().Get("cat"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		pls, err := s.ncm.ExplorePlaylists(cat, limit, offset)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, pls)
+	}))
+
+	mux.HandleFunc("/api/album", auth(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(w, "invalid album id", http.StatusBadRequest)
+			return
+		}
+		res, err := s.ncm.AlbumDetail(id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/artist", auth(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(w, "invalid artist id", http.StatusBadRequest)
+			return
+		}
+		res, err := s.ncm.ArtistDetail(id)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/playlist/create", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.CreatePlaylistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		pl, err := s.ncm.CreatePlaylist(req.Name, req.Privacy)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, pl)
+	}))
+
+	mux.HandleFunc("/api/playlist/delete", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.DeletePlaylistRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ID <= 0 {
+			if pid, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64); err == nil {
+				req.ID = pid
+			}
+		}
+		if req.ID <= 0 {
+			http.Error(w, "invalid playlist id", http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.DeletePlaylist(req.ID); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
 	return mux
 }
 
 func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	switch req.Action {
 	case "play":
-		s.player.Resume()
-		s.broadcastSnapshot()
+		s.playOrResume()
 	case "pause":
 		s.player.Pause()
 		s.broadcastSnapshot()
@@ -854,11 +1072,19 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			if idx < 0 || idx >= len(req.Queue) {
 				idx = 0
 			}
+			cp := make([]protocol.Track, len(req.Queue))
+			copy(cp, req.Queue)
 			s.mu.Lock()
-			s.queue = req.Queue
+			s.queue = cp
 			s.mu.Unlock()
 			s.playAtIndex(idx)
 		}
+	case "play_index":
+		s.playAtIndex(req.Index)
+	case "remove_queue_index":
+		s.removeQueueIndex(req.Index)
+	case "clear_queue":
+		s.clearQueue()
 	case "like":
 		if req.TrackID > 0 {
 			like := !s.ncm.IsLiked(req.TrackID)
@@ -875,6 +1101,20 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			return nil
 		}
 		return s.toggleLikeCurrent()
+	case "lyric_enabled":
+		if req.Enabled != nil {
+			s.mu.Lock()
+			s.cfg.Lyric.Enabled = *req.Enabled
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			if s.winMgr != nil {
+				s.winMgr.ApplyConfig(cfg)
+			}
+			s.broadcastSnapshot()
+		} else {
+			s.toggleLyricEnabled()
+		}
 	case "lyric_lock":
 		if req.Locked != nil {
 			s.mu.Lock()
@@ -897,10 +1137,73 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.resetTopEdge()
 	case "lyric_offset":
 		s.mu.Lock()
-		s.cfg.Lyric.OffsetMs += req.DeltaMs
+		if req.DeltaMs == 0 {
+			s.cfg.Lyric.OffsetMs = 0
+		} else {
+			s.cfg.Lyric.OffsetMs += req.DeltaMs
+		}
 		cfg := s.cfg
 		s.mu.Unlock()
 		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "set_theme":
+		theme := strings.ToLower(strings.TrimSpace(req.Theme))
+		if theme == "light" || theme == "dark" {
+			s.mu.Lock()
+			s.cfg.Theme = theme
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_hw_accel":
+		if req.DisableHWAccel != nil {
+			s.mu.Lock()
+			s.cfg.DisableHWAccel = *req.DisableHWAccel
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_proxy_mode":
+		mode := "direct"
+		if strings.ToLower(strings.TrimSpace(req.ProxyMode)) == "system" {
+			mode = "system"
+		}
+		s.mu.Lock()
+		s.cfg.ProxyMode = mode
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		netease.ApplyProxyMode(mode)
+		s.player.SetProxyMode(mode)
+		s.broadcastSnapshot()
+	case "set_hotkey":
+		if req.Hotkey == nil || req.HotkeyAction == "" {
+			return fmt.Errorf("missing hotkey_action or hotkey")
+		}
+		s.mu.Lock()
+		switch req.HotkeyAction {
+		case "toggle_play":
+			s.cfg.Hotkeys.TogglePlay = *req.Hotkey
+		case "next_track":
+			s.cfg.Hotkeys.NextTrack = *req.Hotkey
+		case "prev_track":
+			s.cfg.Hotkeys.PrevTrack = *req.Hotkey
+		case "like_track":
+			s.cfg.Hotkeys.LikeTrack = *req.Hotkey
+		case "toggle_lyric_lock":
+			s.cfg.Hotkeys.ToggleLyricLock = *req.Hotkey
+		default:
+			s.mu.Unlock()
+			return fmt.Errorf("unknown hotkey_action %q", req.HotkeyAction)
+		}
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		if s.winMgr != nil {
+			s.winMgr.ApplyConfig(cfg)
+		}
 		s.broadcastSnapshot()
 	case "open_ui":
 		s.openUI()
@@ -908,6 +1211,78 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.shutdown()
 	}
 	return nil
+}
+
+func (s *coreService) removeQueueIndex(idx int) {
+	_, _, wasPlaying := s.player.PositionMs()
+
+	s.mu.Lock()
+	if idx < 0 || idx >= len(s.queue) {
+		s.mu.Unlock()
+		return
+	}
+	nextQueue := make([]protocol.Track, 0, len(s.queue)-1)
+	nextQueue = append(nextQueue, s.queue[:idx]...)
+	nextQueue = append(nextQueue, s.queue[idx+1:]...)
+	s.queue = nextQueue
+
+	if len(s.queue) == 0 {
+		s.queueIndex = -1
+		s.current = nil
+		s.lyrics = nil
+		s.statusNote = ""
+		s.mu.Unlock()
+		s.player.Stop()
+		s.saveQueueAsync()
+		s.syncSMTCTrack(nil)
+		s.broadcastSnapshot()
+		return
+	}
+
+	if idx == s.queueIndex {
+		nextIdx := idx
+		if nextIdx >= len(s.queue) {
+			nextIdx = 0
+		}
+		if wasPlaying {
+			s.mu.Unlock()
+			s.playAtIndex(nextIdx)
+			return
+		}
+		s.queueIndex = nextIdx
+		tr := s.queue[nextIdx]
+		tr.Liked = s.ncm.IsLiked(tr.ID)
+		s.current = &tr
+		s.lyrics = nil
+		s.statusNote = ""
+		s.mu.Unlock()
+		s.player.Stop()
+		s.saveQueueAsync()
+		s.syncSMTCTrack(&tr)
+		s.broadcastSnapshot()
+		return
+	}
+
+	if idx < s.queueIndex {
+		s.queueIndex--
+	}
+	s.mu.Unlock()
+	s.saveQueueAsync()
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) clearQueue() {
+	s.mu.Lock()
+	s.queue = nil
+	s.queueIndex = -1
+	s.current = nil
+	s.lyrics = nil
+	s.statusNote = ""
+	s.mu.Unlock()
+	s.player.Stop()
+	s.saveQueueAsync()
+	s.syncSMTCTrack(nil)
+	s.broadcastSnapshot()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

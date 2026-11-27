@@ -15,6 +15,7 @@ type ActionCallbacks struct {
 	OnNext          func()
 	OnPrev          func()
 	OnLike          func()
+	OnToggleEnabled func()
 	OnToggleLock    func()
 	OnToggleDouble  func()
 	OnToggleTriple  func()
@@ -60,5 +61,11 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 }
 
 func FocusWindowByTitle(title string) bool { return false }
+
+func SetAppUserModelID(appID string) {}
+
+func CloseWindowByTitle(title string) bool { return false }
+
+func KillPID(pid int) {}
 
 func WaitPIDExit(pid int, timeout time.Duration) {}

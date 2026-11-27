@@ -178,6 +178,10 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 
 	o.ensureBuffers(w, h)
 	o.lastSize = -1 // force redraw
+	if !o.enabled && o.visible {
+		_, _, _ = procShowWindow.Call(o.hwnd, swHide)
+		o.visible = false
+	}
 }
 
 func (o *lyricOverlay) measureFontHeight(font uintptr, minFallback int) int {

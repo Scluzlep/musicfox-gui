@@ -34,7 +34,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
-        run: go vet ./...
+        run: go vet -tags noopengl ./...
 
       - name: Build Pure-Go Windows binaries
         shell: pwsh
@@ -44,8 +44,9 @@ jobs:
           GOARCH: amd64
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/MusicFox.exe ./cmd/musicfox
           go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/musicfox-core.exe ./cmd/musicfox-core
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/musicfox-ui.exe ./cmd/musicfox-ui
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -tags noopengl -o dist/musicfox-ui.exe ./cmd/musicfox-ui
           go build -trimpath -ldflags="-s -w" -o dist/musicfox-ctl.exe ./cmd/musicfox-ctl
           Copy-Item README.md dist/README.md
           Get-ChildItem dist | Select-Object Name, Length
@@ -53,7 +54,7 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: musicfox-gui-windows-amd64
+          name: MusicFox-windows-amd64
           path: dist/*
           if-no-files-found: error
 
@@ -61,7 +62,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         run: |
-          Compress-Archive -Path dist/* -DestinationPath musicfox-gui-windows-amd64.zip -Force
+          Compress-Archive -Path dist/* -DestinationPath "MusicFox-${{ github.ref_name }}-windows-amd64.zip" -Force
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -69,5 +70,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: musicfox-gui-windows-amd64.zip
+          files: MusicFox-${{ github.ref_name }}-windows-amd64.zip
           generate_release_notes: true

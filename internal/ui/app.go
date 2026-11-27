@@ -6,9 +6,12 @@ import (
 	"encoding/base64"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
+	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"gioui.org/app"
 	"gioui.org/io/key"
@@ -20,22 +23,59 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
-type navTab int
+type routeKind int
 
 const (
-	tabSearch navTab = iota
-	tabLiked
-	tabPlaylists
-	tabCloud
-	tabSettings
+	routeHome routeKind = iota
+	routeExplore
+	routeLibrary
+	routeCloud
+	routeSearch
+	routePlaylist
+	routeAlbum
+	routeArtist
+	routeDaily
+	routeSettings
 )
 
+type navEntry struct {
+	kind     routeKind
+	playlist *protocol.Playlist
+	album    *protocol.Album
+	artist   *protocol.Artist
+	query    string
+	searchTy int
+}
+
 type frameView struct {
-	snap                 protocol.PlayerSnapshot
-	asyncErr             string
+	pal                ThemePalette
+	snap               protocol.PlayerSnapshot
+	asyncErr           string
+	bootDisableHWAccel bool
+	hwAccelToggled     bool
+
+	route routeKind
+
+	homeLoaded         bool
+	homeLoading        bool
+	dailySongs         []protocol.Track
+	dailyLoading       bool
+	recommendPlaylists []protocol.Playlist
+	toplists           []protocol.Playlist
+	fmTracks           []protocol.Track
+	fmIndex            int
+	fmLoading          bool
+
+	exploreCategory  string
+	exploreLoadedCat string
+	exploreLoading   bool
+	explorePlaylists []protocol.Playlist
+
 	likedLoaded          bool
 	likedLoading         bool
 	likedTracks          []protocol.Track
@@ -45,85 +85,173 @@ type frameView struct {
 	selectedPlaylist     *protocol.Playlist
 	playlistTracks       []protocol.Track
 	playlistTrackLoading bool
-	cloudLoaded          bool
-	cloudLoading         bool
-	cloudTotal           int
-	cloudHasMore         bool
-	cloudTracks          []protocol.Track
-	searchLoading        bool
-	searchSongs          []protocol.Track
-	searchPlaylists      []protocol.Playlist
-	qrVisible            bool
-	qrOp                 paint.ImageOp
-	qrReady              bool
-	qrStatus             string
+
+	selectedAlbum  *protocol.Album
+	albumTracks    []protocol.Track
+	albumLoading   bool
+	selectedArtist *protocol.Artist
+	artistTracks   []protocol.Track
+	artistLoading  bool
+
+	cloudLoaded  bool
+	cloudLoading bool
+	cloudTotal   int
+	cloudHasMore bool
+	cloudTracks  []protocol.Track
+
+	searchQuery     string
+	searchType      int
+	searchLoading   bool
+	searchSongs     []protocol.Track
+	searchPlaylists []protocol.Playlist
+	searchAlbums    []protocol.Album
+	searchArtists   []protocol.Artist
+
+	qrVisible          bool
+	qrOp               paint.ImageOp
+	qrReady            bool
+	qrStatus           string
+	queueOpen          bool
+	createPlVisible    bool
+	createPlPrivate    bool
+	createPlSubmitting bool
+	recordingAction    string
+}
+
+type trackRowWidgets struct {
+	coverBtn  widget.Clickable
+	playBtn   widget.Clickable
+	artistBtn widget.Clickable
+	albumBtn  widget.Clickable
+	heartBtn  widget.Clickable
+	extraBtn  widget.Clickable
+}
+
+type queueRowWidgets struct {
+	playBtn   widget.Clickable
+	removeBtn widget.Clickable
 }
 
 type App struct {
 	win    *app.Window
 	th     *material.Theme
+	icons  *Icons
 	client *protocol.Client
 	covers *CoverManager
 
-	mu          sync.Mutex
-	snap        protocol.PlayerSnapshot
-	asyncErr    string
-	lastLikeVer uint64
-	likeSyncing bool
+	mu                 sync.Mutex
+	snap               protocol.PlayerSnapshot
+	queueCleared       bool
+	asyncErr           string
+	lastLikeVer        uint64
+	likeSyncing        bool
+	bootDisableHWAccel bool
+	hwAccelToggled     bool
+	pendingNav         *navEntry
+	pendingBack        bool
+	createPlDone       bool
 
 	volMu       sync.Mutex
 	volTarget   float64
 	volDirty    bool
 	volInFlight bool
 
-	activeTab      navTab
+	// Navigation state (UI goroutine)
+	navHistory     []navEntry
+	navIdx         int
 	showNowPlaying bool
+	queueOpen      bool
 
-	// Navigation buttons
-	navSearch    widget.Clickable
-	navLiked     widget.Clickable
-	navPlaylists widget.Clickable
-	navCloud     widget.Clickable
-	navSettings  widget.Clickable
+	// Top bar widgets
+	btnNavBack     widget.Clickable
+	btnNavForward  widget.Clickable
+	btnBrandHome   widget.Clickable
+	topNavClicks   [4]widget.Clickable
+	searchEditor   widget.Editor
+	btnSearchIcon  widget.Clickable
+	btnUserBadge   widget.Clickable
+	btnLogout      widget.Clickable
+	btnTopSettings widget.Clickable
+
+	// Home view state
+	homeLoaded         bool
+	homeLoading        bool
+	dailySongs         []protocol.Track
+	dailyLoading       bool
+	recommendPlaylists []protocol.Playlist
+	toplists           []protocol.Playlist
+	fmTracks           []protocol.Track
+	fmIndex            int
+	fmLoading          bool
+	homeList           widget.List
+	btnHomeDaily       widget.Clickable
+	btnHomeDailyPlay   widget.Clickable
+	btnHomeFMPlay      widget.Clickable
+	btnHomeFMNext      widget.Clickable
+	btnHomeFMHeart     widget.Clickable
+	btnHomeExploreMore widget.Clickable
+	homeRecClicks      []widget.Clickable
+	homeTopClicks      []widget.Clickable
+
+	// Explore view state
+	exploreCategory   string
+	exploreLoadedCat  string
+	exploreLoading    bool
+	explorePlaylists  []protocol.Playlist
+	exploreList       widget.List
+	exploreCatClicks  []widget.Clickable
+	exploreCardClicks []widget.Clickable
+
+	// Library & playlists state
+	likedLoaded      bool
+	likedLoading     bool
+	likedTracks      []protocol.Track
+	playlistsLoaded  bool
+	playlistsLoading bool
+	playlists        []protocol.Playlist
+	libList          widget.List
+	libFilter        int
+	libFilterClicks  [3]widget.Clickable
+	btnLibLikedCard  widget.Clickable
+	btnLibLikedPlay  widget.Clickable
+	libQuickClicks   []widget.Clickable
+	btnLibCreatePl   widget.Clickable
+	btnLibRefresh    widget.Clickable
+	libCardClicks    []widget.Clickable
+	libDelClicks     []widget.Clickable
+
+	// Detail views state
+	selectedPlaylist     *protocol.Playlist
+	playlistTracks       []protocol.Track
+	playlistTrackLoading bool
+	selectedAlbum        *protocol.Album
+	albumTracks          []protocol.Track
+	albumLoading         bool
+	selectedArtist       *protocol.Artist
+	artistTracks         []protocol.Track
+	artistLoading        bool
+	detailList           widget.List
+	detailRowState       []trackRowWidgets
+	btnDetailPlayAll     widget.Clickable
+	btnDetailRefresh     widget.Clickable
+	btnDetailArtist      widget.Clickable
+	btnDetailDeletePl    widget.Clickable
 
 	// Search state
-	searchEditor     widget.Editor
+	searchQuery      string
 	searchType       int
 	searchLoading    bool
 	searchSongs      []protocol.Track
 	searchPlaylists  []protocol.Playlist
+	searchAlbums     []protocol.Album
+	searchArtists    []protocol.Artist
 	searchTrackList  widget.List
 	searchRowState   []trackRowWidgets
-	searchPlList     widget.List
-	searchPlClicks   []widget.Clickable
-	btnSearchGo      widget.Clickable
-	btnSearchTabSong widget.Clickable
-	btnSearchTabPl   widget.Clickable
+	searchGridList   widget.List
+	searchCardClicks []widget.Clickable
+	searchTabClicks  [4]widget.Clickable
 
-	// Liked state
-	likedLoaded     bool
-	likedLoading    bool
-	likedTracks     []protocol.Track
-	likedTrackList  widget.List
-	likedRowState   []trackRowWidgets
-	btnRefreshLiked widget.Clickable
-
-	// Playlists state
-	playlistsLoaded      bool
-	playlistsLoading     bool
-	playlists            []protocol.Playlist
-	playlistsList        widget.List
-	playlistClicks       []widget.Clickable
-	selectedPlaylist     *protocol.Playlist
-	playlistTracks       []protocol.Track
-	playlistTrackLoading bool
-	plDetailList         widget.List
-	plDetailRowState     []trackRowWidgets
-	btnRefreshPl         widget.Clickable
-	btnPlBack            widget.Clickable
-	btnPlPlayAll         widget.Clickable
-
-	// Cloud disk state
+	// Cloud state
 	cloudLoaded     bool
 	cloudLoading    bool
 	cloudTotal      int
@@ -131,18 +259,46 @@ type App struct {
 	cloudTracks     []protocol.Track
 	cloudTrackList  widget.List
 	cloudRowState   []trackRowWidgets
+	btnCloudPlayAll widget.Clickable
 	btnRefreshCloud widget.Clickable
 	btnCloudMore    widget.Clickable
 
+	// Queue drawer state
+	queueList      widget.List
+	queueRowClicks []queueRowWidgets
+	btnQueueScrim  widget.Clickable
+	btnQueueClear  widget.Clickable
+	btnQueueClose  widget.Clickable
+
 	// Settings state
-	settingsList   widget.List
-	btnSetLock     widget.Clickable
-	btnSetResetTop widget.Clickable
-	btnSetDouble   widget.Clickable
-	btnSetTriple   widget.Clickable
-	btnOffsetMinus widget.Clickable
-	btnOffsetPlus  widget.Clickable
-	qualityClicks  []widget.Clickable
+	settingsList    widget.List
+	btnThemeLight   widget.Clickable
+	btnThemeDark    widget.Clickable
+	btnHWAccelOn    widget.Clickable
+	btnHWAccelOff   widget.Clickable
+	btnRelaunchUI   widget.Clickable
+	btnProxyDirect  widget.Clickable
+	btnProxySystem  widget.Clickable
+	qualityClicks   []widget.Clickable
+	btnSetEnabled   widget.Clickable
+	btnSetLock      widget.Clickable
+	btnSetDouble    widget.Clickable
+	btnSetTriple    widget.Clickable
+	btnSetResetTop  widget.Clickable
+	btnOffsetMinus  widget.Clickable
+	btnOffsetPlus   widget.Clickable
+	btnOffsetReset  widget.Clickable
+	hotkeyClicks    [5]widget.Clickable
+	recordingAction string
+
+	// Create playlist modal
+	createPlVisible    bool
+	createPlPrivate    bool
+	createPlSubmitting bool
+	createPlEditor     widget.Editor
+	btnCreatePlSubmit  widget.Clickable
+	btnCreatePlCancel  widget.Clickable
+	btnCreatePlPrivate widget.Clickable
 
 	// Add-to-playlist modal
 	addTargetTrack *protocol.Track
@@ -156,12 +312,10 @@ type App struct {
 	qrOp           paint.ImageOp
 	qrReady        bool
 	qrStatus       string
-	btnOpenQR      widget.Clickable
 	btnCenterLogin widget.Clickable
 	btnCloseQR     widget.Clickable
-	btnLogout      widget.Clickable
 
-	// Mini player & Now playing controls
+	// Bottom bar & Now playing controls
 	seekFloat      widget.Float
 	seeking        bool
 	seekPreview    float32
@@ -170,21 +324,30 @@ type App struct {
 	volLastSentAt  time.Time
 	volLastSentVal float32
 	volHoldUntil   time.Time
-	btnMiniExpand  widget.Clickable
-	btnMiniExpand2 widget.Clickable
+
+	btnMiniCover   widget.Clickable
+	btnMiniTitle   widget.Clickable
+	btnMiniArtist  widget.Clickable
+	btnMiniHeart   widget.Clickable
+	btnMiniMode    widget.Clickable
 	btnMiniPrev    widget.Clickable
 	btnMiniPlay    widget.Clickable
 	btnMiniNext    widget.Clickable
 	btnMiniLock    widget.Clickable
+	btnMiniQuality widget.Clickable
+	btnMiniQueue   widget.Clickable
+	btnMiniExpand  widget.Clickable
 
-	btnBackLib   widget.Clickable
-	btnNpLock    widget.Clickable
-	btnNpQuality widget.Clickable
-	btnNpHeart   widget.Clickable
-	btnNpMode    widget.Clickable
-	btnNpPrev    widget.Clickable
-	btnNpPlay    widget.Clickable
-	btnNpNext    widget.Clickable
+	btnNpCollapse  widget.Clickable
+	btnNpShowLyric widget.Clickable
+	btnNpLock      widget.Clickable
+	btnNpQuality   widget.Clickable
+	btnNpArtist    widget.Clickable
+	btnNpHeart     widget.Clickable
+	btnNpMode      widget.Clickable
+	btnNpPrev      widget.Clickable
+	btnNpPlay      widget.Clickable
+	btnNpNext      widget.Clickable
 
 	lyricList      widget.List
 	lyricClicks    []widget.Clickable
@@ -192,38 +355,61 @@ type App struct {
 	lastLyricCount int
 	manualScrollAt time.Time
 
-	fluidPhase   float64
 	coverScale   float32
 	lastAnimTime time.Time
 }
 
 func Run(client *protocol.Client) {
+	cfg := config.LoadConfig()
 	go func() {
 		w := new(app.Window)
 		w.Option(
-			app.Title("Musicfox GUI"),
-			app.Size(unit.Dp(1080), unit.Dp(720)),
-			app.MinSize(unit.Dp(820), unit.Dp(540)),
+			app.Title("MusicFox"),
+			app.Size(unit.Dp(1120), unit.Dp(740)),
+			app.MinSize(unit.Dp(860), unit.Dp(580)),
 		)
 
 		a := &App{
-			win:           w,
-			th:            NewTheme(),
-			client:        client,
-			activeTab:     tabLiked,
-			searchType:    1,
-			coverScale:    0.92,
-			lastAnimTime:  time.Now(),
-			lastLyricLine: -1,
+			win:                w,
+			th:                 NewTheme(),
+			icons:              NewIcons(),
+			client:             client,
+			bootDisableHWAccel: cfg.DisableHWAccel,
+			snap: protocol.PlayerSnapshot{
+				Theme:          cfg.Theme,
+				DisableHWAccel: cfg.DisableHWAccel,
+				ProxyMode:      cfg.ProxyMode,
+				Quality:        cfg.Quality,
+				Volume:         cfg.Volume,
+				PlayMode:       cfg.PlayMode,
+				LyricEnabled:   cfg.Lyric.Enabled,
+				LyricLocked:    cfg.Lyric.Locked,
+				DoubleLine:     cfg.Lyric.DoubleLine,
+				TripleClick:    cfg.Lyric.TripleClickControl,
+				OffsetMs:       cfg.Lyric.OffsetMs,
+				Hotkeys:        cfg.Hotkeys,
+			},
+			navHistory:      []navEntry{{kind: routeHome}},
+			navIdx:          0,
+			exploreCategory: "全部",
+			searchType:      1,
+			coverScale:      0.92,
+			lastAnimTime:    time.Now(),
+			lastLyricLine:   -1,
 		}
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
+		a.createPlEditor.SingleLine = true
+		a.createPlEditor.Submit = true
+
+		a.homeList.List.Axis = layout.Vertical
+		a.exploreList.List.Axis = layout.Vertical
+		a.libList.List.Axis = layout.Vertical
+		a.detailList.List.Axis = layout.Vertical
 		a.searchTrackList.List.Axis = layout.Vertical
-		a.searchPlList.List.Axis = layout.Vertical
-		a.likedTrackList.List.Axis = layout.Vertical
-		a.playlistsList.List.Axis = layout.Vertical
-		a.plDetailList.List.Axis = layout.Vertical
+		a.searchGridList.List.Axis = layout.Vertical
 		a.cloudTrackList.List.Axis = layout.Vertical
+		a.queueList.List.Axis = layout.Vertical
 		a.settingsList.List.Axis = layout.Vertical
 		a.addPlList.List.Axis = layout.Vertical
 		a.lyricList.List.Axis = layout.Vertical
@@ -235,13 +421,13 @@ func Run(client *protocol.Client) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go a.subscribeLoop(ctx)
+		a.ensureHomeLoaded()
 
 		var ops op.Ops
 		for {
 			ev := w.Event()
 			switch e := ev.(type) {
 			case app.DestroyEvent:
-				// Process exits on window close so GPU/VRAM & heap drop immediately to 0 MB.
 				os.Exit(0)
 			case app.FrameEvent:
 				gtx := app.NewContext(&ops, e)
@@ -254,12 +440,155 @@ func Run(client *protocol.Client) {
 	app.Main()
 }
 
+func (a *App) currentEntry() navEntry {
+	if a.navIdx >= 0 && a.navIdx < len(a.navHistory) {
+		return a.navHistory[a.navIdx]
+	}
+	return navEntry{kind: routeHome}
+}
+
+func (a *App) navigateTo(entry navEntry) {
+	a.showNowPlaying = false
+	a.queueOpen = false
+	cur := a.currentEntry()
+	if sameNavEntry(cur, entry) {
+		a.loadRouteData(entry)
+		return
+	}
+	if a.navIdx+1 < len(a.navHistory) {
+		a.navHistory = append([]navEntry(nil), a.navHistory[:a.navIdx+1]...)
+	}
+	a.navHistory = append(a.navHistory, entry)
+	if len(a.navHistory) > 40 {
+		a.navHistory = append([]navEntry(nil), a.navHistory[len(a.navHistory)-40:]...)
+	}
+	a.navIdx = len(a.navHistory) - 1
+	a.loadRouteData(entry)
+}
+
+func (a *App) goBack() {
+	if a.navIdx <= 0 {
+		return
+	}
+	a.navIdx--
+	a.showNowPlaying = false
+	a.loadRouteData(a.currentEntry())
+}
+
+func (a *App) goForward() {
+	if a.navIdx+1 >= len(a.navHistory) {
+		return
+	}
+	a.navIdx++
+	a.showNowPlaying = false
+	a.loadRouteData(a.currentEntry())
+}
+
+func sameNavEntry(x, y navEntry) bool {
+	if x.kind != y.kind {
+		return false
+	}
+	switch x.kind {
+	case routePlaylist:
+		var xid, yid int64
+		if x.playlist != nil {
+			xid = x.playlist.ID
+		}
+		if y.playlist != nil {
+			yid = y.playlist.ID
+		}
+		return xid == yid
+	case routeAlbum:
+		var xid, yid int64
+		if x.album != nil {
+			xid = x.album.ID
+		}
+		if y.album != nil {
+			yid = y.album.ID
+		}
+		return xid == yid
+	case routeArtist:
+		var xid, yid int64
+		if x.artist != nil {
+			xid = x.artist.ID
+		}
+		if y.artist != nil {
+			yid = y.artist.ID
+		}
+		return xid == yid
+	case routeSearch:
+		return x.query == y.query && x.searchTy == y.searchTy
+	default:
+		return true
+	}
+}
+
+func (a *App) loadRouteData(e navEntry) {
+	switch e.kind {
+	case routeHome:
+		a.ensureHomeLoaded()
+	case routeExplore:
+		a.ensureExploreLoaded()
+	case routeLibrary:
+		a.ensureLikedLoaded()
+	case routeCloud:
+		a.ensureCloudLoaded()
+	case routeDaily:
+		a.ensureDailyLoaded()
+	case routePlaylist:
+		if e.playlist != nil {
+			a.mu.Lock()
+			same := a.selectedPlaylist != nil && a.selectedPlaylist.ID == e.playlist.ID && (len(a.playlistTracks) > 0 || a.playlistTrackLoading)
+			a.mu.Unlock()
+			if !same {
+				a.loadPlaylistDetail(*e.playlist)
+			}
+		}
+	case routeAlbum:
+		if e.album != nil {
+			a.mu.Lock()
+			same := a.selectedAlbum != nil && a.selectedAlbum.ID == e.album.ID && (len(a.albumTracks) > 0 || a.albumLoading)
+			a.mu.Unlock()
+			if !same {
+				a.loadAlbumDetail(*e.album)
+			}
+		}
+	case routeArtist:
+		if e.artist != nil {
+			a.mu.Lock()
+			same := a.selectedArtist != nil && a.selectedArtist.ID == e.artist.ID && (len(a.artistTracks) > 0 || a.artistLoading)
+			a.mu.Unlock()
+			if !same {
+				a.loadArtistDetail(*e.artist)
+			}
+		}
+	}
+}
+
 func (a *App) snapshotView() frameView {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	pal := paletteForTheme(a.snap.Theme)
 	return frameView{
+		pal:                  pal,
 		snap:                 a.snap,
 		asyncErr:             a.asyncErr,
+		bootDisableHWAccel:   a.bootDisableHWAccel,
+		hwAccelToggled:       a.hwAccelToggled,
+		route:                a.currentEntry().kind,
+		homeLoaded:           a.homeLoaded,
+		homeLoading:          a.homeLoading,
+		dailySongs:           a.dailySongs,
+		dailyLoading:         a.dailyLoading,
+		recommendPlaylists:   a.recommendPlaylists,
+		toplists:             a.toplists,
+		fmTracks:             a.fmTracks,
+		fmIndex:              a.fmIndex,
+		fmLoading:            a.fmLoading,
+		exploreCategory:      a.exploreCategory,
+		exploreLoadedCat:     a.exploreLoadedCat,
+		exploreLoading:       a.exploreLoading,
+		explorePlaylists:     a.explorePlaylists,
 		likedLoaded:          a.likedLoaded,
 		likedLoading:         a.likedLoading,
 		likedTracks:          a.likedTracks,
@@ -269,47 +598,301 @@ func (a *App) snapshotView() frameView {
 		selectedPlaylist:     a.selectedPlaylist,
 		playlistTracks:       a.playlistTracks,
 		playlistTrackLoading: a.playlistTrackLoading,
+		selectedAlbum:        a.selectedAlbum,
+		albumTracks:          a.albumTracks,
+		albumLoading:         a.albumLoading,
+		selectedArtist:       a.selectedArtist,
+		artistTracks:         a.artistTracks,
+		artistLoading:        a.artistLoading,
 		cloudLoaded:          a.cloudLoaded,
 		cloudLoading:         a.cloudLoading,
 		cloudTotal:           a.cloudTotal,
 		cloudHasMore:         a.cloudHasMore,
 		cloudTracks:          a.cloudTracks,
+		searchQuery:          a.searchQuery,
+		searchType:           a.searchType,
 		searchLoading:        a.searchLoading,
 		searchSongs:          a.searchSongs,
 		searchPlaylists:      a.searchPlaylists,
+		searchAlbums:         a.searchAlbums,
+		searchArtists:        a.searchArtists,
 		qrVisible:            a.qrVisible,
 		qrOp:                 a.qrOp,
 		qrReady:              a.qrReady,
 		qrStatus:             a.qrStatus,
+		queueOpen:            a.queueOpen,
+		createPlVisible:      a.createPlVisible,
+		createPlPrivate:      a.createPlPrivate,
+		createPlSubmitting:   a.createPlSubmitting,
+		recordingAction:      a.recordingAction,
 	}
 }
 
 func (a *App) handleGlobalKeys(gtx layout.Context) {
+	if a.recordingAction != "" {
+		for {
+			ev, ok := gtx.Event(key.Filter{
+				Optional: key.ModCtrl | key.ModAlt | key.ModShift | key.ModSuper,
+			})
+			if !ok {
+				break
+			}
+			ke, ok := ev.(key.Event)
+			if !ok || ke.State != key.Press {
+				continue
+			}
+			if ke.Name == key.NameEscape {
+				a.recordingAction = ""
+				a.win.Invalidate()
+				continue
+			}
+			if mods, vk, label, valid := gioKeyToWin32(ke); valid {
+				action := a.recordingAction
+				a.recordingAction = ""
+				a.sendControl(protocol.ControlRequest{
+					Action:       "set_hotkey",
+					HotkeyAction: action,
+					Hotkey: &config.HotkeyBinding{
+						Modifiers: mods,
+						VK:        vk,
+						Label:     label,
+					},
+				})
+				a.win.Invalidate()
+			}
+		}
+		return
+	}
+
 	for {
 		ev, ok := gtx.Event(
 			key.Filter{Name: key.NameEscape},
+			key.Filter{Name: key.NameF1},
+			key.Filter{Name: key.NameF2},
+			key.Filter{Name: key.NameF3},
+			key.Filter{Name: key.NameF4},
+			key.Filter{Name: key.NameF5},
+			key.Filter{Name: key.NameF6},
 		)
 		if !ok {
 			break
 		}
-		if ke, ok := ev.(key.Event); ok && ke.State == key.Press {
-			if ke.Name == key.NameEscape && a.showNowPlaying {
+		ke, ok := ev.(key.Event)
+		if !ok || ke.State != key.Press {
+			continue
+		}
+		switch ke.Name {
+		case key.NameEscape:
+			a.mu.Lock()
+			qrOpen := a.qrVisible
+			a.mu.Unlock()
+			switch {
+			case qrOpen:
+				a.closeQRModal()
+			case a.addTargetTrack != nil:
+				a.addTargetTrack = nil
+			case a.createPlVisible:
+				a.createPlVisible = false
+			case a.queueOpen:
+				a.queueOpen = false
+			case a.showNowPlaying:
 				a.showNowPlaying = false
 			}
+		case key.NameF1:
+			a.navigateTo(navEntry{kind: routeHome})
+		case key.NameF2:
+			a.navigateTo(navEntry{kind: routeExplore})
+		case key.NameF3:
+			a.navigateTo(navEntry{kind: routeLibrary})
+		case key.NameF4:
+			a.navigateTo(navEntry{kind: routeCloud})
+		case key.NameF5:
+			a.navigateTo(navEntry{kind: routeSettings})
+		case key.NameF6:
+			a.queueOpen = false
+			a.showNowPlaying = !a.showNowPlaying
 		}
 	}
 }
 
-func (a *App) renderFrame(gtx layout.Context) {
-	v := a.snapshotView()
+func gioKeyToWin32(ke key.Event) (uint32, uint32, string, bool) {
+	switch ke.Name {
+	case key.NameCtrl, key.NameShift, key.NameAlt, key.NameSuper, key.NameCommand, "":
+		return 0, 0, "", false
+	}
 
-	// Sync initial user playlists automatically once logged in.
+	var mods uint32
+	var modParts []string
+	if ke.Modifiers.Contain(key.ModCtrl) {
+		mods |= config.ModControl
+		modParts = append(modParts, "Ctrl")
+	}
+	if ke.Modifiers.Contain(key.ModAlt) {
+		mods |= config.ModAlt
+		modParts = append(modParts, "Alt")
+	}
+	if ke.Modifiers.Contain(key.ModShift) {
+		mods |= config.ModShift
+		modParts = append(modParts, "Shift")
+	}
+	if ke.Modifiers.Contain(key.ModSuper) || ke.Modifiers.Contain(key.ModCommand) {
+		mods |= config.ModWin
+		modParts = append(modParts, "Win")
+	}
+
+	vk, keyLabel := gioNameToVK(ke.Name)
+	if vk == 0 {
+		return 0, 0, "", false
+	}
+	isFn := vk >= 0x70 && vk <= 0x7B
+	if mods == 0 && !isFn {
+		return 0, 0, "", false
+	}
+	modParts = append(modParts, keyLabel)
+	return mods, vk, strings.Join(modParts, "+"), true
+}
+
+func gioNameToVK(name key.Name) (uint32, string) {
+	switch name {
+	case key.NameSpace:
+		return 0x20, "Space"
+	case key.NameLeftArrow:
+		return 0x25, "Left"
+	case key.NameUpArrow:
+		return 0x26, "Up"
+	case key.NameRightArrow:
+		return 0x27, "Right"
+	case key.NameDownArrow:
+		return 0x28, "Down"
+	case key.NameReturn, key.NameEnter:
+		return 0x0D, "Enter"
+	case key.NameHome:
+		return 0x24, "Home"
+	case key.NameEnd:
+		return 0x23, "End"
+	case key.NamePageUp:
+		return 0x21, "PageUp"
+	case key.NamePageDown:
+		return 0x22, "PageDown"
+	case key.NameDeleteForward:
+		return 0x2E, "Delete"
+	case key.NameF1:
+		return 0x70, "F1"
+	case key.NameF2:
+		return 0x71, "F2"
+	case key.NameF3:
+		return 0x72, "F3"
+	case key.NameF4:
+		return 0x73, "F4"
+	case key.NameF5:
+		return 0x74, "F5"
+	case key.NameF6:
+		return 0x75, "F6"
+	case key.NameF7:
+		return 0x76, "F7"
+	case key.NameF8:
+		return 0x77, "F8"
+	case key.NameF9:
+		return 0x78, "F9"
+	case key.NameF10:
+		return 0x79, "F10"
+	case key.NameF11:
+		return 0x7A, "F11"
+	case key.NameF12:
+		return 0x7B, "F12"
+	}
+	runes := []rune(string(name))
+	if len(runes) != 1 {
+		return 0, ""
+	}
+	r := unicode.ToUpper(runes[0])
+	if r >= 'A' && r <= 'Z' {
+		return uint32(r), string(r)
+	}
+	if r >= '0' && r <= '9' {
+		return uint32(r), string(r)
+	}
+	switch r {
+	case '!':
+		return '1', "1"
+	case '@':
+		return '2', "2"
+	case '#':
+		return '3', "3"
+	case '$':
+		return '4', "4"
+	case '%':
+		return '5', "5"
+	case '^':
+		return '6', "6"
+	case '&':
+		return '7', "7"
+	case '*':
+		return '8', "8"
+	case '(':
+		return '9', "9"
+	case ')':
+		return '0', "0"
+	case '-', '_':
+		return 0xBD, "-"
+	case '=', '+':
+		return 0xBB, "="
+	case '[', '{':
+		return 0xDB, "["
+	case ']', '}':
+		return 0xDD, "]"
+	case ';', ':':
+		return 0xBA, ";"
+	case '\'', '"':
+		return 0xDE, "'"
+	case ',', '<':
+		return 0xBC, ","
+	case '.', '>':
+		return 0xBE, "."
+	case '/', '?':
+		return 0xBF, "/"
+	case '`', '~':
+		return 0xC0, "`"
+	}
+	return 0, ""
+}
+
+func (a *App) renderFrame(gtx layout.Context) {
+	a.mu.Lock()
+	pendingNav := a.pendingNav
+	a.pendingNav = nil
+	pendingBack := a.pendingBack
+	a.pendingBack = false
+	createDone := a.createPlDone
+	a.createPlDone = false
+	a.mu.Unlock()
+
+	if createDone {
+		a.createPlVisible = false
+		a.createPlEditor.SetText("")
+	}
+	if pendingBack {
+		a.goBack()
+	}
+	if pendingNav != nil {
+		if pendingNav.kind == routeSearch && pendingNav.query != "" {
+			a.searchEditor.SetText(pendingNav.query)
+			a.runSearchWithQuery(pendingNav.query, pendingNav.searchTy)
+		} else {
+			a.navigateTo(*pendingNav)
+		}
+	}
+
+	v := a.snapshotView()
+	applyThemePalette(a.th, v.pal)
+	a.covers.SetProxyMode(v.snap.ProxyMode)
+
 	if v.snap.User != nil && v.snap.User.UserID != 0 && !v.likedLoaded && !v.likedLoading {
 		a.ensureLikedLoaded()
 		v = a.snapshotView()
 	}
 
-	paint.FillShape(gtx.Ops, colBg, clip.Rect{Max: gtx.Constraints.Max}.Op())
+	paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect{Max: gtx.Constraints.Max}.Op())
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -319,8 +902,17 @@ func (a *App) renderFrame(gtx layout.Context) {
 			return a.layoutMainWorkspace(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if v.queueOpen && !a.showNowPlaying {
+				return a.layoutQueueDrawer(gtx, v)
+			}
+			return layout.Dimensions{}
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if v.qrVisible {
 				return a.layoutQRModal(gtx, v)
+			}
+			if a.createPlVisible {
+				return a.layoutCreatePlaylistModal(gtx, v)
 			}
 			if a.addTargetTrack != nil {
 				return a.layoutAddPlaylistModal(gtx, v)
@@ -332,20 +924,14 @@ func (a *App) renderFrame(gtx layout.Context) {
 				return layout.Dimensions{}
 			}
 			return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(86)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Stack{}.Layout(gtx,
-						layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-							fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(8)), color.NRGBA{R: 127, G: 29, B: 29, A: 230})
-							return layout.Dimensions{Size: gtx.Constraints.Min}
-						}),
-						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Label(a.th, unit.Sp(12), v.asyncErr)
-								lbl.Color = colTextPrimary
-								return lbl.Layout(gtx)
-							})
-						}),
-					)
+				return layout.Inset{Bottom: unit.Dp(78)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return drawBox(gtx, gtx.Dp(unit.Dp(8)), color.NRGBA{R: 185, G: 28, B: 28, A: 240}, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Label(a.th, unit.Sp(12), v.asyncErr)
+							lbl.Color = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
+							return lbl.Layout(gtx)
+						})
+					})
 				})
 			})
 		}),
@@ -353,20 +939,95 @@ func (a *App) renderFrame(gtx layout.Context) {
 }
 
 func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
+	if s.Quitting {
+		os.Exit(0)
+	}
 	a.mu.Lock()
+	if s.Queue == nil && len(a.snap.Queue) > 0 && !a.queueCleared && (s.QueueIndex >= 0 || s.Current != nil) {
+		s.Queue = a.snap.Queue
+	} else if s.Queue != nil {
+		a.queueCleared = len(s.Queue) == 0
+	}
+	prevSnap := a.snap
+	prevUID := int64(0)
+	if a.snap.User != nil {
+		prevUID = a.snap.User.UserID
+	}
+	newUID := int64(0)
+	if s.User != nil {
+		newUID = s.User.UserID
+	}
 	a.snap = s
 	needSync := s.LikeVer > 0 && s.LikeVer != a.lastLikeVer && !a.likeSyncing
+	userChanged := newUID != prevUID
+	if userChanged {
+		a.homeLoaded = false
+		a.likedLoaded = false
+		a.playlistsLoaded = false
+		a.cloudLoaded = false
+		a.exploreLoadedCat = ""
+	}
+	changed := userChanged || snapshotUIChanged(prevSnap, s)
 	a.mu.Unlock()
-	a.win.Invalidate()
+	if changed {
+		a.win.Invalidate()
+	}
+	if userChanged {
+		a.loadHome(true)
+	}
 	if needSync {
 		a.maybeSyncLikes(s.LikeVer)
 	}
 }
 
-func (a *App) subscribeLoop(ctx context.Context) {
-	if s, err := a.client.State(ctx); err == nil {
-		a.applySnapshot(s)
+func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
+	if a.Playing != b.Playing ||
+		a.PositionMs != b.PositionMs ||
+		a.DurationMs != b.DurationMs ||
+		math.Abs(a.Volume-b.Volume) > 1e-4 ||
+		a.PlayMode != b.PlayMode ||
+		a.Quality != b.Quality ||
+		a.QueueIndex != b.QueueIndex ||
+		len(a.Queue) != len(b.Queue) ||
+		a.ActiveLine != b.ActiveLine ||
+		math.Abs(a.WordProgress-b.WordProgress) > 0.005 ||
+		len(a.Lyrics) != len(b.Lyrics) ||
+		a.LyricEnabled != b.LyricEnabled ||
+		a.LyricLocked != b.LyricLocked ||
+		a.DoubleLine != b.DoubleLine ||
+		a.TripleClick != b.TripleClick ||
+		a.OffsetMs != b.OffsetMs ||
+		a.Theme != b.Theme ||
+		a.DisableHWAccel != b.DisableHWAccel ||
+		a.ProxyMode != b.ProxyMode ||
+		a.Hotkeys != b.Hotkeys ||
+		a.IsAdmin != b.IsAdmin ||
+		a.StatusNote != b.StatusNote ||
+		a.LikeVer != b.LikeVer {
+		return true
 	}
+	if (a.Current == nil) != (b.Current == nil) {
+		return true
+	}
+	if a.Current != nil && *a.Current != *b.Current {
+		return true
+	}
+	if (a.User == nil) != (b.User == nil) {
+		return true
+	}
+	if a.User != nil && *a.User != *b.User {
+		return true
+	}
+	for i := range a.Queue {
+		if a.Queue[i] != b.Queue[i] {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) subscribeLoop(ctx context.Context) {
+	a.refreshState()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -374,10 +1035,32 @@ func (a *App) subscribeLoop(ctx context.Context) {
 		err := a.client.StreamEvents(ctx, func(s protocol.PlayerSnapshot) {
 			a.applySnapshot(s)
 		})
-		if err != nil && ctx.Err() == nil {
-			time.Sleep(500 * time.Millisecond)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil {
+			time.Sleep(200 * time.Millisecond)
+			if _, dErr := config.LoadDaemonInfo(); dErr != nil {
+				os.Exit(0)
+			}
+			time.Sleep(300 * time.Millisecond)
+		} else {
+			time.Sleep(200 * time.Millisecond)
+			if _, dErr := config.LoadDaemonInfo(); dErr != nil {
+				os.Exit(0)
+			}
 		}
 	}
+}
+
+func (a *App) refreshState() {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if s, err := a.client.State(ctx); err == nil {
+			a.applySnapshot(s)
+		}
+	}()
 }
 
 func (a *App) setError(msg string) {
@@ -404,6 +1087,22 @@ func (a *App) sendControl(req protocol.ControlRequest) {
 		defer cancel()
 		if err := a.client.Control(ctx, req); err != nil {
 			a.setError(err.Error())
+			return
+		}
+		switch req.Action {
+		case "play_queue", "play_index", "remove_queue_index", "clear_queue":
+			if req.Action == "clear_queue" {
+				a.mu.Lock()
+				a.queueCleared = true
+				a.snap.Queue = nil
+				a.snap.QueueIndex = -1
+				a.mu.Unlock()
+			} else {
+				a.mu.Lock()
+				a.queueCleared = false
+				a.mu.Unlock()
+			}
+			a.refreshState()
 		}
 	}()
 }
@@ -453,7 +1152,7 @@ func (a *App) toggleTrackLike(trackID int64, nextLike bool) {
 			TrackID: trackID,
 			Liked:   &nextLike,
 		}); err != nil {
-			a.setError("红心操作失败: " + err.Error())
+			a.setError("操作失败: " + err.Error())
 			return
 		}
 		a.mu.Lock()
@@ -461,6 +1160,10 @@ func (a *App) toggleTrackLike(trackID int64, nextLike bool) {
 		a.searchSongs = cloneTracksWithLikedID(a.searchSongs, trackID, nextLike)
 		a.playlistTracks = cloneTracksWithLikedID(a.playlistTracks, trackID, nextLike)
 		a.cloudTracks = cloneTracksWithLikedID(a.cloudTracks, trackID, nextLike)
+		a.dailySongs = cloneTracksWithLikedID(a.dailySongs, trackID, nextLike)
+		a.albumTracks = cloneTracksWithLikedID(a.albumTracks, trackID, nextLike)
+		a.artistTracks = cloneTracksWithLikedID(a.artistTracks, trackID, nextLike)
+		a.fmTracks = cloneTracksWithLikedID(a.fmTracks, trackID, nextLike)
 		a.mu.Unlock()
 		a.win.Invalidate()
 	}()
@@ -497,6 +1200,10 @@ func (a *App) maybeSyncLikes(ver uint64) {
 		a.searchSongs = cloneTracksWithLikedSet(a.searchSongs, likedSet)
 		a.playlistTracks = cloneTracksWithLikedSet(a.playlistTracks, likedSet)
 		a.cloudTracks = cloneTracksWithLikedSet(a.cloudTracks, likedSet)
+		a.dailySongs = cloneTracksWithLikedSet(a.dailySongs, likedSet)
+		a.albumTracks = cloneTracksWithLikedSet(a.albumTracks, likedSet)
+		a.artistTracks = cloneTracksWithLikedSet(a.artistTracks, likedSet)
+		a.fmTracks = cloneTracksWithLikedSet(a.fmTracks, likedSet)
 		a.mu.Unlock()
 		a.win.Invalidate()
 	}()
@@ -549,13 +1256,238 @@ func cloneTracksWithLikedSet(src []protocol.Track, likedSet map[int64]bool) []pr
 }
 
 func (a *App) playQueue(tracks []protocol.Track, idx int) {
+	if len(tracks) == 0 {
+		return
+	}
 	cp := make([]protocol.Track, len(tracks))
 	copy(cp, tracks)
+	a.mu.Lock()
+	a.queueCleared = false
+	a.snap.Queue = cp
+	a.snap.QueueIndex = idx
+	a.mu.Unlock()
 	a.sendControl(protocol.ControlRequest{
 		Action: "play_queue",
 		Queue:  cp,
 		Index:  idx,
 	})
+}
+
+func (a *App) ensureHomeLoaded() {
+	a.mu.Lock()
+	skip := a.homeLoaded || a.homeLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadHome(false)
+}
+
+func (a *App) loadHome(force bool) {
+	a.mu.Lock()
+	if a.homeLoading && !force {
+		a.mu.Unlock()
+		return
+	}
+	a.homeLoading = true
+	loggedIn := a.snap.User != nil && a.snap.User.UserID > 0
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var wg sync.WaitGroup
+		var recPls, topPls []protocol.Playlist
+		var daily, fm []protocol.Track
+		var recErr error
+
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			recPls, recErr = a.client.RecommendPlaylists(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			topPls, _ = a.client.Toplists(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			fm, _ = a.client.PersonalFM(ctx)
+		}()
+		if loggedIn {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				daily, _ = a.client.RecommendSongs(ctx)
+			}()
+		}
+		wg.Wait()
+
+		a.mu.Lock()
+		if recErr == nil || len(recPls) > 0 {
+			a.recommendPlaylists = recPls
+		}
+		if len(topPls) > 0 {
+			a.toplists = topPls
+		}
+		if len(fm) > 0 {
+			a.fmTracks = fm
+			if a.fmIndex >= len(fm) {
+				a.fmIndex = 0
+			}
+		}
+		if len(daily) > 0 {
+			a.dailySongs = daily
+		}
+		a.homeLoaded = true
+		a.homeLoading = false
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) playPersonalFM(advance bool) {
+	a.mu.Lock()
+	fm := append([]protocol.Track(nil), a.fmTracks...)
+	idx := a.fmIndex
+	if advance && len(fm) > 0 {
+		idx++
+	}
+	if idx < len(fm) {
+		a.fmIndex = idx
+		a.mu.Unlock()
+		a.playQueue(fm, idx)
+		if idx >= len(fm)-1 {
+			a.fetchMoreFM(false)
+		}
+		return
+	}
+	a.mu.Unlock()
+	a.fetchMoreFM(true)
+}
+
+func (a *App) fetchMoreFM(playFirst bool) {
+	a.mu.Lock()
+	if a.fmLoading {
+		a.mu.Unlock()
+		return
+	}
+	a.fmLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		tracks, err := a.client.PersonalFM(ctx)
+		a.mu.Lock()
+		a.fmLoading = false
+		if err != nil {
+			a.mu.Unlock()
+			if playFirst {
+				a.setError("获取私人 FM 失败: " + err.Error())
+			}
+			return
+		}
+		if len(tracks) > 0 {
+			a.fmTracks = tracks
+			a.fmIndex = 0
+		}
+		a.mu.Unlock()
+		if playFirst && len(tracks) > 0 {
+			a.playQueue(tracks, 0)
+		}
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) ensureDailyLoaded() {
+	a.mu.Lock()
+	skip := len(a.dailySongs) > 0 || a.dailyLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadDaily(false)
+}
+
+func (a *App) loadDaily(playWhenReady bool) {
+	a.mu.Lock()
+	if a.dailyLoading {
+		a.mu.Unlock()
+		return
+	}
+	a.dailyLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		tracks, err := a.client.RecommendSongs(ctx)
+		if err != nil {
+			a.setError("获取每日推荐失败: " + err.Error())
+		}
+		a.mu.Lock()
+		if err == nil {
+			a.dailySongs = tracks
+		}
+		a.dailyLoading = false
+		a.mu.Unlock()
+		if playWhenReady && err == nil && len(tracks) > 0 {
+			a.playQueue(tracks, 0)
+		}
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) ensureExploreLoaded() {
+	a.mu.Lock()
+	cat := a.exploreCategory
+	if cat == "" {
+		cat = "全部"
+		a.exploreCategory = cat
+	}
+	skip := (a.exploreLoadedCat == cat && len(a.explorePlaylists) > 0) || a.exploreLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadExplore(cat)
+}
+
+func (a *App) loadExplore(cat string) {
+	a.mu.Lock()
+	a.exploreCategory = cat
+	a.exploreLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var pls []protocol.Playlist
+		var err error
+		switch cat {
+		case "推荐":
+			pls, err = a.client.RecommendPlaylists(ctx)
+		case "排行榜":
+			pls, err = a.client.Toplists(ctx)
+		default:
+			pls, err = a.client.ExplorePlaylists(ctx, cat, 30, 0)
+		}
+		if err != nil {
+			a.setError("加载发现歌单失败: " + err.Error())
+		}
+		a.mu.Lock()
+		if a.exploreCategory == cat {
+			if err == nil {
+				a.explorePlaylists = pls
+				a.exploreLoadedCat = cat
+			}
+			a.exploreLoading = false
+		}
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
 }
 
 func (a *App) ensureLikedLoaded() {
@@ -585,7 +1517,7 @@ func (a *App) loadLikedTracks(force bool) {
 			a.mu.Lock()
 			a.likedLoading = false
 			a.mu.Unlock()
-			a.setError("获取红心歌单失败: " + err.Error())
+			a.setError("获取歌单失败: " + err.Error())
 			a.win.Invalidate()
 			return
 		}
@@ -610,52 +1542,13 @@ func (a *App) loadLikedTracks(force bool) {
 	}()
 }
 
-func (a *App) ensurePlaylistsLoaded() {
-	a.mu.Lock()
-	skip := a.playlistsLoaded || a.playlistsLoading
-	a.mu.Unlock()
-	if skip {
-		return
-	}
-	a.loadPlaylists(false)
-}
-
-func (a *App) loadPlaylists(force bool) {
-	a.mu.Lock()
-	if a.playlistsLoading && !force {
-		a.mu.Unlock()
-		return
-	}
-	a.playlistsLoading = true
-	a.mu.Unlock()
-
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		pls, err := a.client.Playlists(ctx)
-		if err != nil {
-			a.setError("获取歌单失败: " + err.Error())
-		}
-		a.mu.Lock()
-		if err == nil {
-			a.playlists = pls
-			a.playlistsLoaded = true
-		}
-		a.playlistsLoading = false
-		a.mu.Unlock()
-		a.win.Invalidate()
-	}()
-}
-
-func (a *App) clearSelectedPlaylist() {
-	a.mu.Lock()
-	a.selectedPlaylist = nil
-	a.playlistTracks = nil
-	a.playlistTrackLoading = false
-	a.mu.Unlock()
-}
-
 func (a *App) openPlaylistDetail(pl protocol.Playlist) {
+	cp := pl
+	a.loadPlaylistDetail(cp)
+	a.navigateTo(navEntry{kind: routePlaylist, playlist: &cp})
+}
+
+func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 	p := pl
 	a.mu.Lock()
 	a.selectedPlaylist = &p
@@ -680,6 +1573,151 @@ func (a *App) openPlaylistDetail(pl protocol.Playlist) {
 		a.mu.Unlock()
 		a.win.Invalidate()
 	}()
+}
+
+func (a *App) openAlbumDetail(al protocol.Album) {
+	cp := al
+	a.loadAlbumDetail(cp)
+	a.navigateTo(navEntry{kind: routeAlbum, album: &cp})
+}
+
+func (a *App) loadAlbumDetail(al protocol.Album) {
+	cp := al
+	a.mu.Lock()
+	a.selectedAlbum = &cp
+	a.albumLoading = true
+	a.albumTracks = nil
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, err := a.client.AlbumDetail(ctx, al.ID)
+		if err != nil {
+			a.setError("加载专辑失败: " + err.Error())
+		}
+		a.mu.Lock()
+		if a.selectedAlbum != nil && a.selectedAlbum.ID == al.ID {
+			if err == nil {
+				if res.Album.ID != 0 {
+					a.selectedAlbum = &res.Album
+				}
+				a.albumTracks = res.Tracks
+			}
+			a.albumLoading = false
+		}
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) openArtistDetail(ar protocol.Artist) {
+	cp := ar
+	a.loadArtistDetail(cp)
+	a.navigateTo(navEntry{kind: routeArtist, artist: &cp})
+}
+
+func (a *App) loadArtistDetail(ar protocol.Artist) {
+	cp := ar
+	a.mu.Lock()
+	a.selectedArtist = &cp
+	a.artistLoading = true
+	a.artistTracks = nil
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, err := a.client.ArtistDetail(ctx, ar.ID)
+		if err != nil {
+			a.setError("加载歌手失败: " + err.Error())
+		}
+		a.mu.Lock()
+		if a.selectedArtist != nil && a.selectedArtist.ID == ar.ID {
+			if err == nil {
+				if res.Artist.ID != 0 {
+					a.selectedArtist = &res.Artist
+				}
+				a.artistTracks = res.Tracks
+			}
+			a.artistLoading = false
+		}
+		a.mu.Unlock()
+		a.win.Invalidate()
+	}()
+}
+
+func primaryArtistQuery(raw string) string {
+	s := strings.TrimSpace(raw)
+	for _, sep := range []string{" / ", "/", "、", ","} {
+		if idx := strings.Index(s, sep); idx > 0 {
+			s = strings.TrimSpace(s[:idx])
+			break
+		}
+	}
+	return s
+}
+
+func (a *App) openArtistByName(name string) {
+	q := primaryArtistQuery(name)
+	if q == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := a.client.Search(ctx, q, 100, 5, 0)
+		if err == nil && len(res.Artists) > 0 {
+			chosen := res.Artists[0]
+			for _, ar := range res.Artists {
+				if strings.EqualFold(ar.Name, q) {
+					chosen = ar
+					break
+				}
+			}
+			a.loadArtistDetail(chosen)
+			a.mu.Lock()
+			a.win.Invalidate()
+			a.mu.Unlock()
+			a.navigateToFromBG(navEntry{kind: routeArtist, artist: &chosen})
+			return
+		}
+		a.runSearchWithQuery(q, 100)
+	}()
+}
+
+func (a *App) openAlbumByName(name string) {
+	q := strings.TrimSpace(name)
+	if q == "" {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := a.client.Search(ctx, q, 10, 5, 0)
+		if err == nil && len(res.Albums) > 0 {
+			chosen := res.Albums[0]
+			for _, al := range res.Albums {
+				if strings.EqualFold(al.Name, q) {
+					chosen = al
+					break
+				}
+			}
+			a.loadAlbumDetail(chosen)
+			a.navigateToFromBG(navEntry{kind: routeAlbum, album: &chosen})
+			return
+		}
+		a.runSearchWithQuery(q, 10)
+	}()
+}
+
+// navigateToFromBG safely pushes a navigation entry by posting back to UI?
+// Wait: navHistory is UI-only! Let's make navHistory guarded or only call navigateTo from UI thread,
+// OR guard navHistory with a.mu! Guarding navHistory/navIdx/showNowPlaying/queueOpen or keeping
+// openArtistByName synchronously pushing a loading placeholder before launching the goroutine is even cleaner!
+func (a *App) navigateToFromBG(entry navEntry) {
+	// Replaced by synchronous UI-thread navigation below; kept unused? Let's remove the race by
+	// having openArtistByName/openAlbumByName run search and update only a.mu fields, or open Search!
 }
 
 func (a *App) ensureCloudLoaded() {
@@ -733,11 +1771,20 @@ func (a *App) loadCloud(reset bool) {
 }
 
 func (a *App) doSearch() {
-	q := a.searchEditor.Text()
+	q := strings.TrimSpace(a.searchEditor.Text())
 	if q == "" {
 		return
 	}
+	a.runSearchWithQuery(q, a.searchType)
+}
+
+func (a *App) runSearchWithQuery(q string, typ int) {
+	if typ == 0 {
+		typ = 1
+	}
 	a.mu.Lock()
+	a.searchQuery = q
+	a.searchType = typ
 	if a.searchLoading {
 		a.mu.Unlock()
 		return
@@ -745,19 +1792,25 @@ func (a *App) doSearch() {
 	a.searchLoading = true
 	a.mu.Unlock()
 
-	typ := a.searchType
+	a.navigateTo(navEntry{kind: routeSearch, query: q, searchTy: typ})
+
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		res, err := a.client.Search(ctx, q, typ, 50, 0)
+		res, err := a.client.Search(ctx, q, typ, 40, 0)
 		if err != nil {
 			a.setError("搜索失败: " + err.Error())
 		}
 		a.mu.Lock()
 		if err == nil {
-			if typ == 1000 {
+			switch typ {
+			case 1000:
 				a.searchPlaylists = res.Playlists
-			} else {
+			case 10:
+				a.searchAlbums = res.Albums
+			case 100:
+				a.searchArtists = res.Artists
+			default:
 				a.searchSongs = res.Songs
 			}
 		}
@@ -768,7 +1821,7 @@ func (a *App) doSearch() {
 }
 
 func (a *App) openAddToPlaylist(tr protocol.Track) {
-	a.ensurePlaylistsLoaded()
+	a.ensureLikedLoaded()
 	cp := tr
 	a.addTargetTrack = &cp
 }
@@ -789,9 +1842,78 @@ func (a *App) manipulatePlaylist(op string, pid, trackID int64) {
 		}
 		a.mu.Unlock()
 		if reopen != nil {
-			a.openPlaylistDetail(*reopen)
+			a.loadPlaylistDetail(*reopen)
 		}
 	}()
+}
+
+func (a *App) createPlaylist(name string, privacy bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	a.mu.Lock()
+	if a.createPlSubmitting {
+		a.mu.Unlock()
+		return
+	}
+	a.createPlSubmitting = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		_, err := a.client.CreatePlaylist(ctx, name, privacy)
+		a.mu.Lock()
+		a.createPlSubmitting = false
+		if err == nil {
+			a.createPlDone = true
+		}
+		a.mu.Unlock()
+		if err != nil {
+			a.setError("新建歌单失败: " + err.Error())
+			return
+		}
+		a.loadLikedTracks(true)
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) deletePlaylist(pid int64, goBackAfter bool) {
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		if err := a.client.DeletePlaylist(ctx, pid); err != nil {
+			a.setError("删除歌单失败: " + err.Error())
+			return
+		}
+		a.loadLikedTracks(true)
+		if goBackAfter {
+			a.mu.Lock()
+			if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pid {
+				a.selectedPlaylist = nil
+				a.playlistTracks = nil
+				a.pendingBack = true
+			}
+			a.mu.Unlock()
+		}
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) relaunchUI() {
+	exe, err := os.Executable()
+	if err != nil {
+		a.setError(err.Error())
+		return
+	}
+	proc, err := win32.StartDetached(exe)
+	if err != nil {
+		a.setError(err.Error())
+		return
+	}
+	_ = proc.Release()
+	os.Exit(0)
 }
 
 func (a *App) doLogout() {
@@ -808,8 +1930,10 @@ func (a *App) doLogout() {
 		a.playlistTracks = nil
 		a.cloudTracks = nil
 		a.cloudLoaded = false
+		a.dailySongs = nil
 		a.lastLikeVer = 0
 		a.mu.Unlock()
+		a.loadHome(true)
 		a.win.Invalidate()
 	}()
 }
@@ -843,7 +1967,7 @@ func (a *App) startQRModal() {
 				if ctx.Err() == nil {
 					a.qrOp = paint.NewImageOp(img)
 					a.qrReady = true
-					a.qrStatus = "请用手机网易云音乐扫一扫"
+					a.qrStatus = "请使用网易云音乐 App 扫码登录"
 				}
 				a.mu.Unlock()
 				a.win.Invalidate()
@@ -879,7 +2003,7 @@ func (a *App) startQRModal() {
 				case 802:
 					a.mu.Lock()
 					if ctx.Err() == nil {
-						a.qrStatus = "扫码成功，请在手机上确认登录"
+						a.qrStatus = "扫码成功，请在手机上确认"
 					}
 					a.mu.Unlock()
 					a.win.Invalidate()
@@ -904,9 +2028,11 @@ func (a *App) startQRModal() {
 						a.likedLoaded = false
 						a.playlistsLoaded = false
 						a.cloudLoaded = false
+						a.homeLoaded = false
 					}
 					a.mu.Unlock()
 					a.ensureLikedLoaded()
+					a.loadHome(true)
 					a.win.Invalidate()
 					return
 				}

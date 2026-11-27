@@ -12,14 +12,15 @@ import (
 var (
 	shell32 = syscall.NewLazyDLL("shell32.dll")
 
-	procShellNotifyIconW   = shell32.NewProc("Shell_NotifyIconW")
-	procCreateIconIndirect = user32.NewProc("CreateIconIndirect")
-	procDestroyIcon        = user32.NewProc("DestroyIcon")
-	procCreateBitmap       = gdi32.NewProc("CreateBitmap")
-	procCreatePopupMenu    = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW        = user32.NewProc("AppendMenuW")
-	procDestroyMenu        = user32.NewProc("DestroyMenu")
-	procTrackPopupMenu     = user32.NewProc("TrackPopupMenu")
+	procShellNotifyIconW    = shell32.NewProc("Shell_NotifyIconW")
+	procCreateIconIndirect  = user32.NewProc("CreateIconIndirect")
+	procLoadImageW          = user32.NewProc("LoadImageW")
+	procDestroyIcon         = user32.NewProc("DestroyIcon")
+	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
+	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW         = user32.NewProc("AppendMenuW")
+	procDestroyMenu         = user32.NewProc("DestroyMenu")
+	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
 )
 
@@ -39,17 +40,18 @@ const (
 	tpmRightButton = 0x0002
 	tpmBottomAlign = 0x0020
 
-	cmdOpenUI       = 1001
-	cmdTogglePlay   = 1002
-	cmdPrevTrack    = 1003
-	cmdNextTrack    = 1004
-	cmdLikeTrack    = 1005
-	cmdToggleLock   = 1006
-	cmdResetTopEdge = 1007
-	cmdToggleDouble = 1008
-	cmdToggleTriple = 1009
-	cmdRunAsAdmin   = 1010
-	cmdQuit         = 1099
+	cmdOpenUI        = 1001
+	cmdTogglePlay    = 1002
+	cmdPrevTrack     = 1003
+	cmdNextTrack     = 1004
+	cmdLikeTrack     = 1005
+	cmdToggleLock    = 1006
+	cmdResetTopEdge  = 1007
+	cmdToggleDouble  = 1008
+	cmdToggleTriple  = 1009
+	cmdRunAsAdmin    = 1010
+	cmdToggleEnabled = 1011
+	cmdQuit          = 1099
 )
 
 type guid struct {
@@ -93,12 +95,24 @@ type trayManager struct {
 	added bool
 }
 
+func loadAppTrayIcon() uintptr {
+	hInst, _, _ := procGetModuleHandleW.Call(0)
+	if hInst != 0 && procLoadImageW.Find() == nil {
+		// IMAGE_ICON = 1, resource ID #1, 32x32, LR_DEFAULTCOLOR = 0
+		hIcon, _, _ := procLoadImageW.Call(hInst, 1, 1, 32, 32, 0)
+		if hIcon != 0 {
+			return hIcon
+		}
+	}
+	return createTrayIcon()
+}
+
 func newTrayManager(hwnd uintptr, cfg config.Config, cb ActionCallbacks) *trayManager {
 	return &trayManager{
 		hwnd:  hwnd,
 		cfg:   cfg,
 		cb:    cb,
-		hIcon: createTrayIcon(),
+		hIcon: loadAppTrayIcon(),
 	}
 }
 
@@ -107,7 +121,7 @@ func (t *trayManager) install() {
 	nid.UFlags = nifMessage | nifIcon | nifTip
 	nid.UCallbackMsg = wmTrayCallback
 	nid.HIcon = t.hIcon
-	tip, _ := syscall.UTF16FromString("Musicfox GUI · 轻量化桌面歌词")
+	tip, _ := syscall.UTF16FromString("MusicFox")
 	copy(nid.SzTip[:], tip)
 
 	r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
@@ -167,41 +181,47 @@ func (t *trayManager) showMenu() {
 		_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(lp)))
 	}
 
-	addItem(mfString, cmdOpenUI, "打开主界面 (YesPlay / Apple 风格)")
+	addItem(mfString, cmdOpenUI, "打开 MusicFox")
 	addItem(mfSeparator, 0, "")
-	addItem(mfString, cmdTogglePlay, "播放 / 暂停 ("+t.cfg.Hotkeys.TogglePlay.Label+")")
-	addItem(mfString, cmdPrevTrack, "上一曲 ("+t.cfg.Hotkeys.PrevTrack.Label+")")
-	addItem(mfString, cmdNextTrack, "下一曲 ("+t.cfg.Hotkeys.NextTrack.Label+")")
-	addItem(mfString, cmdLikeTrack, "红心收藏 / 取消 ("+t.cfg.Hotkeys.LikeTrack.Label+")")
+	addItem(mfString, cmdTogglePlay, "播放 / 暂停")
+	addItem(mfString, cmdPrevTrack, "上一首")
+	addItem(mfString, cmdNextTrack, "下一首")
+	addItem(mfString, cmdLikeTrack, "喜欢")
 	addItem(mfSeparator, 0, "")
+
+	enabledFlags := uintptr(mfString)
+	if t.cfg.Lyric.Enabled {
+		enabledFlags |= mfChecked
+	}
+	addItem(enabledFlags, cmdToggleEnabled, "显示桌面歌词")
 
 	lockFlags := uintptr(mfString)
 	if t.cfg.Lyric.Locked {
 		lockFlags |= mfChecked
 	}
-	addItem(lockFlags, cmdToggleLock, "锁定桌面歌词 · 防误触穿透 ("+t.cfg.Hotkeys.ToggleLyricLock.Label+")")
-	addItem(mfString, cmdResetTopEdge, "重置歌词首行贴齐屏幕顶边 (Y=0)")
+	addItem(lockFlags, cmdToggleLock, "锁定歌词")
 
 	doubleFlags := uintptr(mfString)
 	if t.cfg.Lyric.DoubleLine {
 		doubleFlags |= mfChecked
 	}
-	addItem(doubleFlags, cmdToggleDouble, "双行歌词模式")
+	addItem(doubleFlags, cmdToggleDouble, "双行歌词")
 
 	tripleFlags := uintptr(mfString)
 	if t.cfg.Lyric.TripleClickControl {
 		tripleFlags |= mfChecked
 	}
-	addItem(tripleFlags, cmdToggleTriple, "隐形三连击歌词区控制 (左/中/右)")
+	addItem(tripleFlags, cmdToggleTriple, "三击控制")
+	addItem(mfString, cmdResetTopEdge, "贴顶归位")
 
 	addItem(mfSeparator, 0, "")
 	if IsElevated() {
-		addItem(mfString|mfGrayed, cmdRunAsAdmin, "已以管理员权限运行 (游戏热键可用)")
+		addItem(mfString|mfChecked|mfGrayed, cmdRunAsAdmin, "管理员权限")
 	} else {
-		addItem(mfString, cmdRunAsAdmin, "以管理员权限重启 (突破游戏热键隔离)")
+		addItem(mfString, cmdRunAsAdmin, "管理员权限")
 	}
 	addItem(mfSeparator, 0, "")
-	addItem(mfString, cmdQuit, "彻底退出后台核心")
+	addItem(mfString, cmdQuit, "退出")
 
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -231,6 +251,10 @@ func (t *trayManager) handleCommand(id uint16) {
 	case cmdLikeTrack:
 		if t.cb.OnLike != nil {
 			go t.cb.OnLike()
+		}
+	case cmdToggleEnabled:
+		if t.cb.OnToggleEnabled != nil {
+			go t.cb.OnToggleEnabled()
 		}
 	case cmdToggleLock:
 		if t.cb.OnToggleLock != nil {

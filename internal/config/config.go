@@ -45,11 +45,14 @@ type HotkeysConfig struct {
 }
 
 type Config struct {
-	Quality  string        `json:"quality"`
-	Volume   float64       `json:"volume"`
-	PlayMode string        `json:"play_mode"` // list | single | shuffle
-	Lyric    LyricConfig   `json:"lyric"`
-	Hotkeys  HotkeysConfig `json:"hotkeys"`
+	Quality        string        `json:"quality"`
+	Volume         float64       `json:"volume"`
+	PlayMode       string        `json:"play_mode"`        // list | single | shuffle
+	Theme          string        `json:"theme"`            // "light" (default) | "dark"
+	DisableHWAccel bool          `json:"disable_hw_accel"` // false (default) | true
+	ProxyMode      string        `json:"proxy_mode"`       // "direct" (default) | "system"
+	Lyric          LyricConfig   `json:"lyric"`
+	Hotkeys        HotkeysConfig `json:"hotkeys"`
 }
 
 type DaemonInfo struct {
@@ -78,9 +81,12 @@ func DataDir() (string, error) {
 
 func DefaultConfig() Config {
 	return Config{
-		Quality:  "exhigh",
-		Volume:   0.8,
-		PlayMode: "list",
+		Quality:        "exhigh",
+		Volume:         0.8,
+		PlayMode:       "list",
+		Theme:          "light",
+		DisableHWAccel: false,
+		ProxyMode:      "direct",
 		Lyric: LyricConfig{
 			Enabled:            true,
 			Locked:             true,
@@ -121,6 +127,12 @@ func LoadConfig() Config {
 	}
 	if cfg.PlayMode == "" {
 		cfg.PlayMode = "list"
+	}
+	if cfg.Theme != "light" && cfg.Theme != "dark" {
+		cfg.Theme = "light"
+	}
+	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
+		cfg.ProxyMode = "direct"
 	}
 	if cfg.Lyric.Width < 300 {
 		cfg.Lyric.Width = 1100

@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -44,6 +45,8 @@ type Engine struct {
 	volumeLevel float64
 	durationMs  int64
 	onEnded     func()
+	systemProxy atomic.Bool
+	httpTrans   *http.Transport
 	httpClient  *http.Client
 }
 
@@ -63,15 +66,32 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 	if initialVolume > 1 {
 		initialVolume = 1
 	}
-	return &Engine{
+	tr := &http.Transport{
+		ResponseHeaderTimeout: 20 * time.Second,
+	}
+	e := &Engine{
 		volumeLevel: initialVolume,
 		onEnded:     onEnded,
-		httpClient: &http.Client{
-			Timeout: 0,
-			Transport: &http.Transport{
-				ResponseHeaderTimeout: 20 * time.Second,
-			},
-		},
+		httpTrans:   tr,
+	}
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		if e.systemProxy.Load() {
+			return http.ProxyFromEnvironment(req)
+		}
+		return nil, nil
+	}
+	e.httpClient = &http.Client{
+		Timeout:   0,
+		Transport: tr,
+	}
+	return e
+}
+
+// SetProxyMode configures whether audio downloads use system proxy env vars or connect directly.
+func (e *Engine) SetProxyMode(mode string) {
+	useSys := mode == "system"
+	if e.systemProxy.Swap(useSys) != useSys && e.httpTrans != nil {
+		e.httpTrans.CloseIdleConnections()
 	}
 }
 
@@ -133,6 +153,10 @@ func (e *Engine) Volume() float64 {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.volumeLevel
+}
+
+func (e *Engine) IsPlaying() bool {
+	return e.playing.Load()
 }
 
 func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error {

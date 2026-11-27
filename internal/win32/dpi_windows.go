@@ -27,9 +27,10 @@ var (
 	procMonitorFromPoint              = user32.NewProc("MonitorFromPoint")
 	procMonitorFromWindow             = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
-	procFindWindowW                   = user32.NewProc("FindWindowW")
-	procIsIconic                      = user32.NewProc("IsIconic")
-	procSetProcessDpiAwareness        = shcore.NewProc("SetProcessDpiAwareness")
+	procFindWindowW                          = user32.NewProc("FindWindowW")
+	procIsIconic                             = user32.NewProc("IsIconic")
+	procSetProcessDpiAwareness               = shcore.NewProc("SetProcessDpiAwareness")
+	procSetCurrentProcessExplicitAppUserModelID = shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
 )
 
 const (
@@ -197,4 +198,35 @@ func FocusWindowByTitle(title string) bool {
 	}
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	return true
+}
+
+func SetAppUserModelID(appID string) {
+	if appID == "" || procSetCurrentProcessExplicitAppUserModelID.Find() != nil {
+		return
+	}
+	_, _, _ = procSetCurrentProcessExplicitAppUserModelID.Call(uintptr(unsafe.Pointer(utf16Ptr(appID))))
+}
+
+func CloseWindowByTitle(title string) bool {
+	if title == "" {
+		return false
+	}
+	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(title))))
+	if hwnd == 0 {
+		return false
+	}
+	r, _, _ := procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	return r != 0
+}
+
+func KillPID(pid int) {
+	if pid <= 0 {
+		return
+	}
+	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	_ = windows.TerminateProcess(h, 0)
 }
