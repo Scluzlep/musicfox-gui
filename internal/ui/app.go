@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"image/color"
 	"image/png"
 	"os"
 	"sync"

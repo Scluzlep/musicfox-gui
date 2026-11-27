@@ -69,7 +69,7 @@ func NewTheme() *material.Theme {
 		for _, p := range ttfPaths {
 			if data, err := os.ReadFile(p); err == nil {
 				if face, err := opentype.Parse(data); err == nil {
-					faces = append(faces, font.FontFace{Font: face.Font(), Face: face.Face()})
+					faces = append(faces, font.FontFace{Font: face.Font(), Face: face})
 				}
 			}
 		}

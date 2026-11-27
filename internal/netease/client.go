@@ -40,7 +40,7 @@ func (c *Client) HasLoginCookie() bool {
 
 func (c *Client) Logout() {
 	svc := &service.LogoutService{}
-	_, _ = svc.Logout()
+	_, _, _ = svc.Logout()
 	if c.jar != nil {
 		c.jar.Clear()
 	}
