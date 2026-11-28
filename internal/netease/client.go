@@ -82,10 +82,11 @@ func ApplyProxyMode(mode string) {
 
 	if mode == "system" {
 		for _, k := range proxyEnvKeys {
-			if snap, ok := initialProxyEnv[k]; ok && snap.set {
+			_ = os.Unsetenv(k)
+		}
+		for _, k := range proxyEnvKeys {
+			if snap, ok := initialProxyEnv[k]; ok && snap.set && strings.TrimSpace(snap.val) != "" {
 				_ = os.Setenv(k, snap.val)
-			} else {
-				_ = os.Unsetenv(k)
 			}
 		}
 		if t, ok := http.DefaultTransport.(*http.Transport); ok {

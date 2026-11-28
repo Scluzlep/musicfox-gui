@@ -21,8 +21,10 @@ func TestApplyProxyMode(t *testing.T) {
 	})
 
 	proxyMu.Lock()
-	initialProxyEnv["HTTP_PROXY"] = envValue{val: "http://127.0.0.1:7897", set: true}
-	initialProxyEnv["HTTPS_PROXY"] = envValue{val: "http://127.0.0.1:7897", set: true}
+	initialProxyEnv = map[string]envValue{
+		"HTTP_PROXY":  {val: "http://127.0.0.1:7897", set: true},
+		"HTTPS_PROXY": {val: "http://127.0.0.1:7897", set: true},
+	}
 	proxyMu.Unlock()
 
 	ApplyProxyMode("direct")
