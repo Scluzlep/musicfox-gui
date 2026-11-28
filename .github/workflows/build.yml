@@ -36,6 +36,13 @@ jobs:
           GOARCH: amd64
         run: go vet -tags noopengl ./...
 
+      - name: Run tests
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: go test -tags noopengl -v -count=1 ./cmd/... ./internal/...
+
       - name: Build Pure-Go Windows binaries
         shell: pwsh
         env:

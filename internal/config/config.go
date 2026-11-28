@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -24,6 +25,12 @@ type LyricConfig struct {
 	Y                  int     `json:"y"`
 	Width              int     `json:"width"`
 	FontSize           float32 `json:"font_size"`
+	FontFamily         string  `json:"font_family"`
+	FontWeight         int     `json:"font_weight"`
+	HighlightColor     string  `json:"highlight_color"`
+	NormalColor        string  `json:"normal_color"`
+	SubColor           string  `json:"sub_color"`
+	OutlineColor       string  `json:"outline_color"`
 	DoubleLine         bool    `json:"double_line"`
 	ShowTranslation    bool    `json:"show_translation"`
 	TripleClickControl bool    `json:"triple_click_control"`
@@ -51,8 +58,21 @@ type Config struct {
 	Theme          string        `json:"theme"`            // "light" (default) | "dark"
 	DisableHWAccel bool          `json:"disable_hw_accel"` // false (default) | true
 	ProxyMode      string        `json:"proxy_mode"`       // "direct" (default) | "system"
+	CacheDir       string        `json:"cache_dir"`        // persistent audio cache folder
+	CacheMaxMB     int64         `json:"cache_max_mb"`     // >0 max MB, 0 disabled, -1 unlimited
 	Lyric          LyricConfig   `json:"lyric"`
 	Hotkeys        HotkeysConfig `json:"hotkeys"`
+}
+
+// DefaultCacheDir returns the default per-user local cache directory for audio files.
+func DefaultCacheDir() string {
+	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+		return filepath.Join(base, "musicfox-gui", "cache")
+	}
+	if dir, err := DataDir(); err == nil {
+		return filepath.Join(dir, "cache")
+	}
+	return filepath.Join(os.TempDir(), "musicfox-gui-cache")
 }
 
 type DaemonInfo struct {
@@ -87,6 +107,8 @@ func DefaultConfig() Config {
 		Theme:          "light",
 		DisableHWAccel: false,
 		ProxyMode:      "direct",
+		CacheDir:       DefaultCacheDir(),
+		CacheMaxMB:     2048,
 		Lyric: LyricConfig{
 			Enabled:            true,
 			Locked:             true,
@@ -94,6 +116,12 @@ func DefaultConfig() Config {
 			Y:                  -3,
 			Width:              1100,
 			FontSize:           24,
+			FontFamily:         "Microsoft YaHei UI",
+			FontWeight:         700,
+			HighlightColor:     "#38BDF8",
+			NormalColor:        "#F8FAFC",
+			SubColor:           "#CBD5E1",
+			OutlineColor:       "#080C14",
 			DoubleLine:         true,
 			ShowTranslation:    true,
 			TripleClickControl: false,
@@ -134,12 +162,8 @@ func LoadConfig() Config {
 	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
 		cfg.ProxyMode = "direct"
 	}
-	if cfg.Lyric.Width < 300 {
-		cfg.Lyric.Width = 1100
-	}
-	if cfg.Lyric.FontSize < 12 || cfg.Lyric.FontSize > 72 {
-		cfg.Lyric.FontSize = 24
-	}
+	NormalizeCacheConfig(&cfg)
+	NormalizeLyricConfig(&cfg.Lyric)
 	if cfg.Volume < 0 {
 		cfg.Volume = 0
 	}
@@ -147,6 +171,103 @@ func LoadConfig() Config {
 		cfg.Volume = 1
 	}
 	return cfg
+}
+
+// NormalizeCacheConfig normalizes audio cache directory and size limit.
+func NormalizeCacheConfig(c *Config) {
+	dir := strings.TrimSpace(c.CacheDir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	if dir == "" || dir == "." {
+		dir = DefaultCacheDir()
+	}
+	c.CacheDir = dir
+	if c.CacheMaxMB < -1 {
+		c.CacheMaxMB = 2048
+	}
+}
+
+// NormalizeLyricConfig clamps and normalizes desktop lyric dimensions, typography, and colors.
+func NormalizeLyricConfig(l *LyricConfig) {
+	if l.Width == 0 {
+		l.Width = 1100
+	} else if l.Width < 400 {
+		l.Width = 400
+	} else if l.Width > 2400 {
+		l.Width = 2400
+	}
+	if l.FontSize == 0 {
+		l.FontSize = 24
+	} else if l.FontSize < 12 {
+		l.FontSize = 12
+	} else if l.FontSize > 72 {
+		l.FontSize = 72
+	}
+	l.FontFamily = strings.TrimSpace(l.FontFamily)
+	if l.FontFamily == "" {
+		l.FontFamily = "Microsoft YaHei UI"
+	}
+	l.FontWeight = NormalizeFontWeight(l.FontWeight)
+	l.HighlightColor = NormalizeHexColor(l.HighlightColor, "#38BDF8")
+	l.NormalColor = NormalizeHexColor(l.NormalColor, "#F8FAFC")
+	l.SubColor = NormalizeHexColor(l.SubColor, "#CBD5E1")
+	l.OutlineColor = NormalizeHexColor(l.OutlineColor, "#080C14")
+}
+
+// NormalizeFontWeight snaps a font weight to the nearest supported GDI weight step.
+func NormalizeFontWeight(w int) int {
+	if w <= 0 {
+		return 700
+	}
+	switch {
+	case w <= 350:
+		return 300
+	case w <= 450:
+		return 400
+	case w <= 550:
+		return 500
+	case w <= 650:
+		return 600
+	case w <= 800:
+		return 700
+	default:
+		return 900
+	}
+}
+
+// NormalizeHexColor validates a 6-digit hex color string and returns "#RRGGBB" or fallback.
+func NormalizeHexColor(s, fallback string) string {
+	r, g, b, ok := parseHexRGBStrict(s)
+	if !ok {
+		return fallback
+	}
+	return fmt.Sprintf("#%02X%02X%02X", r, g, b)
+}
+
+// ParseHexColor parses "#RRGGBB" / "RRGGBB" into RGB bytes with fallback.
+func ParseHexColor(s string, fbR, fbG, fbB uint8) (uint8, uint8, uint8) {
+	r, g, b, ok := parseHexRGBStrict(s)
+	if !ok {
+		return fbR, fbG, fbB
+	}
+	return r, g, b
+}
+
+func parseHexRGBStrict(s string) (uint8, uint8, uint8, bool) {
+	v := strings.TrimSpace(s)
+	v = strings.TrimPrefix(v, "#")
+	if len(v) == 3 {
+		v = string([]byte{v[0], v[0], v[1], v[1], v[2], v[2]})
+	}
+	if len(v) != 6 {
+		return 0, 0, 0, false
+	}
+	raw, err := hex.DecodeString(v)
+	if err != nil || len(raw) != 3 {
+		return 0, 0, 0, false
+	}
+	return raw[0], raw[1], raw[2], true
 }
 
 func SaveConfig(cfg Config) error {

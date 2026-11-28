@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
 	"image/color"
 	"image/png"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -116,6 +119,11 @@ type frameView struct {
 	createPlPrivate    bool
 	createPlSubmitting bool
 	recordingAction    string
+	lyricColorTarget   int
+	fontPickerVisible  bool
+	fontPickerLoading  bool
+	systemFonts        []string
+	filteredFonts      []string
 }
 
 type trackRowWidgets struct {
@@ -291,6 +299,52 @@ type App struct {
 	hotkeyClicks    [5]widget.Clickable
 	recordingAction string
 
+	// Cache controls
+	cacheDirEditor     widget.Editor
+	lastSyncedCacheDir string
+	btnCacheDirApply   widget.Clickable
+	btnCacheDirBrowse  widget.Clickable
+	btnCacheDirDefault widget.Clickable
+	btnCacheDirOpen    widget.Clickable
+	btnCacheClear      widget.Clickable
+	cacheMaxClicks     [7]widget.Clickable
+	cacheMaxEditor     widget.Editor
+	lastSyncedCacheMax int64
+	hasSyncedCacheMax  bool
+	btnCacheMaxApply   widget.Clickable
+	pickingFolder      atomic.Bool
+
+	// Desktop lyric style controls
+	btnLyricSizeMinus   widget.Clickable
+	btnLyricSizePlus    widget.Clickable
+	lyricSizePresets    [4]widget.Clickable
+	btnLyricWidthMinus  widget.Clickable
+	btnLyricWidthPlus   widget.Clickable
+	lyricWidthPresets   [3]widget.Clickable
+	lyricWeightClicks   [6]widget.Clickable
+	btnLyricFontPicker  widget.Clickable
+	lyricFontQuick      [5]widget.Clickable
+	lyricColorTargets   [4]widget.Clickable
+	lyricColorSwatches  [10]widget.Clickable
+	lyricColorEditor    widget.Editor
+	btnLyricColorApply  widget.Clickable
+	lyricColorTarget    int
+	lastSyncedHexTarget int
+	lastSyncedHexVal    string
+
+	// Font picker modal
+	fontPickerVisible  bool
+	fontPickerLoading  bool
+	systemFonts        []string
+	filteredFonts      []string
+	fontSearchQuery    string
+	fontSearchEditor   widget.Editor
+	fontCustomEditor   widget.Editor
+	btnFontCustomApply widget.Clickable
+	btnFontPickerClose widget.Clickable
+	fontPickerList     widget.List
+	fontPickerClicks   []widget.Clickable
+
 	// Create playlist modal
 	createPlVisible    bool
 	createPlPrivate    bool
@@ -376,31 +430,52 @@ func Run(client *protocol.Client) {
 			client:             client,
 			bootDisableHWAccel: cfg.DisableHWAccel,
 			snap: protocol.PlayerSnapshot{
-				Theme:          cfg.Theme,
-				DisableHWAccel: cfg.DisableHWAccel,
-				ProxyMode:      cfg.ProxyMode,
-				Quality:        cfg.Quality,
-				Volume:         cfg.Volume,
-				PlayMode:       cfg.PlayMode,
-				LyricEnabled:   cfg.Lyric.Enabled,
-				LyricLocked:    cfg.Lyric.Locked,
-				DoubleLine:     cfg.Lyric.DoubleLine,
-				TripleClick:    cfg.Lyric.TripleClickControl,
-				OffsetMs:       cfg.Lyric.OffsetMs,
-				Hotkeys:        cfg.Hotkeys,
+				Theme:               cfg.Theme,
+				DisableHWAccel:      cfg.DisableHWAccel,
+				ProxyMode:           cfg.ProxyMode,
+				CacheDir:            cfg.CacheDir,
+				CacheMaxMB:          cfg.CacheMaxMB,
+				Quality:             cfg.Quality,
+				Volume:              cfg.Volume,
+				PlayMode:            cfg.PlayMode,
+				LyricEnabled:        cfg.Lyric.Enabled,
+				LyricLocked:         cfg.Lyric.Locked,
+				LyricWidth:          cfg.Lyric.Width,
+				LyricFontSize:       cfg.Lyric.FontSize,
+				LyricFontFamily:     cfg.Lyric.FontFamily,
+				LyricFontWeight:     cfg.Lyric.FontWeight,
+				LyricHighlightColor: cfg.Lyric.HighlightColor,
+				LyricNormalColor:    cfg.Lyric.NormalColor,
+				LyricSubColor:       cfg.Lyric.SubColor,
+				LyricOutlineColor:   cfg.Lyric.OutlineColor,
+				DoubleLine:          cfg.Lyric.DoubleLine,
+				TripleClick:         cfg.Lyric.TripleClickControl,
+				OffsetMs:            cfg.Lyric.OffsetMs,
+				Hotkeys:             cfg.Hotkeys,
 			},
-			navHistory:      []navEntry{{kind: routeHome}},
-			navIdx:          0,
-			exploreCategory: "全部",
-			searchType:      1,
-			coverScale:      0.92,
-			lastAnimTime:    time.Now(),
-			lastLyricLine:   -1,
+			navHistory:          []navEntry{{kind: routeHome}},
+			navIdx:              0,
+			exploreCategory:     "全部",
+			searchType:          1,
+			coverScale:          0.92,
+			lastAnimTime:        time.Now(),
+			lastLyricLine:       -1,
+			lastSyncedHexTarget: -1,
 		}
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
 		a.createPlEditor.SingleLine = true
 		a.createPlEditor.Submit = true
+		a.cacheDirEditor.SingleLine = true
+		a.cacheDirEditor.Submit = true
+		a.cacheMaxEditor.SingleLine = true
+		a.cacheMaxEditor.Submit = true
+		a.lyricColorEditor.SingleLine = true
+		a.lyricColorEditor.Submit = true
+		a.fontSearchEditor.SingleLine = true
+		a.fontSearchEditor.Submit = true
+		a.fontCustomEditor.SingleLine = true
+		a.fontCustomEditor.Submit = true
 
 		a.homeList.List.Axis = layout.Vertical
 		a.exploreList.List.Axis = layout.Vertical
@@ -413,6 +488,7 @@ func Run(client *protocol.Client) {
 		a.settingsList.List.Axis = layout.Vertical
 		a.addPlList.List.Axis = layout.Vertical
 		a.lyricList.List.Axis = layout.Vertical
+		a.fontPickerList.List.Axis = layout.Vertical
 
 		a.covers = NewCoverManager(func() {
 			w.Invalidate()
@@ -625,6 +701,11 @@ func (a *App) snapshotView() frameView {
 		createPlPrivate:      a.createPlPrivate,
 		createPlSubmitting:   a.createPlSubmitting,
 		recordingAction:      a.recordingAction,
+		lyricColorTarget:     a.lyricColorTarget,
+		fontPickerVisible:    a.fontPickerVisible,
+		fontPickerLoading:    a.fontPickerLoading,
+		systemFonts:          a.systemFonts,
+		filteredFonts:        a.filteredFonts,
 	}
 }
 
@@ -689,6 +770,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			switch {
 			case qrOpen:
 				a.closeQRModal()
+			case a.fontPickerVisible:
+				a.fontPickerVisible = false
 			case a.addTargetTrack != nil:
 				a.addTargetTrack = nil
 			case a.createPlVisible:
@@ -911,6 +994,9 @@ func (a *App) renderFrame(gtx layout.Context) {
 			if v.qrVisible {
 				return a.layoutQRModal(gtx, v)
 			}
+			if v.fontPickerVisible {
+				return a.layoutFontPickerModal(gtx, v)
+			}
 			if a.createPlVisible {
 				return a.layoutCreatePlaylistModal(gtx, v)
 			}
@@ -994,12 +1080,24 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 		len(a.Lyrics) != len(b.Lyrics) ||
 		a.LyricEnabled != b.LyricEnabled ||
 		a.LyricLocked != b.LyricLocked ||
+		a.LyricWidth != b.LyricWidth ||
+		math.Abs(float64(a.LyricFontSize-b.LyricFontSize)) > 0.1 ||
+		a.LyricFontFamily != b.LyricFontFamily ||
+		a.LyricFontWeight != b.LyricFontWeight ||
+		a.LyricHighlightColor != b.LyricHighlightColor ||
+		a.LyricNormalColor != b.LyricNormalColor ||
+		a.LyricSubColor != b.LyricSubColor ||
+		a.LyricOutlineColor != b.LyricOutlineColor ||
 		a.DoubleLine != b.DoubleLine ||
 		a.TripleClick != b.TripleClick ||
 		a.OffsetMs != b.OffsetMs ||
 		a.Theme != b.Theme ||
 		a.DisableHWAccel != b.DisableHWAccel ||
 		a.ProxyMode != b.ProxyMode ||
+		a.CacheDir != b.CacheDir ||
+		a.CacheMaxMB != b.CacheMaxMB ||
+		a.CacheUsedBytes != b.CacheUsedBytes ||
+		a.CacheFiles != b.CacheFiles ||
 		a.Hotkeys != b.Hotkeys ||
 		a.IsAdmin != b.IsAdmin ||
 		a.StatusNote != b.StatusNote ||
@@ -2050,4 +2148,122 @@ func (a *App) closeQRModal() {
 	if cancel != nil {
 		cancel()
 	}
+}
+
+func (a *App) openFontPicker(curFamily string) {
+	a.mu.Lock()
+	a.fontPickerVisible = true
+	a.fontCustomEditor.SetText(curFamily)
+	needLoad := len(a.systemFonts) == 0 && !a.fontPickerLoading
+	if needLoad {
+		a.fontPickerLoading = true
+	}
+	a.filterFontsLocked()
+	a.mu.Unlock()
+	a.win.Invalidate()
+	if !needLoad {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		fonts, err := a.client.Fonts(ctx)
+		a.mu.Lock()
+		a.fontPickerLoading = false
+		if err == nil && len(fonts) > 0 {
+			a.systemFonts = fonts
+			a.filterFontsLocked()
+		}
+		a.mu.Unlock()
+		if err != nil {
+			a.setError("获取系统字体失败: " + err.Error())
+		}
+		a.win.Invalidate()
+	}()
+}
+
+func (a *App) updateFontFilter(q string) {
+	trimmed := strings.TrimSpace(q)
+	a.mu.Lock()
+	changed := a.fontSearchQuery != trimmed
+	a.fontSearchQuery = trimmed
+	if changed {
+		a.filterFontsLocked()
+	}
+	a.mu.Unlock()
+	if changed {
+		a.win.Invalidate()
+	}
+}
+
+func (a *App) filterFontsLocked() {
+	q := strings.ToLower(strings.TrimSpace(a.fontSearchQuery))
+	if q == "" {
+		a.filteredFonts = a.systemFonts
+		return
+	}
+	out := make([]string, 0, len(a.systemFonts))
+	for _, f := range a.systemFonts {
+		if strings.Contains(strings.ToLower(f), q) {
+			out = append(out, f)
+		}
+	}
+	a.filteredFonts = out
+}
+
+func (a *App) sendLyricColor(target int, hexColor string) {
+	req := protocol.ControlRequest{Action: "set_lyric_style"}
+	switch target {
+	case 0:
+		req.LyricHighlightColor = hexColor
+	case 1:
+		req.LyricNormalColor = hexColor
+	case 2:
+		req.LyricSubColor = hexColor
+	case 3:
+		req.LyricOutlineColor = hexColor
+	}
+	a.sendControl(req)
+}
+
+func (a *App) browseCacheFolder(curDir string) {
+	if !a.pickingFolder.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer a.pickingFolder.Store(false)
+		chosen, ok := win32.BrowseFolder("选择音频缓存目录", curDir)
+		if !ok || strings.TrimSpace(chosen) == "" {
+			return
+		}
+		a.sendControl(protocol.ControlRequest{
+			Action:   "set_cache_config",
+			CacheDir: chosen,
+		})
+	}()
+}
+
+func (a *App) applyCacheDirText(raw string) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		a.setError("请输入有效的缓存目录")
+		return
+	}
+	a.sendControl(protocol.ControlRequest{
+		Action:   "set_cache_config",
+		CacheDir: clean,
+	})
+}
+
+func (a *App) applyCacheMaxText(raw string) {
+	txt := strings.TrimSpace(raw)
+	mb, err := strconv.ParseInt(txt, 10, 64)
+	if err != nil || mb < -1 {
+		a.setError(fmt.Sprintf("缓存上限格式无效: %q", txt))
+		return
+	}
+	a.sendControl(protocol.ControlRequest{
+		Action:     "set_cache_config",
+		CacheMaxMB: &mb,
+	})
 }

@@ -30,6 +30,8 @@ const (
 	wmDestroy         = 0x0002
 	wmPaint           = 0x000F
 	wmClose           = 0x0010
+	wmCancelMode      = 0x001F
+	wmSetCursor       = 0x0020
 	wmMouseActivate   = 0x0021
 	wmNcHitTest       = 0x0084
 	wmCommand         = 0x0111
@@ -51,6 +53,10 @@ const (
 	maNoActivate      = 3
 	htClient          = 1
 	htTransparent     = ^uintptr(0) // -1
+	idcArrow          = 32512
+	idcSizeWE         = 32644
+	idcSizeAll        = 32646
+	edgeResizeMargin  = 12
 	timerTopmostGuard = 1
 )
 
@@ -69,6 +75,8 @@ var (
 	procGetWindowLongPtrW  = user32.NewProc("GetWindowLongPtrW")
 	procSetWindowLongPtrW  = user32.NewProc("SetWindowLongPtrW")
 	procGetCursorPos       = user32.NewProc("GetCursorPos")
+	procLoadCursorW        = user32.NewProc("LoadCursorW")
+	procSetCursor          = user32.NewProc("SetCursor")
 	procSetCapture         = user32.NewProc("SetCapture")
 	procReleaseCapture     = user32.NewProc("ReleaseCapture")
 	procSetTimer           = user32.NewProc("SetTimer")
@@ -88,7 +96,7 @@ type ActionCallbacks struct {
 	OnResetTopEdge  func()
 	OnOpenUI        func()
 	OnQuit          func()
-	OnPositionSaved func(x, y int, fontSize float32)
+	OnPositionSaved func(x, y, width int, fontSize float32)
 }
 
 type OverlayState struct {
@@ -101,21 +109,26 @@ type OverlayState struct {
 }
 
 type Manager struct {
-	mu       sync.RWMutex
-	cfg      config.Config
-	state    OverlayState
-	cb       ActionCallbacks
-	hwnd     uintptr
-	ready    chan error
-	done     chan struct{}
-	overlay  *lyricOverlay
-	hotkeys  *hotkeyManager
-	tray     *trayManager
-	dragging bool
-	dragCurX int32
-	dragCurY int32
-	dragWinX int
-	dragWinY int
+	mu            sync.RWMutex
+	cfg           config.Config
+	state         OverlayState
+	cb            ActionCallbacks
+	hwnd          uintptr
+	ready         chan error
+	done          chan struct{}
+	overlay       *lyricOverlay
+	hotkeys       *hotkeyManager
+	tray          *trayManager
+	cursorArrow   uintptr
+	cursorSizeWE  uintptr
+	cursorSizeAll uintptr
+	dragging      bool
+	resizingEdge  int // -1 left, 0 none, +1 right
+	dragCurX      int32
+	dragCurY      int32
+	dragWinX      int
+	dragWinY      int
+	dragWinW      int
 }
 
 var (
@@ -213,6 +226,9 @@ func (m *Manager) runLoop() {
 	defer close(m.done)
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
+	m.cursorArrow, _, _ = procLoadCursorW.Call(0, idcArrow)
+	m.cursorSizeWE, _, _ = procLoadCursorW.Call(0, idcSizeWE)
+	m.cursorSizeAll, _, _ = procLoadCursorW.Call(0, idcSizeAll)
 	className := utf16Ptr("MusicfoxLyricOverlayClass")
 
 	wc := wndClassExW{
@@ -220,6 +236,7 @@ func (m *Manager) runLoop() {
 		Style:     0x0003, // CS_HREDRAW | CS_VREDRAW
 		WndProc:   wndProcCB,
 		Instance:  hInst,
+		Cursor:    m.cursorArrow,
 		ClassName: className,
 	}
 	atom, _, err := procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
@@ -315,9 +332,29 @@ func globalWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	return m.handleMessage(hwnd, uMsg, wParam, lParam)
 }
 
+func (m *Manager) edgeAtCursor() int {
+	if m.overlay == nil || m.overlay.winW <= 0 {
+		return 0
+	}
+	var pt point
+	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	relX := int(pt.X) - m.overlay.winX
+	if relX >= 0 && relX <= edgeResizeMargin {
+		return -1
+	}
+	if relX >= m.overlay.winW-edgeResizeMargin && relX <= m.overlay.winW {
+		return 1
+	}
+	return 0
+}
+
 func (m *Manager) finishDrag() {
 	x := m.overlay.winX
 	y := m.overlay.winY
+	w := m.overlay.logicalW
+	if w <= 0 {
+		w = 1100
+	}
 	if x == -1 {
 		// Avoid colliding with the -1 horizontal-center sentinel on negative multi-monitor drag.
 		x = -2
@@ -326,10 +363,11 @@ func (m *Manager) finishDrag() {
 	m.mu.Lock()
 	m.cfg.Lyric.X = x
 	m.cfg.Lyric.Y = y
+	m.cfg.Lyric.Width = w
 	m.mu.Unlock()
 	if m.cb.OnPositionSaved != nil {
 		fontSize := m.overlay.fontSize
-		go m.cb.OnPositionSaved(x, y, fontSize)
+		go m.cb.OnPositionSaved(x, y, w, fontSize)
 	}
 }
 
@@ -345,6 +383,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		m.mu.RUnlock()
 		if (cfg.Lyric.Locked || !cfg.Lyric.Enabled) && m.dragging {
 			m.dragging = false
+			m.resizingEdge = 0
 			_, _, _ = procReleaseCapture.Call()
 		}
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
@@ -366,7 +405,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 	case wmTimer:
-		if wParam == timerTopmostGuard {
+		if wParam == timerTopmostGuard && !m.dragging {
 			m.overlay.ensureTopmost()
 		}
 		return 0
@@ -397,6 +436,27 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			return htTransparent
 		}
 		return htClient
+	case wmSetCursor:
+		hitTest := uint16(lParam & 0xffff)
+		if hitTest == htClient {
+			cur := m.cursorArrow
+			m.mu.RLock()
+			locked := m.cfg.Lyric.Locked
+			m.mu.RUnlock()
+			if !locked {
+				if m.resizingEdge != 0 || (!m.dragging && m.edgeAtCursor() != 0) {
+					cur = m.cursorSizeWE
+				} else if m.dragging {
+					cur = m.cursorSizeAll
+				}
+			}
+			if cur != 0 {
+				_, _, _ = procSetCursor.Call(cur)
+			}
+			return 1
+		}
+		r, _, _ := procDefWindowProcW.Call(hwnd, uintptr(uMsg), wParam, lParam)
+		return r
 	case wmLButtonDown:
 		m.mu.RLock()
 		locked := m.cfg.Lyric.Locked
@@ -405,10 +465,17 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			var pt point
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 			m.dragging = true
+			m.resizingEdge = m.edgeAtCursor()
 			m.dragCurX = pt.X
 			m.dragCurY = pt.Y
 			m.dragWinX = m.overlay.winX
 			m.dragWinY = m.overlay.winY
+			m.dragWinW = m.overlay.winW
+			if m.resizingEdge != 0 && m.cursorSizeWE != 0 {
+				_, _, _ = procSetCursor.Call(m.cursorSizeWE)
+			} else if m.cursorSizeAll != 0 {
+				_, _, _ = procSetCursor.Call(m.cursorSizeAll)
+			}
 			_, _, _ = procSetCapture.Call(hwnd)
 		}
 		return 0
@@ -416,6 +483,51 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		if m.dragging {
 			var pt point
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			if m.resizingEdge != 0 {
+				dpi := m.overlay.dpiScale
+				if dpi <= 0 {
+					dpi = 1.0
+				}
+				minPx := int(400 * dpi)
+				maxPx := int(2400 * dpi)
+				delta := int(pt.X - m.dragCurX)
+				newW := m.dragWinW
+				newX := m.dragWinX
+				if m.resizingEdge > 0 {
+					newW = m.dragWinW + delta
+				} else {
+					newW = m.dragWinW - delta
+					newX = m.dragWinX + delta
+				}
+				if newW < minPx {
+					if m.resizingEdge < 0 {
+						newX -= (minPx - newW)
+					}
+					newW = minPx
+				}
+				if newW > maxPx {
+					if m.resizingEdge < 0 {
+						newX += (newW - maxPx)
+					}
+					newW = maxPx
+				}
+				logicalW := int(float32(newW)/dpi + 0.5)
+				if logicalW < 400 {
+					logicalW = 400
+				}
+				if logicalW > 2400 {
+					logicalW = 2400
+				}
+				m.mu.Lock()
+				m.cfg.Lyric.X = newX
+				m.cfg.Lyric.Width = logicalW
+				cfg := m.cfg
+				st := m.state
+				m.mu.Unlock()
+				m.overlay.applyConfig(cfg)
+				m.overlay.render(st)
+				return 0
+			}
 			newX := m.dragWinX + int(pt.X-m.dragCurX)
 			newY := m.dragWinY + int(pt.Y-m.dragCurY)
 			_, monTop, _, monBottom := MonitorRectAtPoint(pt.X, pt.Y)
@@ -431,13 +543,18 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 	case wmLButtonUp:
 		if m.dragging {
 			m.dragging = false
+			m.resizingEdge = 0
 			_, _, _ = procReleaseCapture.Call()
 			m.finishDrag()
+			if m.cursorArrow != 0 {
+				_, _, _ = procSetCursor.Call(m.cursorArrow)
+			}
 		}
 		return 0
-	case wmCaptureChanged:
-		if m.dragging && lParam != hwnd {
+	case wmCancelMode, wmCaptureChanged:
+		if m.dragging && (uMsg == wmCancelMode || lParam != hwnd) {
 			m.dragging = false
+			m.resizingEdge = 0
 			m.finishDrag()
 		}
 		return 0
@@ -452,11 +569,11 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 				step = -1.5
 			}
 			newSize := m.overlay.fontSize + step
-			if newSize < 14 {
-				newSize = 14
+			if newSize < 12 {
+				newSize = 12
 			}
-			if newSize > 52 {
-				newSize = 52
+			if newSize > 72 {
+				newSize = 72
 			}
 			m.mu.Lock()
 			if m.dragging {
@@ -474,7 +591,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			m.overlay.applyConfig(cfg)
 			m.overlay.render(st)
 			if m.cb.OnPositionSaved != nil {
-				go m.cb.OnPositionSaved(cfg.Lyric.X, cfg.Lyric.Y, newSize)
+				go m.cb.OnPositionSaved(cfg.Lyric.X, cfg.Lyric.Y, cfg.Lyric.Width, newSize)
 			}
 		}
 		return 0

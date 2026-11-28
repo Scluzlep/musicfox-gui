@@ -114,6 +114,10 @@ func main() {
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
 	svc.player.SetProxyMode(cfg.ProxyMode)
+	if err := svc.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, svc.broadcastSnapshot); err != nil {
+		cfg.CacheDir = config.DefaultCacheDir()
+		_ = svc.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, svc.broadcastSnapshot)
+	}
 	svc.loadSavedQueue()
 	svc.smtcCtrl = smtc.New(smtc.Callbacks{
 		OnPlay: svc.playOrResume,
@@ -168,14 +172,19 @@ func main() {
 		OnResetTopEdge:  svc.resetTopEdge,
 		OnOpenUI:        svc.openUI,
 		OnQuit:          svc.shutdown,
-		OnPositionSaved: func(x, y int, fontSize float32) {
+		OnPositionSaved: func(x, y, width int, fontSize float32) {
 			svc.mu.Lock()
 			svc.cfg.Lyric.X = x
 			svc.cfg.Lyric.Y = y
+			if width > 0 {
+				svc.cfg.Lyric.Width = width
+			}
 			svc.cfg.Lyric.FontSize = fontSize
+			config.NormalizeLyricConfig(&svc.cfg.Lyric)
 			c := svc.cfg
 			svc.mu.Unlock()
 			_ = config.SaveConfig(c)
+			svc.broadcastSnapshot()
 		},
 	})
 	if err != nil {
@@ -388,6 +397,7 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		userCopy = &u
 	}
 
+	cacheStats := s.player.CacheStats()
 	snap := protocol.PlayerSnapshot{
 		Playing:        playing,
 		PositionMs:     posMs,
@@ -400,19 +410,31 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		Lyrics:         s.lyrics,
 		ActiveLine:     activeLine,
 		WordProgress:   sweep,
-		LyricEnabled:   s.cfg.Lyric.Enabled,
-		LyricLocked:    s.cfg.Lyric.Locked,
-		DoubleLine:     s.cfg.Lyric.DoubleLine,
-		TripleClick:    s.cfg.Lyric.TripleClickControl,
-		OffsetMs:       s.cfg.Lyric.OffsetMs,
-		Theme:          s.cfg.Theme,
-		DisableHWAccel: s.cfg.DisableHWAccel,
-		ProxyMode:      s.cfg.ProxyMode,
-		Hotkeys:        s.cfg.Hotkeys,
-		IsAdmin:        win32.IsElevated(),
-		StatusNote:     s.statusNote,
-		User:           userCopy,
-		LikeVer:        s.likeVer,
+		LyricEnabled:        s.cfg.Lyric.Enabled,
+		LyricLocked:         s.cfg.Lyric.Locked,
+		LyricWidth:          s.cfg.Lyric.Width,
+		LyricFontSize:       s.cfg.Lyric.FontSize,
+		LyricFontFamily:     s.cfg.Lyric.FontFamily,
+		LyricFontWeight:     s.cfg.Lyric.FontWeight,
+		LyricHighlightColor: s.cfg.Lyric.HighlightColor,
+		LyricNormalColor:    s.cfg.Lyric.NormalColor,
+		LyricSubColor:       s.cfg.Lyric.SubColor,
+		LyricOutlineColor:   s.cfg.Lyric.OutlineColor,
+		DoubleLine:          s.cfg.Lyric.DoubleLine,
+		TripleClick:         s.cfg.Lyric.TripleClickControl,
+		OffsetMs:            s.cfg.Lyric.OffsetMs,
+		Theme:               s.cfg.Theme,
+		DisableHWAccel:      s.cfg.DisableHWAccel,
+		ProxyMode:           s.cfg.ProxyMode,
+		CacheDir:            s.cfg.CacheDir,
+		CacheMaxMB:          s.cfg.CacheMaxMB,
+		CacheUsedBytes:      cacheStats.UsedBytes,
+		CacheFiles:          cacheStats.Files,
+		Hotkeys:             s.cfg.Hotkeys,
+		IsAdmin:             win32.IsElevated(),
+		StatusNote:          s.statusNote,
+		User:                userCopy,
+		LikeVer:             s.likeVer,
 	}
 	if !lite && len(s.queue) > 0 {
 		snap.Queue = make([]protocol.Track, len(s.queue))
@@ -484,26 +506,13 @@ func (s *coreService) playAtIndex(idx int) {
 	}(tr.ID)
 
 	go func(track protocol.Track, qual string) {
-		audioURL, ext, err := s.ncm.SongURL(track.ID, qual)
+		err := s.player.PlayTrack(track.ID, qual, track.DurationMs, func() (string, string, error) {
+			return s.ncm.SongURL(track.ID, qual)
+		})
 		if err != nil {
 			s.mu.Lock()
 			if s.current != nil && s.current.ID == track.ID {
 				s.statusNote = "播放失败: " + err.Error()
-			}
-			s.mu.Unlock()
-			s.broadcastSnapshot()
-			return
-		}
-		s.mu.RLock()
-		stillSame := s.current != nil && s.current.ID == track.ID
-		s.mu.RUnlock()
-		if !stillSame {
-			return
-		}
-		if err := s.player.PlayURL(audioURL, ext, track.DurationMs); err != nil {
-			s.mu.Lock()
-			if s.current != nil && s.current.ID == track.ID {
-				s.statusNote = "解码失败: " + err.Error()
 			}
 			s.mu.Unlock()
 		}
@@ -707,6 +716,10 @@ func (s *coreService) routes() http.Handler {
 	mux.HandleFunc("/api/ping", auth(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
+	}))
+
+	mux.HandleFunc("/api/fonts", auth(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, win32.ListSystemFonts())
 	}))
 
 	mux.HandleFunc("/api/state", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -1146,6 +1159,40 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.mu.Unlock()
 		_ = config.SaveConfig(cfg)
 		s.broadcastSnapshot()
+	case "set_lyric_style":
+		s.mu.Lock()
+		if req.LyricWidth > 0 {
+			s.cfg.Lyric.Width = req.LyricWidth
+		}
+		if req.LyricFontSize > 0 {
+			s.cfg.Lyric.FontSize = req.LyricFontSize
+		}
+		if f := strings.TrimSpace(req.LyricFontFamily); f != "" {
+			s.cfg.Lyric.FontFamily = f
+		}
+		if req.LyricFontWeight > 0 {
+			s.cfg.Lyric.FontWeight = req.LyricFontWeight
+		}
+		if c := strings.TrimSpace(req.LyricHighlightColor); c != "" {
+			s.cfg.Lyric.HighlightColor = c
+		}
+		if c := strings.TrimSpace(req.LyricNormalColor); c != "" {
+			s.cfg.Lyric.NormalColor = c
+		}
+		if c := strings.TrimSpace(req.LyricSubColor); c != "" {
+			s.cfg.Lyric.SubColor = c
+		}
+		if c := strings.TrimSpace(req.LyricOutlineColor); c != "" {
+			s.cfg.Lyric.OutlineColor = c
+		}
+		config.NormalizeLyricConfig(&s.cfg.Lyric)
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		if s.winMgr != nil {
+			s.winMgr.ApplyConfig(cfg)
+		}
+		s.broadcastSnapshot()
 	case "set_theme":
 		theme := strings.ToLower(strings.TrimSpace(req.Theme))
 		if theme == "light" || theme == "dark" {
@@ -1178,6 +1225,39 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		netease.ApplyProxyMode(mode)
 		s.player.SetProxyMode(mode)
 		s.broadcastSnapshot()
+	case "set_cache_config":
+		s.mu.Lock()
+		nextCfg := s.cfg
+		s.mu.Unlock()
+		if strings.TrimSpace(req.CacheDir) != "" {
+			nextCfg.CacheDir = req.CacheDir
+		}
+		if req.CacheMaxMB != nil {
+			nextCfg.CacheMaxMB = *req.CacheMaxMB
+		}
+		config.NormalizeCacheConfig(&nextCfg)
+		if err := s.player.ConfigureCache(nextCfg.CacheDir, nextCfg.CacheMaxMB, s.broadcastSnapshot); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.cfg.CacheDir = nextCfg.CacheDir
+		s.cfg.CacheMaxMB = nextCfg.CacheMaxMB
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "clear_cache":
+		if err := s.player.ClearCache(); err != nil {
+			return err
+		}
+		s.broadcastSnapshot()
+	case "open_cache_dir":
+		s.mu.RLock()
+		dir := s.cfg.CacheDir
+		s.mu.RUnlock()
+		if err := win32.OpenFolder(dir); err != nil {
+			return err
+		}
 	case "set_hotkey":
 		if req.Hotkey == nil || req.HotkeyAction == "" {
 			return fmt.Errorf("missing hotkey_action or hotkey")

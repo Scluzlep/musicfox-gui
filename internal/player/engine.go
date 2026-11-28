@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,16 +33,18 @@ type Engine struct {
 	playing     atomic.Bool
 	speakerInit bool
 
-	ctrl       *beep.Ctrl
-	vol        *effects.Volume
-	streamer   beep.StreamSeekCloser
-	format     beep.Format
-	streamFile *progressiveFile
-	cancelDL   context.CancelFunc
+	ctrl            *beep.Ctrl
+	vol             *effects.Volume
+	streamer        beep.StreamSeekCloser
+	format          beep.Format
+	streamCloser    io.Closer
+	streamCachePath string
+	cancelDL        context.CancelFunc
 
 	pendingCancel context.CancelFunc
 	pendingFile   *progressiveFile
 
+	cache       *AudioCache
 	volumeLevel float64
 	durationMs  int64
 	onEnded     func()
@@ -51,12 +54,13 @@ type Engine struct {
 }
 
 type detachedState struct {
-	speakerInit   bool
-	cancelDL      context.CancelFunc
-	pendingCancel context.CancelFunc
-	streamFile    *progressiveFile
-	pendingFile   *progressiveFile
-	streamer      beep.StreamSeekCloser
+	speakerInit     bool
+	cancelDL        context.CancelFunc
+	pendingCancel   context.CancelFunc
+	streamCloser    io.Closer
+	streamCachePath string
+	pendingFile     *progressiveFile
+	streamer        beep.StreamSeekCloser
 }
 
 func NewEngine(initialVolume float64, onEnded func()) *Engine {
@@ -73,6 +77,7 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 		volumeLevel: initialVolume,
 		onEnded:     onEnded,
 		httpTrans:   tr,
+		cache:       NewAudioCache("", 0, nil),
 	}
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
 		if e.systemProxy.Load() {
@@ -85,6 +90,29 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 		Transport: tr,
 	}
 	return e
+}
+
+// ConfigureCache updates the audio disk cache directory, size limit, and change hook.
+func (e *Engine) ConfigureCache(dir string, maxMB int64, onChanged func()) error {
+	e.mu.Lock()
+	c := e.cache
+	if onChanged != nil {
+		c.mu.Lock()
+		c.onChanged = onChanged
+		c.mu.Unlock()
+	}
+	e.mu.Unlock()
+	return c.Configure(dir, maxMB)
+}
+
+// ClearCache removes persisted audio cache files except active open handles.
+func (e *Engine) ClearCache() error {
+	return e.cache.Clear()
+}
+
+// CacheStats returns the current audio cache directory, limit, byte usage, and file count.
+func (e *Engine) CacheStats() CacheStats {
+	return e.cache.Stats()
 }
 
 // SetProxyMode configures whether audio downloads use system proxy env vars or connect directly.
@@ -160,6 +188,14 @@ func (e *Engine) IsPlaying() bool {
 }
 
 func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error {
+	return e.PlayTrack(0, "", fallbackDurationMs, func() (string, string, error) {
+		return rawURL, extHint, nil
+	})
+}
+
+// PlayTrack plays an audio track, hitting the persistent disk cache when available or
+// resolving and progressively caching the stream via resolveURL on miss.
+func (e *Engine) PlayTrack(trackID int64, quality string, fallbackDurationMs int64, resolveURL func() (rawURL, extHint string, err error)) error {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	e.mu.Lock()
@@ -176,6 +212,50 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 		cancel()
 		e.clearPendingIfGen(myGen)
 		return err
+	}
+
+	if cachedPath, ok := e.cache.Lookup(trackID, quality); ok {
+		if e.gen.Load() != myGen {
+			cancel()
+			e.clearPendingIfGen(myGen)
+			return nil
+		}
+		if f, err := os.Open(cachedPath); err == nil {
+			e.cache.AcquireActive(cachedPath)
+			hdr := make([]byte, 64)
+			n, _ := f.Read(hdr)
+			_, _ = f.Seek(0, io.SeekStart)
+			formatKind := detectFormat(hdr[:n], strings.TrimPrefix(filepath.Ext(cachedPath), "."), cachedPath)
+			decoded, format, decErr := decodeAudioReader(formatKind, f)
+			if decErr == nil {
+				cancel()
+				return e.startDecoded(nil, myGen, f, cachedPath, decoded, format, volLevel)
+			}
+			_ = f.Close()
+			e.cache.ReleaseActive(cachedPath)
+			e.cache.Invalidate(cachedPath)
+		}
+	}
+
+	if e.gen.Load() != myGen {
+		cancel()
+		e.clearPendingIfGen(myGen)
+		return nil
+	}
+
+	rawURL, extHint, err := resolveURL()
+	if err != nil {
+		cancel()
+		e.clearPendingIfGen(myGen)
+		if e.gen.Load() != myGen {
+			return nil
+		}
+		return err
+	}
+	if e.gen.Load() != myGen {
+		cancel()
+		e.clearPendingIfGen(myGen)
+		return nil
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -201,12 +281,16 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 		return fmt.Errorf("audio download http %d", resp.StatusCode)
 	}
 
-	pf, err := newProgressiveFile(resp.ContentLength)
+	tmpFile, cacheDir, stem, err := e.cache.PrepareTemp(trackID, quality)
 	if err != nil {
 		resp.Body.Close()
 		cancel()
 		e.clearPendingIfGen(myGen)
 		return err
+	}
+	pf := newProgressiveFileFromFile(tmpFile, resp.ContentLength)
+	if stem != "" {
+		pf.onAbort = e.cache.ReleaseActive
 	}
 
 	e.mu.Lock()
@@ -243,22 +327,14 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 	}
 
 	formatKind := detectFormat(pf.peekHeader(), extHint, rawURL)
+	if stem != "" && cacheDir != "" {
+		pf.cacheDir = cacheDir
+		pf.cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
+		pf.onCommit = e.cache.CommitTemp
+	}
 	_, _ = pf.Seek(0, io.SeekStart)
 
-	var (
-		decoded beep.StreamSeekCloser
-		format  beep.Format
-	)
-	switch formatKind {
-	case "flac":
-		decoded, format, err = flac.Decode(pf)
-	case "ogg":
-		decoded, format, err = vorbis.Decode(pf)
-	case "wav":
-		decoded, format, err = wav.Decode(pf)
-	default:
-		decoded, format, err = mp3.Decode(pf)
-	}
+	decoded, format, err := decodeAudioReader(formatKind, pf)
 	if err != nil {
 		cancel()
 		_ = pf.Close()
@@ -269,6 +345,23 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 		return fmt.Errorf("decode %s failed: %w", formatKind, err)
 	}
 
+	return e.startDecoded(cancel, myGen, pf, "", decoded, format, volLevel)
+}
+
+func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
+	switch formatKind {
+	case "flac":
+		return flac.Decode(r)
+	case "ogg":
+		return vorbis.Decode(r)
+	case "wav":
+		return wav.Decode(r)
+	default:
+		return mp3.Decode(r)
+	}
+}
+
+func (e *Engine) startDecoded(cancel context.CancelFunc, myGen uint64, closer io.Closer, cachePath string, decoded beep.StreamSeekCloser, format beep.Format, volLevel float64) error {
 	var root beep.Streamer = decoded
 	if format.SampleRate != outputSampleRate && format.SampleRate > 0 {
 		root = beep.Resample(4, format.SampleRate, outputSampleRate, decoded)
@@ -291,15 +384,23 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 	e.mu.Lock()
 	if e.gen.Load() != myGen {
 		e.mu.Unlock()
-		cancel()
+		if cancel != nil {
+			cancel()
+		}
 		_ = decoded.Close()
-		_ = pf.Close()
+		if closer != nil {
+			_ = closer.Close()
+		}
+		if cachePath != "" {
+			e.cache.ReleaseActive(cachePath)
+		}
 		return nil
 	}
 	e.pendingCancel = nil
 	e.pendingFile = nil
 	e.cancelDL = cancel
-	e.streamFile = pf
+	e.streamCloser = closer
+	e.streamCachePath = cachePath
 	e.streamer = decoded
 	e.format = format
 	e.vol = vol
@@ -462,16 +563,18 @@ func (e *Engine) Close() {
 func (e *Engine) detachLocked() detachedState {
 	e.playing.Store(false)
 	d := detachedState{
-		speakerInit:   e.speakerInit,
-		cancelDL:      e.cancelDL,
-		pendingCancel: e.pendingCancel,
-		streamFile:    e.streamFile,
-		pendingFile:   e.pendingFile,
-		streamer:      e.streamer,
+		speakerInit:     e.speakerInit,
+		cancelDL:        e.cancelDL,
+		pendingCancel:   e.pendingCancel,
+		streamCloser:    e.streamCloser,
+		streamCachePath: e.streamCachePath,
+		pendingFile:     e.pendingFile,
+		streamer:        e.streamer,
 	}
 	e.cancelDL = nil
 	e.pendingCancel = nil
-	e.streamFile = nil
+	e.streamCloser = nil
+	e.streamCachePath = ""
 	e.pendingFile = nil
 	e.streamer = nil
 	e.ctrl = nil
@@ -480,7 +583,7 @@ func (e *Engine) detachLocked() detachedState {
 }
 
 func (e *Engine) cleanupDetached(d detachedState) {
-	// Cancel downloads and close progressiveFiles BEFORE speaker.Clear() so any
+	// Cancel downloads and close stream resources BEFORE speaker.Clear() so any
 	// audio/seek goroutine holding speaker.mu unblocks from p.cond.Wait() immediately.
 	if d.cancelDL != nil {
 		d.cancelDL()
@@ -488,10 +591,13 @@ func (e *Engine) cleanupDetached(d detachedState) {
 	if d.pendingCancel != nil {
 		d.pendingCancel()
 	}
-	if d.streamFile != nil {
-		_ = d.streamFile.Close()
+	if d.streamCloser != nil {
+		_ = d.streamCloser.Close()
 	}
-	if d.pendingFile != nil && d.pendingFile != d.streamFile {
+	if d.streamCachePath != "" {
+		e.cache.ReleaseActive(d.streamCachePath)
+	}
+	if d.pendingFile != nil && io.Closer(d.pendingFile) != d.streamCloser {
 		_ = d.pendingFile.Close()
 	}
 	if d.speakerInit {
@@ -538,30 +644,30 @@ func detectFormat(hdr []byte, extHint, rawURL string) string {
 
 // progressiveFile provides thread-safe io.ReadSeekCloser over an actively downloading temp file.
 type progressiveFile struct {
-	mu        sync.Mutex
-	cond      *sync.Cond
-	file      *os.File
-	path      string
-	pos       int64
-	written   int64
-	totalSize int64
-	eof       bool
-	dlErr     error
-	closed    bool
+	mu          sync.Mutex
+	cond        *sync.Cond
+	file        *os.File
+	path        string
+	pos         int64
+	written     int64
+	totalSize   int64
+	eof         bool
+	dlErr       error
+	closed      bool
+	cacheDir    string
+	cacheTarget string
+	onCommit    func(tmpPath, targetDir, targetPath string)
+	onAbort     func(tmpPath string)
 }
 
-func newProgressiveFile(contentLength int64) (*progressiveFile, error) {
-	f, err := os.CreateTemp("", "musicfox-audio-*.tmp")
-	if err != nil {
-		return nil, err
-	}
+func newProgressiveFileFromFile(f *os.File, contentLength int64) *progressiveFile {
 	pf := &progressiveFile{
 		file:      f,
 		path:      f.Name(),
 		totalSize: contentLength,
 	}
 	pf.cond = sync.NewCond(&pf.mu)
-	return pf, nil
+	return pf
 }
 
 func (p *progressiveFile) consume(ctx context.Context, r io.Reader) {
@@ -710,8 +816,8 @@ func (p *progressiveFile) Seek(offset int64, whence int) (int64, error) {
 
 func (p *progressiveFile) Close() error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	if p.closed {
+		p.mu.Unlock()
 		return nil
 	}
 	p.closed = true
@@ -721,8 +827,23 @@ func (p *progressiveFile) Close() error {
 		err = p.file.Close()
 		p.file = nil
 	}
-	if p.path != "" {
-		_ = os.Remove(p.path)
+	complete := p.eof && p.dlErr == nil && p.written > 4096 && (p.totalSize <= 0 || p.written >= p.totalSize)
+	tmpPath := p.path
+	cacheDir := p.cacheDir
+	cacheTarget := p.cacheTarget
+	onCommit := p.onCommit
+	onAbort := p.onAbort
+	p.mu.Unlock()
+
+	if tmpPath != "" {
+		if complete && cacheTarget != "" && onCommit != nil {
+			onCommit(tmpPath, cacheDir, cacheTarget)
+		} else {
+			if onAbort != nil {
+				onAbort(tmpPath)
+			}
+			_ = os.Remove(tmpPath)
+		}
 	}
 	return err
 }

@@ -6,6 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -18,6 +22,7 @@ var (
 	gdi32    = syscall.NewLazyDLL("gdi32.dll")
 	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 	shcore   = syscall.NewLazyDLL("shcore.dll")
+	ole32    = syscall.NewLazyDLL("ole32.dll")
 
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
@@ -29,8 +34,17 @@ var (
 	procGetMonitorInfoW               = user32.NewProc("GetMonitorInfoW")
 	procFindWindowW                          = user32.NewProc("FindWindowW")
 	procIsIconic                             = user32.NewProc("IsIconic")
+	procGetForegroundWindow                  = user32.NewProc("GetForegroundWindow")
+	procSendMessageW                         = user32.NewProc("SendMessageW")
+	procEnumFontFamiliesExW                  = gdi32.NewProc("EnumFontFamiliesExW")
+	procRtlMoveMemory                        = kernel32.NewProc("RtlMoveMemory")
 	procSetProcessDpiAwareness               = shcore.NewProc("SetProcessDpiAwareness")
 	procSetCurrentProcessExplicitAppUserModelID = shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
+	procSHBrowseForFolderW                   = shell32.NewProc("SHBrowseForFolderW")
+	procSHGetPathFromIDListW                 = shell32.NewProc("SHGetPathFromIDListW")
+	procCoInitializeEx                       = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize                       = ole32.NewProc("CoUninitialize")
+	procCoTaskMemFree                        = ole32.NewProc("CoTaskMemFree")
 )
 
 const (
@@ -229,4 +243,202 @@ func KillPID(pid int) {
 	}
 	defer windows.CloseHandle(h)
 	_ = windows.TerminateProcess(h, 0)
+}
+
+type logFontW struct {
+	Height         int32
+	Width          int32
+	Escapement     int32
+	Orientation    int32
+	Weight         int32
+	Italic         byte
+	Underline      byte
+	StrikeOut      byte
+	CharSet        byte
+	OutPrecision   byte
+	ClipPrecision  byte
+	Quality        byte
+	PitchAndFamily byte
+	FaceName       [32]uint16
+}
+
+var (
+	fontEnumMu     sync.Mutex
+	fontEnumTarget map[string]struct{}
+	fontEnumCB     = syscall.NewCallback(func(lpelfe, lpntme, fontType, lParam uintptr) uintptr {
+		if lpelfe == 0 || fontEnumTarget == nil {
+			return 1
+		}
+		var lf logFontW
+		_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&lf)), lpelfe, unsafe.Sizeof(lf))
+		name := syscall.UTF16ToString(lf.FaceName[:])
+		if name != "" && !strings.HasPrefix(name, "@") {
+			fontEnumTarget[name] = struct{}{}
+		}
+		return 1
+	})
+)
+
+func ListSystemFonts() []string {
+	fontEnumMu.Lock()
+	defer fontEnumMu.Unlock()
+
+	fontEnumTarget = make(map[string]struct{})
+	defer func() { fontEnumTarget = nil }()
+
+	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC != 0 {
+		var lf logFontW
+		lf.CharSet = 1 // DEFAULT_CHARSET
+		_, _, _ = procEnumFontFamiliesExW.Call(screenDC, uintptr(unsafe.Pointer(&lf)), fontEnumCB, 0, 0)
+		_, _, _ = procReleaseDC.Call(0, screenDC)
+	}
+
+	preferredOrder := []string{
+		"Microsoft YaHei UI",
+		"Microsoft YaHei",
+		"Microsoft YaHei Light",
+		"DengXian",
+		"SimHei",
+		"KaiTi",
+		"FangSong",
+		"SimSun",
+		"NSimSun",
+		"YouYuan",
+		"STXihei",
+		"STKaiti",
+		"STSong",
+		"STFangsong",
+		"LXGW WenKai",
+		"PingFang SC",
+		"Noto Sans SC",
+		"Source Han Sans SC",
+		"Segoe UI",
+		"Arial",
+	}
+
+	var out []string
+	used := make(map[string]bool)
+	for _, name := range preferredOrder {
+		if _, ok := fontEnumTarget[name]; ok && !used[name] {
+			out = append(out, name)
+			used[name] = true
+		}
+	}
+
+	var rest []string
+	for name := range fontEnumTarget {
+		if !used[name] {
+			rest = append(rest, name)
+		}
+	}
+	sort.Strings(rest)
+	out = append(out, rest...)
+	if len(out) == 0 {
+		out = append(out, "Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "KaiTi", "SimSun")
+	}
+	return out
+}
+
+// OpenFolder ensures dir exists and opens it in Windows Explorer.
+func OpenFolder(dir string) error {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return os.ErrInvalid
+	}
+	if err := os.MkdirAll(clean, 0o755); err != nil {
+		return err
+	}
+	verbPtr, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	dirPtr, err := windows.UTF16PtrFromString(clean)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, verbPtr, dirPtr, nil, dirPtr, windows.SW_SHOWNORMAL)
+}
+
+type browseInfoW struct {
+	hwndOwner      uintptr
+	pidlRoot       uintptr
+	pszDisplayName *uint16
+	lpszTitle      *uint16
+	ulFlags        uint32
+	lpfn           uintptr
+	lParam         uintptr
+	iImage         int32
+}
+
+var (
+	browseMu       sync.Mutex
+	browseFolderCB = syscall.NewCallback(func(hwnd, uMsg, lParam, lpData uintptr) uintptr {
+		const (
+			bffmInitialized  = 1
+			bffmSetSelection = 0x0467 // WM_USER + 103
+		)
+		if uMsg == bffmInitialized && lpData != 0 {
+			_, _, _ = procSendMessageW.Call(hwnd, bffmSetSelection, 1, lpData)
+		}
+		return 0
+	})
+)
+
+// BrowseFolder displays a native Windows folder selection dialog.
+func BrowseFolder(title, initialDir string) (string, bool) {
+	browseMu.Lock()
+	defer browseMu.Unlock()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	const coinitApartmentThreaded = 0x2
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if hr == 0 || hr == 1 {
+		defer procCoUninitialize.Call()
+	}
+
+	var displayBuf [windows.MAX_PATH]uint16
+	titlePtr := utf16Ptr(title)
+	var initPtr *uint16
+	if clean := filepath.Clean(strings.TrimSpace(initialDir)); clean != "" && clean != "." {
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			initPtr = utf16Ptr(clean)
+		}
+	}
+	owner, _, _ := procGetForegroundWindow.Call()
+
+	const (
+		bifReturnOnlyFSDirs = 0x0001
+		bifEditBox          = 0x0010
+		bifNewDialogStyle   = 0x0040
+	)
+	bi := browseInfoW{
+		hwndOwner:      owner,
+		pszDisplayName: &displayBuf[0],
+		lpszTitle:      titlePtr,
+		ulFlags:        bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle,
+		lpfn:           browseFolderCB,
+		lParam:         uintptr(unsafe.Pointer(initPtr)),
+	}
+	pidl, _, _ := procSHBrowseForFolderW.Call(uintptr(unsafe.Pointer(&bi)))
+	runtime.KeepAlive(initPtr)
+	runtime.KeepAlive(titlePtr)
+	runtime.KeepAlive(&displayBuf)
+	if pidl == 0 {
+		return "", false
+	}
+	defer procCoTaskMemFree.Call(pidl)
+
+	var pathBuf [windows.MAX_PATH]uint16
+	r, _, _ := procSHGetPathFromIDListW.Call(pidl, uintptr(unsafe.Pointer(&pathBuf[0])))
+	if r == 0 {
+		return "", false
+	}
+	chosen := strings.TrimSpace(windows.UTF16ToString(pathBuf[:]))
+	if chosen == "" {
+		return "", false
+	}
+	return filepath.Clean(chosen), true
 }

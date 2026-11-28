@@ -22,7 +22,7 @@ type ActionCallbacks struct {
 	OnResetTopEdge  func()
 	OnOpenUI        func()
 	OnQuit          func()
-	OnPositionSaved func(x, y int, fontSize float32)
+	OnPositionSaved func(x, y, width int, fontSize float32)
 }
 
 type OverlayState struct {
@@ -69,3 +69,11 @@ func CloseWindowByTitle(title string) bool { return false }
 func KillPID(pid int) {}
 
 func WaitPIDExit(pid int, timeout time.Duration) {}
+
+func ListSystemFonts() []string {
+	return []string{"Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "KaiTi", "SimSun"}
+}
+
+func OpenFolder(dir string) error { return nil }
+
+func BrowseFolder(title, initialDir string) (string, bool) { return "", false }

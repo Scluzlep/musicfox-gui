@@ -98,40 +98,62 @@ type PlayerSnapshot struct {
 	Lyrics         []LyricLine          `json:"lyrics,omitempty"`
 	ActiveLine     int                  `json:"active_line"`
 	WordProgress   float64              `json:"word_progress"`
-	LyricEnabled   bool                 `json:"lyric_enabled"`
-	LyricLocked    bool                 `json:"lyric_locked"`
-	DoubleLine     bool                 `json:"double_line"`
-	TripleClick    bool                 `json:"triple_click"`
-	OffsetMs       int64                `json:"offset_ms"`
-	Theme          string               `json:"theme"`
-	DisableHWAccel bool                 `json:"disable_hw_accel"`
-	ProxyMode      string               `json:"proxy_mode"`
-	Hotkeys        config.HotkeysConfig `json:"hotkeys"`
-	IsAdmin        bool                 `json:"is_admin"`
-	StatusNote     string               `json:"status_note,omitempty"`
-	User           *UserProfile         `json:"user,omitempty"`
-	LikeVer        uint64               `json:"like_ver,omitempty"`
-	Quitting       bool                 `json:"quitting,omitempty"`
+	LyricEnabled        bool                 `json:"lyric_enabled"`
+	LyricLocked         bool                 `json:"lyric_locked"`
+	LyricWidth          int                  `json:"lyric_width"`
+	LyricFontSize       float32              `json:"lyric_font_size"`
+	LyricFontFamily     string               `json:"lyric_font_family"`
+	LyricFontWeight     int                  `json:"lyric_font_weight"`
+	LyricHighlightColor string               `json:"lyric_highlight_color"`
+	LyricNormalColor    string               `json:"lyric_normal_color"`
+	LyricSubColor       string               `json:"lyric_sub_color"`
+	LyricOutlineColor   string               `json:"lyric_outline_color"`
+	DoubleLine          bool                 `json:"double_line"`
+	TripleClick         bool                 `json:"triple_click"`
+	OffsetMs            int64                `json:"offset_ms"`
+	Theme               string               `json:"theme"`
+	DisableHWAccel      bool                 `json:"disable_hw_accel"`
+	ProxyMode           string               `json:"proxy_mode"`
+	CacheDir            string               `json:"cache_dir"`
+	CacheMaxMB          int64                `json:"cache_max_mb"`
+	CacheUsedBytes      int64                `json:"cache_used_bytes"`
+	CacheFiles          int                  `json:"cache_files"`
+	Hotkeys             config.HotkeysConfig `json:"hotkeys"`
+	IsAdmin             bool                 `json:"is_admin"`
+	StatusNote          string               `json:"status_note,omitempty"`
+	User                *UserProfile         `json:"user,omitempty"`
+	LikeVer             uint64               `json:"like_ver,omitempty"`
+	Quitting            bool                 `json:"quitting,omitempty"`
 }
 
 type ControlRequest struct {
-	Action         string                `json:"action"`
-	Position       int64                 `json:"position_ms,omitempty"`
-	Volume         float64               `json:"volume,omitempty"`
-	Mode           string                `json:"mode,omitempty"`
-	Quality        string                `json:"quality,omitempty"`
-	Queue          []Track               `json:"queue,omitempty"`
-	Index          int                   `json:"index,omitempty"`
-	TrackID        int64                 `json:"track_id,omitempty"`
-	Liked          *bool                 `json:"liked,omitempty"`
-	DeltaMs        int64                 `json:"delta_ms,omitempty"`
-	Locked         *bool                 `json:"locked,omitempty"`
-	Enabled        *bool                 `json:"enabled,omitempty"`
-	Theme          string                `json:"theme,omitempty"`
-	DisableHWAccel *bool                 `json:"disable_hw_accel,omitempty"`
-	ProxyMode      string                `json:"proxy_mode,omitempty"`
-	HotkeyAction   string                `json:"hotkey_action,omitempty"`
-	Hotkey         *config.HotkeyBinding `json:"hotkey,omitempty"`
+	Action              string                `json:"action"`
+	Position            int64                 `json:"position_ms,omitempty"`
+	Volume              float64               `json:"volume,omitempty"`
+	Mode                string                `json:"mode,omitempty"`
+	Quality             string                `json:"quality,omitempty"`
+	Queue               []Track               `json:"queue,omitempty"`
+	Index               int                   `json:"index,omitempty"`
+	TrackID             int64                 `json:"track_id,omitempty"`
+	Liked               *bool                 `json:"liked,omitempty"`
+	DeltaMs             int64                 `json:"delta_ms,omitempty"`
+	Locked              *bool                 `json:"locked,omitempty"`
+	Enabled             *bool                 `json:"enabled,omitempty"`
+	LyricWidth          int                   `json:"lyric_width,omitempty"`
+	LyricFontSize       float32               `json:"lyric_font_size,omitempty"`
+	LyricFontFamily     string                `json:"lyric_font_family,omitempty"`
+	LyricFontWeight     int                   `json:"lyric_font_weight,omitempty"`
+	LyricHighlightColor string                `json:"lyric_highlight_color,omitempty"`
+	LyricNormalColor    string                `json:"lyric_normal_color,omitempty"`
+	LyricSubColor       string                `json:"lyric_sub_color,omitempty"`
+	LyricOutlineColor   string                `json:"lyric_outline_color,omitempty"`
+	Theme               string                `json:"theme,omitempty"`
+	DisableHWAccel      *bool                 `json:"disable_hw_accel,omitempty"`
+	ProxyMode           string                `json:"proxy_mode,omitempty"`
+	CacheDir            string                `json:"cache_dir,omitempty"`
+	CacheMaxMB          *int64                `json:"cache_max_mb,omitempty"`
+	HotkeyAction        string                `json:"hotkey_action,omitempty"`
+	Hotkey              *config.HotkeyBinding `json:"hotkey,omitempty"`
 }
 
 type QRStartResponse struct {
@@ -361,6 +383,12 @@ func (c *Client) DeletePlaylist(ctx context.Context, pid int64) error {
 	return c.do(ctx, http.MethodPost, "/api/playlist/delete", DeletePlaylistRequest{
 		ID: pid,
 	}, nil)
+}
+
+func (c *Client) Fonts(ctx context.Context) ([]string, error) {
+	var res []string
+	err := c.do(ctx, http.MethodGet, "/api/fonts", nil, &res)
+	return res, err
 }
 
 func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapshot)) error {

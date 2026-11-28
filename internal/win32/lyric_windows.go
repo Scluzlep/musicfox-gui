@@ -33,9 +33,11 @@ const (
 	dibRGBColors       = 0
 	transparentBkMode  = 1
 	etoClipped         = 0x0004
-	fwBold             = 700
-	fwSemiBold         = 600
-	defaultCharset     = 1
+	fwThin            = 300
+	fwRegular         = 400
+	fwSemiBold        = 600
+	fwBold            = 700
+	defaultCharset    = 1
 	antialiasedQuality = 4
 )
 
@@ -78,16 +80,23 @@ type rect struct {
 }
 
 type lyricOverlay struct {
-	hwnd       uintptr
-	winX       int
-	winY       int
-	winW       int
-	winH       int
-	fontSize   float32
-	dpiScale   float32
-	doubleLine bool
-	enabled    bool
-	visible    bool
+	hwnd        uintptr
+	winX        int
+	winY        int
+	winW        int
+	winH        int
+	logicalW    int
+	fontSize    float32
+	fontFamily  string
+	fontWeight  int
+	fgHighlight [3]uint8
+	fgNormal    [3]uint8
+	fgSub       [3]uint8
+	fgOutline   [3]uint8
+	dpiScale    float32
+	doubleLine  bool
+	enabled     bool
+	visible     bool
 
 	maskDC   uintptr
 	maskBmp  uintptr
@@ -99,6 +108,8 @@ type lyricOverlay struct {
 	outOld  uintptr
 	outBits []byte
 
+	glyphBuf []uint8
+
 	fontMain uintptr
 	fontSub  uintptr
 	line1H   int
@@ -107,12 +118,19 @@ type lyricOverlay struct {
 	allocW   int
 	allocH   int
 
-	lastLine1   string
-	lastLine2   string
-	lastSweepPx int
-	lastLocked  bool
-	lastDouble  bool
-	lastSize    float32
+	styleSeq              uint64
+	cachedLine1           string
+	cachedTextX1          int
+	cachedTextW1          int
+	cachedTextBot         int
+	cachedMeasureStyleSeq uint64
+
+	lastLine1    string
+	lastLine2    string
+	lastSweepPx  int
+	lastLocked   bool
+	lastDouble   bool
+	lastStyleSeq uint64
 }
 
 func newLyricOverlay(hwnd uintptr, cfg config.Config) *lyricOverlay {
@@ -124,18 +142,38 @@ func newLyricOverlay(hwnd uintptr, cfg config.Config) *lyricOverlay {
 }
 
 func (o *lyricOverlay) applyConfig(cfg config.Config) {
+	config.NormalizeLyricConfig(&cfg.Lyric)
+
 	o.enabled = cfg.Lyric.Enabled
 	o.doubleLine = cfg.Lyric.DoubleLine
 	o.fontSize = cfg.Lyric.FontSize
-	if o.fontSize <= 0 {
-		o.fontSize = 24
-	}
+	o.fontFamily = cfg.Lyric.FontFamily
+	o.fontWeight = cfg.Lyric.FontWeight
+	hr, hg, hb := config.ParseHexColor(cfg.Lyric.HighlightColor, 56, 189, 248)
+	nr, ng, nb := config.ParseHexColor(cfg.Lyric.NormalColor, 248, 250, 252)
+	sr, sg, sb := config.ParseHexColor(cfg.Lyric.SubColor, 203, 213, 225)
+	or, og, ob := config.ParseHexColor(cfg.Lyric.OutlineColor, 8, 12, 20)
+	o.fgHighlight = [3]uint8{hr, hg, hb}
+	o.fgNormal = [3]uint8{nr, ng, nb}
+	o.fgSub = [3]uint8{sr, sg, sb}
+	o.fgOutline = [3]uint8{or, og, ob}
+	o.logicalW = cfg.Lyric.Width
 	o.dpiScale = WindowDPI(o.hwnd)
 
-	scrW, _ := ScreenSize()
+	monLeft, _, monRight, _ := MonitorRectForWindow(o.hwnd)
+	monW := monRight - monLeft
+	if monW <= 0 {
+		monW, _ = ScreenSize()
+	}
 	w := int(float32(cfg.Lyric.Width) * o.dpiScale)
-	if w <= 0 || w > scrW {
-		w = scrW - 40
+	if w <= 0 {
+		w = monW - 40
+	}
+	if w > monW {
+		w = monW
+	}
+	if w < int(360*o.dpiScale) {
+		w = int(360 * o.dpiScale)
 	}
 	if w < 360 {
 		w = 360
@@ -143,7 +181,7 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 
 	pxMain := int(o.fontSize * o.dpiScale * 1.42)
 	pxSub := int(o.fontSize * o.dpiScale * 0.80 * 1.42)
-	o.rebuildFonts(pxMain, pxSub)
+	o.rebuildFonts(pxMain, pxSub, o.fontFamily, o.fontWeight)
 
 	line1H := o.measureFontHeight(o.fontMain, int(float32(pxMain)*1.38)+4)
 	subH := o.measureFontHeight(o.fontSub, int(float32(pxSub)*1.38)+4)
@@ -165,6 +203,7 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 		h = 1 + line1H + gap + subH + padBottom + 2
 	}
 
+	scrW, _ := ScreenSize()
 	x := cfg.Lyric.X
 	if x == -1 {
 		x = (scrW - w) / 2
@@ -177,8 +216,8 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	o.winH = h
 
 	o.ensureBuffers(w, h)
-	o.lastSize = -1 // force redraw
-	if !o.enabled && o.visible {
+	o.styleSeq++
+	if o.hwnd != 0 && !o.enabled && o.visible {
 		_, _, _ = procShowWindow.Call(o.hwnd, swHide)
 		o.visible = false
 	}
@@ -252,7 +291,7 @@ func createTopDownDIB(refDC uintptr, w, h int) (dc, bmp, oldBmp uintptr, bits []
 	return dc, bmp, oldBmp, bits
 }
 
-func (o *lyricOverlay) rebuildFonts(pxMain, pxSub int) {
+func (o *lyricOverlay) rebuildFonts(pxMain, pxSub int, fontFamily string, weight int) {
 	if o.fontMain != 0 {
 		_, _, _ = procDeleteObject.Call(o.fontMain)
 		o.fontMain = 0
@@ -261,16 +300,24 @@ func (o *lyricOverlay) rebuildFonts(pxMain, pxSub int) {
 		_, _, _ = procDeleteObject.Call(o.fontSub)
 		o.fontSub = 0
 	}
-	face := utf16Ptr("Microsoft YaHei UI")
+	mainWeight := config.NormalizeFontWeight(weight)
+	subWeight := mainWeight
+	if subWeight > fwSemiBold {
+		subWeight = fwSemiBold
+	}
+	if fontFamily == "" {
+		fontFamily = "Microsoft YaHei UI"
+	}
+	face := utf16Ptr(fontFamily)
 	o.fontMain, _, _ = procCreateFontW.Call(
 		uintptr(uint32(-int32(pxMain))), 0, 0, 0,
-		fwBold, 0, 0, 0,
+		uintptr(mainWeight), 0, 0, 0,
 		defaultCharset, 0, 0, antialiasedQuality, 0,
 		uintptr(unsafe.Pointer(face)),
 	)
 	o.fontSub, _, _ = procCreateFontW.Call(
 		uintptr(uint32(-int32(pxSub))), 0, 0, 0,
-		fwSemiBold, 0, 0, 0,
+		uintptr(subWeight), 0, 0, 0,
 		defaultCharset, 0, 0, antialiasedQuality, 0,
 		uintptr(unsafe.Pointer(face)),
 	)
@@ -279,11 +326,13 @@ func (o *lyricOverlay) rebuildFonts(pxMain, pxSub int) {
 func (o *lyricOverlay) moveTo(x, y int) {
 	o.winX = x
 	o.winY = y
-	_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
+	if o.hwnd != 0 {
+		_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
+	}
 }
 
 func (o *lyricOverlay) ensureTopmost() {
-	if !o.visible {
+	if !o.visible || o.hwnd == 0 {
 		return
 	}
 	_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
@@ -291,7 +340,7 @@ func (o *lyricOverlay) ensureTopmost() {
 
 func (o *lyricOverlay) render(st OverlayState) {
 	if !o.enabled {
-		if o.visible {
+		if o.visible && o.hwnd != 0 {
 			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
 			o.visible = false
 		}
@@ -305,8 +354,8 @@ func (o *lyricOverlay) render(st OverlayState) {
 	}
 	if line1 == "" && line2 == "" {
 		if !st.Locked {
-			line1 = "拖动歌词调整位置 · 滚轮调节字号 · 托盘/快捷键锁定"
-		} else if o.visible {
+			line1 = "拖动移动 · 左右边缘调宽 · 滚轮字号 · 托盘/热键锁定"
+		} else if o.visible && o.hwnd != 0 {
 			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
 			o.visible = false
 			return
@@ -319,7 +368,15 @@ func (o *lyricOverlay) render(st OverlayState) {
 		return
 	}
 
-	textX1, textW1, line1Bottom := o.measureAndDrawLine1Only(line1)
+	if line1 != o.cachedLine1 || o.styleSeq != o.cachedMeasureStyleSeq {
+		tx, tw, tb := o.measureLine1(line1)
+		o.cachedLine1 = line1
+		o.cachedTextX1 = tx
+		o.cachedTextW1 = tw
+		o.cachedTextBot = tb
+		o.cachedMeasureStyleSeq = o.styleSeq
+	}
+	textX1, textW1, line1Bottom := o.cachedTextX1, o.cachedTextW1, o.cachedTextBot
 	sweepPx := textX1 + int(float64(textW1)*st.SweepRatio)
 	// Quantize sweep to 2px steps so idle/slow lines skip redundant renders.
 	quantSweep := (sweepPx / 2) * 2
@@ -329,7 +386,7 @@ func (o *lyricOverlay) render(st OverlayState) {
 		quantSweep == o.lastSweepPx &&
 		st.Locked == o.lastLocked &&
 		st.DoubleLine == o.lastDouble &&
-		o.fontSize == o.lastSize {
+		o.styleSeq == o.lastStyleSeq {
 		return
 	}
 
@@ -338,7 +395,7 @@ func (o *lyricOverlay) render(st OverlayState) {
 	o.lastSweepPx = quantSweep
 	o.lastLocked = st.Locked
 	o.lastDouble = st.DoubleLine
-	o.lastSize = o.fontSize
+	o.lastStyleSeq = o.styleSeq
 
 	// Clear maskBits to zero, then render line1 + optional line2 in white.
 	clear(o.maskBits)
@@ -398,6 +455,11 @@ func (o *lyricOverlay) render(st OverlayState) {
 
 	o.compositePremultiplied(line1End+1, quantSweep, !st.Locked)
 
+	if o.hwnd == 0 {
+		o.visible = true
+		return
+	}
+
 	screenDC, _, _ := procGetDC.Call(0)
 	defer procReleaseDC.Call(0, screenDC)
 
@@ -427,7 +489,7 @@ func (o *lyricOverlay) render(st OverlayState) {
 	}
 }
 
-func (o *lyricOverlay) measureAndDrawLine1Only(txt string) (startX, width, bottom int) {
+func (o *lyricOverlay) measureLine1(txt string) (startX, width, bottom int) {
 	fallbackBottom := o.line1H + 1
 	if fallbackBottom < 24 {
 		fallbackBottom = 24
@@ -456,8 +518,13 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 	h := o.winH
 	n := w * h
 
-	// Build glyph coverage alpha from GDI luminance.
-	glyph := make([]uint8, n)
+	// Build glyph coverage alpha from GDI luminance using a reusable buffer.
+	if len(o.glyphBuf) != n {
+		o.glyphBuf = make([]uint8, n)
+	} else {
+		clear(o.glyphBuf)
+	}
+	glyph := o.glyphBuf
 	var minX, minY, maxX, maxY int = w, h, -1, -1
 	for y := 0; y < h; y++ {
 		row := y * w
@@ -484,24 +551,32 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 		}
 	}
 
+	hr, hg, hb := uint32(o.fgHighlight[0]), uint32(o.fgHighlight[1]), uint32(o.fgHighlight[2])
+	nr, ng, nb := uint32(o.fgNormal[0]), uint32(o.fgNormal[1]), uint32(o.fgNormal[2])
+	sr, sg, sb := uint32(o.fgSub[0]), uint32(o.fgSub[1]), uint32(o.fgSub[2])
+	or, og, ob := uint32(o.fgOutline[0]), uint32(o.fgOutline[1]), uint32(o.fgOutline[2])
+
 	if unlocked {
-		// Semi-transparent slate panel with cyan 2px border so user can grab/drag comfortably.
+		// Semi-transparent neutral slate panel with highlight border & edge resize cues.
+		br := (hr * 220) / 255
+		bg := (hg * 220) / 255
+		bb := (hb * 220) / 255
 		for y := 0; y < h; y++ {
 			row := y * w
 			isBorder := y < 2 || y >= h-2
 			for x := 0; x < w; x++ {
 				off := (row + x) * 4
-				if isBorder || x < 2 || x >= w-2 {
-					// #38BDF8 @ A=220 premultiplied
-					o.outBits[off+0] = 214
-					o.outBits[off+1] = 163
-					o.outBits[off+2] = 48
+				isResizeGrip := (x < 4 || x >= w-4) && (y >= h/4 && y <= (h*3)/4)
+				if isBorder || x < 2 || x >= w-2 || isResizeGrip {
+					o.outBits[off+0] = uint8(bb)
+					o.outBits[off+1] = uint8(bg)
+					o.outBits[off+2] = uint8(br)
 					o.outBits[off+3] = 220
 				} else {
-					// rgba(15, 23, 42, 175) premultiplied
-					o.outBits[off+0] = 29
+					// rgba(24, 24, 28, 175) premultiplied
+					o.outBits[off+0] = 19
 					o.outBits[off+1] = 16
-					o.outBits[off+2] = 10
+					o.outBits[off+2] = 16
 					o.outBits[off+3] = 175
 				}
 			}
@@ -577,13 +652,13 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 				dstA = shadAlpha + (dstA*inv)/255
 			}
 
-			// Blend dark outline (R=8, G=12, B=20)
+			// Blend configurable outline color
 			if outAlpha > 0 {
 				oa := (outAlpha * 238) / 255
 				inv := 255 - oa
-				dstB = (20*oa)/255 + (dstB*inv)/255
-				dstG = (12*oa)/255 + (dstG*inv)/255
-				dstR = (8*oa)/255 + (dstR*inv)/255
+				dstB = (ob*oa)/255 + (dstB*inv)/255
+				dstG = (og*oa)/255 + (dstG*inv)/255
+				dstR = (or*oa)/255 + (dstR*inv)/255
 				dstA = oa + (dstA*inv)/255
 			}
 
@@ -591,20 +666,18 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 			if ga > 0 {
 				var fgR, fgG, fgB uint32
 				if y < splitY {
-					// Line 1: smooth 4px sweep transition from cyan #38BDF8 to bright #F8FAFC
 					if x <= sweepX-2 {
-						fgR, fgG, fgB = 56, 189, 248
+						fgR, fgG, fgB = hr, hg, hb
 					} else if x >= sweepX+2 {
-						fgR, fgG, fgB = 248, 250, 252
+						fgR, fgG, fgB = nr, ng, nb
 					} else {
 						t := uint32(x - (sweepX - 2)) // 0..3
-						fgR = (56*(4-t) + 248*t) / 4
-						fgG = (189*(4-t) + 250*t) / 4
-						fgB = (248*(4-t) + 252*t) / 4
+						fgR = (hr*(4-t) + nr*t) / 4
+						fgG = (hg*(4-t) + ng*t) / 4
+						fgB = (hb*(4-t) + nb*t) / 4
 					}
 				} else {
-					// Line 2 (translation/next): crisp cool slate-white #CBD5E1
-					fgR, fgG, fgB = 203, 213, 225
+					fgR, fgG, fgB = sr, sg, sb
 				}
 				g32 := uint32(ga)
 				inv := 255 - g32
