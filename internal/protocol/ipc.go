@@ -95,6 +95,8 @@ type PlayerSnapshot struct {
 	Current        *Track               `json:"current,omitempty"`
 	Queue          []Track              `json:"queue,omitempty"`
 	QueueIndex     int                  `json:"queue_index"`
+	OrigQueue      []Track              `json:"orig_queue,omitempty"`
+	OrigQueueIndex int                  `json:"orig_queue_index"`
 	Lyrics         []LyricLine          `json:"lyrics,omitempty"`
 	ActiveLine     int                  `json:"active_line"`
 	WordProgress   float64              `json:"word_progress"`
@@ -134,6 +136,9 @@ type ControlRequest struct {
 	Quality             string                `json:"quality,omitempty"`
 	Queue               []Track               `json:"queue,omitempty"`
 	Index               int                   `json:"index,omitempty"`
+	OrigIndex           int                   `json:"orig_index,omitempty"`
+	RandomStart         bool                  `json:"random_start,omitempty"`
+	Track               *Track                `json:"track,omitempty"`
 	TrackID             int64                 `json:"track_id,omitempty"`
 	Liked               *bool                 `json:"liked,omitempty"`
 	DeltaMs             int64                 `json:"delta_ms,omitempty"`

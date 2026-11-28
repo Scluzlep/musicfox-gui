@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
+	"image"
 	"image/color"
 	"image/png"
 	"math"
@@ -17,7 +18,10 @@ import (
 	"unicode"
 
 	"gioui.org/app"
+	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
+	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -115,6 +119,7 @@ type frameView struct {
 	qrReady            bool
 	qrStatus           string
 	queueOpen          bool
+	queueShowOrig      bool
 	createPlVisible    bool
 	createPlPrivate    bool
 	createPlSubmitting bool
@@ -124,6 +129,13 @@ type frameView struct {
 	fontPickerLoading  bool
 	systemFonts        []string
 	filteredFonts      []string
+	winMode            app.WindowMode
+	routeAnim          float32
+	routeAnimDir       int
+	npAnim             float32
+	queueAnim          float32
+	ctxMenuAnim        float32
+	modalAnim          float32
 }
 
 type trackRowWidgets struct {
@@ -133,11 +145,24 @@ type trackRowWidgets struct {
 	albumBtn  widget.Clickable
 	heartBtn  widget.Clickable
 	extraBtn  widget.Clickable
+	ctxTag    byte
 }
 
 type queueRowWidgets struct {
 	playBtn   widget.Clickable
 	removeBtn widget.Clickable
+	ctxTag    byte
+}
+
+type trackMenuTarget struct {
+	track      protocol.Track
+	tracks     []protocol.Track
+	index      int
+	inPlaylist bool
+	playlistID int64
+	fromQueue  bool
+	queueIdx   int
+	inOrigView bool
 }
 
 type App struct {
@@ -170,7 +195,11 @@ type App struct {
 	showNowPlaying bool
 	queueOpen      bool
 
-	// Top bar widgets
+	// Top bar & window chrome widgets
+	winMode        app.WindowMode
+	restoreW       unit.Dp
+	restoreH       unit.Dp
+	lastPxPerDp    float32
 	btnNavBack     widget.Clickable
 	btnNavForward  widget.Clickable
 	btnBrandHome   widget.Clickable
@@ -180,6 +209,12 @@ type App struct {
 	btnUserBadge   widget.Clickable
 	btnLogout      widget.Clickable
 	btnTopSettings widget.Clickable
+	btnWinMin      widget.Clickable
+	btnWinMax      widget.Clickable
+	btnWinClose    widget.Clickable
+	btnNpWinMin    widget.Clickable
+	btnNpWinMax    widget.Clickable
+	btnNpWinClose  widget.Clickable
 
 	// Home view state
 	homeLoaded         bool
@@ -225,6 +260,7 @@ type App struct {
 	libQuickClicks   []widget.Clickable
 	btnLibCreatePl   widget.Clickable
 	btnLibRefresh    widget.Clickable
+	libQuickTags     [6]byte
 	libCardClicks    []widget.Clickable
 	libDelClicks     []widget.Clickable
 
@@ -272,11 +308,32 @@ type App struct {
 	btnCloudMore    widget.Clickable
 
 	// Queue drawer state
-	queueList      widget.List
-	queueRowClicks []queueRowWidgets
-	btnQueueScrim  widget.Clickable
-	btnQueueClear  widget.Clickable
-	btnQueueClose  widget.Clickable
+	queueList          widget.List
+	queueRowClicks     []queueRowWidgets
+	btnQueueScrim      widget.Clickable
+	btnQueueClear      widget.Clickable
+	btnQueueClose      widget.Clickable
+	btnQueueOrderShuf  widget.Clickable
+	btnQueueOrderOrig  widget.Clickable
+	queueShowOrig      bool
+	lastQueueOpen      bool
+	lastQueueCenterKey string
+
+	// Context menu & transition animations
+	rootPtrTag    byte
+	lastPtrPos    image.Point
+	ctxMenu       *trackMenuTarget
+	ctxMenuPos    image.Point
+	btnCtxMenuBg  widget.Clickable
+	ctxMenuBgTag  byte
+	ctxMenuClicks [4]widget.Clickable
+	uiAnimTime    time.Time
+	routeAnim     float32
+	routeAnimDir  int
+	npAnim        float32
+	queueAnim     float32
+	ctxMenuAnim   float32
+	modalAnim     float32
 
 	// Settings state
 	settingsList    widget.List
@@ -419,6 +476,7 @@ func Run(client *protocol.Client) {
 		w := new(app.Window)
 		w.Option(
 			app.Title("MusicFox"),
+			app.Decorated(false),
 			app.Size(unit.Dp(1120), unit.Dp(740)),
 			app.MinSize(unit.Dp(860), unit.Dp(580)),
 		)
@@ -458,7 +516,12 @@ func Run(client *protocol.Client) {
 			exploreCategory:     "全部",
 			searchType:          1,
 			coverScale:          0.92,
+			restoreW:            unit.Dp(1120),
+			restoreH:            unit.Dp(740),
+			lastPxPerDp:         1.0,
 			lastAnimTime:        time.Now(),
+			uiAnimTime:          time.Now(),
+			routeAnim:           1,
 			lastLyricLine:       -1,
 			lastSyncedHexTarget: -1,
 		}
@@ -505,7 +568,25 @@ func Run(client *protocol.Client) {
 			switch e := ev.(type) {
 			case app.DestroyEvent:
 				os.Exit(0)
+			case app.ConfigEvent:
+				a.mu.Lock()
+				a.winMode = e.Config.Mode
+				if e.Config.Mode == app.Windowed && e.Config.Size.X > 0 && e.Config.Size.Y > 0 {
+					pxPerDp := a.lastPxPerDp
+					if pxPerDp <= 0 {
+						pxPerDp = 1.0
+					}
+					a.restoreW = unit.Dp(float32(e.Config.Size.X) / pxPerDp)
+					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
+				}
+				a.mu.Unlock()
+				w.Invalidate()
 			case app.FrameEvent:
+				if e.Metric.PxPerDp > 0 {
+					a.mu.Lock()
+					a.lastPxPerDp = e.Metric.PxPerDp
+					a.mu.Unlock()
+				}
 				gtx := app.NewContext(&ops, e)
 				a.handleGlobalKeys(gtx)
 				a.renderFrame(gtx)
@@ -523,13 +604,55 @@ func (a *App) currentEntry() navEntry {
 	return navEntry{kind: routeHome}
 }
 
+func topTabOrder(k routeKind) int {
+	switch k {
+	case routeHome:
+		return 0
+	case routeExplore:
+		return 1
+	case routeLibrary:
+		return 2
+	case routeCloud:
+		return 3
+	default:
+		return -1
+	}
+}
+
+func (a *App) invalidate() {
+	if a.win != nil {
+		a.win.Invalidate()
+	}
+}
+
+func (a *App) triggerRouteAnim(dir int) {
+	a.routeAnim = 0
+	a.routeAnimDir = dir
+	if a.win != nil {
+		a.invalidate()
+	}
+}
+
 func (a *App) navigateTo(entry navEntry) {
 	a.showNowPlaying = false
 	a.queueOpen = false
+	a.ctxMenu = nil
 	cur := a.currentEntry()
 	if sameNavEntry(cur, entry) {
 		a.loadRouteData(entry)
 		return
+	}
+	dir := 1
+	curTab := topTabOrder(cur.kind)
+	nextTab := topTabOrder(entry.kind)
+	if curTab >= 0 && nextTab >= 0 {
+		if nextTab < curTab {
+			dir = -1
+		} else {
+			dir = 1
+		}
+	} else if nextTab >= 0 && curTab < 0 {
+		dir = -1
 	}
 	if a.navIdx+1 < len(a.navHistory) {
 		a.navHistory = append([]navEntry(nil), a.navHistory[:a.navIdx+1]...)
@@ -539,6 +662,7 @@ func (a *App) navigateTo(entry navEntry) {
 		a.navHistory = append([]navEntry(nil), a.navHistory[len(a.navHistory)-40:]...)
 	}
 	a.navIdx = len(a.navHistory) - 1
+	a.triggerRouteAnim(dir)
 	a.loadRouteData(entry)
 }
 
@@ -548,6 +672,8 @@ func (a *App) goBack() {
 	}
 	a.navIdx--
 	a.showNowPlaying = false
+	a.ctxMenu = nil
+	a.triggerRouteAnim(-1)
 	a.loadRouteData(a.currentEntry())
 }
 
@@ -557,6 +683,8 @@ func (a *App) goForward() {
 	}
 	a.navIdx++
 	a.showNowPlaying = false
+	a.ctxMenu = nil
+	a.triggerRouteAnim(1)
 	a.loadRouteData(a.currentEntry())
 }
 
@@ -697,6 +825,7 @@ func (a *App) snapshotView() frameView {
 		qrReady:              a.qrReady,
 		qrStatus:             a.qrStatus,
 		queueOpen:            a.queueOpen,
+		queueShowOrig:        a.queueShowOrig,
 		createPlVisible:      a.createPlVisible,
 		createPlPrivate:      a.createPlPrivate,
 		createPlSubmitting:   a.createPlSubmitting,
@@ -706,6 +835,13 @@ func (a *App) snapshotView() frameView {
 		fontPickerLoading:    a.fontPickerLoading,
 		systemFonts:          a.systemFonts,
 		filteredFonts:        a.filteredFonts,
+		winMode:              a.winMode,
+		routeAnim:            a.routeAnim,
+		routeAnimDir:         a.routeAnimDir,
+		npAnim:               a.npAnim,
+		queueAnim:            a.queueAnim,
+		ctxMenuAnim:          a.ctxMenuAnim,
+		modalAnim:            a.modalAnim,
 	}
 }
 
@@ -724,7 +860,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			}
 			if ke.Name == key.NameEscape {
 				a.recordingAction = ""
-				a.win.Invalidate()
+				a.invalidate()
 				continue
 			}
 			if mods, vk, label, valid := gioKeyToWin32(ke); valid {
@@ -739,7 +875,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 						Label:     label,
 					},
 				})
-				a.win.Invalidate()
+				a.invalidate()
 			}
 		}
 		return
@@ -768,6 +904,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			qrOpen := a.qrVisible
 			a.mu.Unlock()
 			switch {
+			case a.ctxMenu != nil:
+				a.ctxMenu = nil
 			case qrOpen:
 				a.closeQRModal()
 			case a.fontPickerVisible:
@@ -966,6 +1104,57 @@ func (a *App) renderFrame(gtx layout.Context) {
 		}
 	}
 
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &a.rootPtrTag,
+			Kinds:  pointer.Press | pointer.Move,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok {
+			if pe.Kind == pointer.Press && pe.Buttons.Contain(pointer.ButtonSecondary) {
+				a.lastPtrPos = pe.Position.Round()
+			}
+		}
+	}
+
+	now := gtx.Now
+	dt := now.Sub(a.uiAnimTime).Seconds()
+	if a.uiAnimTime.IsZero() || dt <= 0 || dt > 0.05 {
+		dt = 0.016
+	}
+	a.uiAnimTime = now
+
+	a.mu.Lock()
+	qrVisibleNow := a.qrVisible
+	a.mu.Unlock()
+
+	animating := stepAnim(&a.routeAnim, 1.0, dt, 0.19)
+	npTarget := float32(0)
+	if a.showNowPlaying {
+		npTarget = 1
+	}
+	animating = stepAnim(&a.npAnim, npTarget, dt, 0.24) || animating
+	qTarget := float32(0)
+	if a.queueOpen && !a.showNowPlaying {
+		qTarget = 1
+	}
+	animating = stepAnim(&a.queueAnim, qTarget, dt, 0.20) || animating
+	ctxTarget := float32(0)
+	if a.ctxMenu != nil {
+		ctxTarget = 1
+	}
+	animating = stepAnim(&a.ctxMenuAnim, ctxTarget, dt, 0.14) || animating
+	modalTarget := float32(0)
+	if qrVisibleNow || a.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil {
+		modalTarget = 1
+	}
+	animating = stepAnim(&a.modalAnim, modalTarget, dt, 0.15) || animating
+	if animating {
+		gtx.Execute(op.InvalidateCmd{At: now.Add(16 * time.Millisecond)})
+	}
+
 	v := a.snapshotView()
 	applyThemePalette(a.th, v.pal)
 	a.covers.SetProxyMode(v.snap.ProxyMode)
@@ -979,18 +1168,45 @@ func (a *App) renderFrame(gtx layout.Context) {
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if a.showNowPlaying {
-				return a.layoutNowPlaying(gtx, v)
+			if v.npAnim >= 0.999 {
+				return layout.Dimensions{Size: gtx.Constraints.Max}
 			}
 			return a.layoutMainWorkspace(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if v.queueOpen && !a.showNowPlaying {
-				return a.layoutQueueDrawer(gtx, v)
+			if v.queueAnim <= 0.001 || v.npAnim >= 0.999 {
+				return layout.Dimensions{}
 			}
-			return layout.Dimensions{}
+			return a.layoutQueueDrawer(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if v.npAnim <= 0.001 {
+				return layout.Dimensions{}
+			}
+			e := easeOutCubic(v.npAnim)
+			if e >= 0.999 {
+				return a.layoutNowPlaying(gtx, v)
+			}
+			yOff := int(math.Round(float64(1-e) * float64(gtx.Constraints.Max.Y)))
+			tStack := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
+			opAlpha := paint.PushOpacity(gtx.Ops, 0.35+0.65*e)
+			dims := a.layoutNowPlaying(gtx, v)
+			opAlpha.Pop()
+			tStack.Pop()
+			return dims
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			modalOpen := v.qrVisible || v.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil
+			if !modalOpen {
+				return layout.Dimensions{}
+			}
+			e := easeOutCubic(v.modalAnim)
+			if e <= 0.01 {
+				e = 0.01
+			}
+			if e < 0.999 {
+				defer paint.PushOpacity(gtx.Ops, e).Pop()
+			}
 			if v.qrVisible {
 				return a.layoutQRModal(gtx, v)
 			}
@@ -1004,6 +1220,12 @@ func (a *App) renderFrame(gtx layout.Context) {
 				return a.layoutAddPlaylistModal(gtx, v)
 			}
 			return layout.Dimensions{}
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if a.ctxMenu == nil {
+				return layout.Dimensions{}
+			}
+			return a.layoutTrackContextMenu(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if v.asyncErr == "" {
@@ -1021,6 +1243,20 @@ func (a *App) renderFrame(gtx layout.Context) {
 				})
 			})
 		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			sz := gtx.Constraints.Max
+			if v.winMode != app.Maximized && v.winMode != app.Fullscreen && sz.X > 2 && sz.Y > 2 {
+				col := v.pal.Border
+				paint.FillShape(gtx.Ops, col, clip.Rect{Max: image.Pt(sz.X, 1)}.Op())
+				paint.FillShape(gtx.Ops, col, clip.Rect{Min: image.Pt(0, sz.Y-1), Max: sz}.Op())
+				paint.FillShape(gtx.Ops, col, clip.Rect{Max: image.Pt(1, sz.Y)}.Op())
+				paint.FillShape(gtx.Ops, col, clip.Rect{Min: image.Pt(sz.X-1, 0), Max: sz}.Op())
+			}
+			defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+			defer pointer.PassOp{}.Push(gtx.Ops).Pop()
+			event.Op(gtx.Ops, &a.rootPtrTag)
+			return layout.Dimensions{Size: sz}
+		}),
 	)
 }
 
@@ -1031,8 +1267,12 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 	a.mu.Lock()
 	if s.Queue == nil && len(a.snap.Queue) > 0 && !a.queueCleared && (s.QueueIndex >= 0 || s.Current != nil) {
 		s.Queue = a.snap.Queue
-	} else if s.Queue != nil {
-		a.queueCleared = len(s.Queue) == 0
+	}
+	if s.OrigQueue == nil && len(a.snap.OrigQueue) > 0 && !a.queueCleared && (s.OrigQueueIndex >= 0 || len(a.snap.Queue) > 0 || s.Current != nil) {
+		s.OrigQueue = a.snap.OrigQueue
+	}
+	if s.Queue != nil {
+		a.queueCleared = len(s.Queue) == 0 && len(s.OrigQueue) == 0
 	}
 	prevSnap := a.snap
 	prevUID := int64(0)
@@ -1056,7 +1296,7 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 	changed := userChanged || snapshotUIChanged(prevSnap, s)
 	a.mu.Unlock()
 	if changed {
-		a.win.Invalidate()
+		a.invalidate()
 	}
 	if userChanged {
 		a.loadHome(true)
@@ -1074,7 +1314,9 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 		a.PlayMode != b.PlayMode ||
 		a.Quality != b.Quality ||
 		a.QueueIndex != b.QueueIndex ||
+		a.OrigQueueIndex != b.OrigQueueIndex ||
 		len(a.Queue) != len(b.Queue) ||
+		len(a.OrigQueue) != len(b.OrigQueue) ||
 		a.ActiveLine != b.ActiveLine ||
 		math.Abs(a.WordProgress-b.WordProgress) > 0.005 ||
 		len(a.Lyrics) != len(b.Lyrics) ||
@@ -1118,6 +1360,11 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 	}
 	for i := range a.Queue {
 		if a.Queue[i] != b.Queue[i] {
+			return true
+		}
+	}
+	for i := range a.OrigQueue {
+		if a.OrigQueue[i] != b.OrigQueue[i] {
 			return true
 		}
 	}
@@ -1165,7 +1412,7 @@ func (a *App) setError(msg string) {
 	a.mu.Lock()
 	a.asyncErr = msg
 	a.mu.Unlock()
-	a.win.Invalidate()
+	a.invalidate()
 	if msg != "" {
 		go func(m string) {
 			time.Sleep(4 * time.Second)
@@ -1174,7 +1421,7 @@ func (a *App) setError(msg string) {
 				a.asyncErr = ""
 			}
 			a.mu.Unlock()
-			a.win.Invalidate()
+			a.invalidate()
 		}(msg)
 	}
 }
@@ -1263,7 +1510,7 @@ func (a *App) toggleTrackLike(trackID int64, nextLike bool) {
 		a.artistTracks = cloneTracksWithLikedID(a.artistTracks, trackID, nextLike)
 		a.fmTracks = cloneTracksWithLikedID(a.fmTracks, trackID, nextLike)
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1303,7 +1550,7 @@ func (a *App) maybeSyncLikes(ver uint64) {
 		a.artistTracks = cloneTracksWithLikedSet(a.artistTracks, likedSet)
 		a.fmTracks = cloneTracksWithLikedSet(a.fmTracks, likedSet)
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1359,16 +1606,89 @@ func (a *App) playQueue(tracks []protocol.Track, idx int) {
 	}
 	cp := make([]protocol.Track, len(tracks))
 	copy(cp, tracks)
+	randomStart := idx < 0
 	a.mu.Lock()
 	a.queueCleared = false
-	a.snap.Queue = cp
-	a.snap.QueueIndex = idx
+	mode := a.snap.PlayMode
+	if !randomStart && mode != "shuffle" {
+		a.snap.Queue = cp
+		a.snap.OrigQueue = cp
+		a.snap.QueueIndex = idx
+		a.snap.OrigQueueIndex = idx
+	}
 	a.mu.Unlock()
 	a.sendControl(protocol.ControlRequest{
-		Action: "play_queue",
-		Queue:  cp,
-		Index:  idx,
+		Action:      "play_queue",
+		Queue:       cp,
+		Index:       idx,
+		RandomStart: randomStart,
 	})
+}
+
+func (a *App) openTrackMenu(target trackMenuTarget) {
+	a.ctxMenu = &target
+	a.ctxMenuPos = a.lastPtrPos
+	a.ctxMenuAnim = 0
+	if a.win != nil {
+		a.invalidate()
+	}
+}
+
+func (a *App) minimizeWindow() {
+	a.win.Option(app.Minimized.Option())
+}
+
+func (a *App) toggleMaximizeWindow() {
+	a.mu.Lock()
+	isMax := a.winMode == app.Maximized
+	rw, rh := a.restoreW, a.restoreH
+	a.mu.Unlock()
+	if rw < 860 {
+		rw = 1120
+	}
+	if rh < 580 {
+		rh = 740
+	}
+	if isMax {
+		a.win.Option(app.Size(rw, rh))
+	} else {
+		a.win.Option(app.Maximized.Option())
+	}
+}
+
+func (a *App) closeWindow() {
+	a.win.Perform(system.ActionClose)
+}
+
+func stepAnim(cur *float32, target float32, dt, dur float64) bool {
+	if math.Abs(float64(target-*cur)) < 0.002 {
+		*cur = target
+		return false
+	}
+	step := float32(dt / dur)
+	if *cur < target {
+		*cur += step
+		if *cur > target {
+			*cur = target
+		}
+	} else {
+		*cur -= step
+		if *cur < target {
+			*cur = target
+		}
+	}
+	return true
+}
+
+func easeOutCubic(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	u := 1 - t
+	return 1 - u*u*u
 }
 
 func (a *App) ensureHomeLoaded() {
@@ -1441,7 +1761,7 @@ func (a *App) loadHome(force bool) {
 		a.homeLoaded = true
 		a.homeLoading = false
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1495,7 +1815,7 @@ func (a *App) fetchMoreFM(playFirst bool) {
 		if playFirst && len(tracks) > 0 {
 			a.playQueue(tracks, 0)
 		}
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1532,9 +1852,9 @@ func (a *App) loadDaily(playWhenReady bool) {
 		a.dailyLoading = false
 		a.mu.Unlock()
 		if playWhenReady && err == nil && len(tracks) > 0 {
-			a.playQueue(tracks, 0)
+			a.playQueue(tracks, -1)
 		}
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1584,7 +1904,7 @@ func (a *App) loadExplore(cat string) {
 			a.exploreLoading = false
 		}
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1616,7 +1936,7 @@ func (a *App) loadLikedTracks(force bool) {
 			a.likedLoading = false
 			a.mu.Unlock()
 			a.setError("获取歌单失败: " + err.Error())
-			a.win.Invalidate()
+			a.invalidate()
 			return
 		}
 		var liked []protocol.Track
@@ -1636,7 +1956,7 @@ func (a *App) loadLikedTracks(force bool) {
 		}
 		a.likedLoading = false
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1669,7 +1989,7 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 			a.playlistTrackLoading = false
 		}
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1705,7 +2025,7 @@ func (a *App) loadAlbumDetail(al protocol.Album) {
 			a.albumLoading = false
 		}
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1741,7 +2061,7 @@ func (a *App) loadArtistDetail(ar protocol.Artist) {
 			a.artistLoading = false
 		}
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1775,7 +2095,7 @@ func (a *App) openArtistByName(name string) {
 			}
 			a.loadArtistDetail(chosen)
 			a.mu.Lock()
-			a.win.Invalidate()
+			a.invalidate()
 			a.mu.Unlock()
 			a.navigateToFromBG(navEntry{kind: routeArtist, artist: &chosen})
 			return
@@ -1864,7 +2184,7 @@ func (a *App) loadCloud(reset bool) {
 		}
 		a.cloudLoading = false
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1914,7 +2234,7 @@ func (a *App) runSearchWithQuery(q string, typ int) {
 		}
 		a.searchLoading = false
 		a.mu.Unlock()
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1973,7 +2293,7 @@ func (a *App) createPlaylist(name string, privacy bool) {
 			return
 		}
 		a.loadLikedTracks(true)
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -1995,7 +2315,7 @@ func (a *App) deletePlaylist(pid int64, goBackAfter bool) {
 			}
 			a.mu.Unlock()
 		}
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -2032,7 +2352,7 @@ func (a *App) doLogout() {
 		a.lastLikeVer = 0
 		a.mu.Unlock()
 		a.loadHome(true)
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -2055,7 +2375,7 @@ func (a *App) startQRModal() {
 				a.qrStatus = "获取二维码失败: " + err.Error()
 			}
 			a.mu.Unlock()
-			a.win.Invalidate()
+			a.invalidate()
 			return
 		}
 		pngData, err := base64.StdEncoding.DecodeString(startRes.QRPNGBase64)
@@ -2068,7 +2388,7 @@ func (a *App) startQRModal() {
 					a.qrStatus = "请使用网易云音乐 App 扫码登录"
 				}
 				a.mu.Unlock()
-				a.win.Invalidate()
+				a.invalidate()
 			}
 		}
 
@@ -2090,7 +2410,7 @@ func (a *App) startQRModal() {
 						a.qrStatus = "二维码已过期，请关闭重试"
 					}
 					a.mu.Unlock()
-					a.win.Invalidate()
+					a.invalidate()
 					return
 				case 801:
 					a.mu.Lock()
@@ -2104,7 +2424,7 @@ func (a *App) startQRModal() {
 						a.qrStatus = "扫码成功，请在手机上确认"
 					}
 					a.mu.Unlock()
-					a.win.Invalidate()
+					a.invalidate()
 				case 803:
 					if chk.Profile == nil {
 						msg := "登录成功，但获取账号信息失败"
@@ -2116,7 +2436,7 @@ func (a *App) startQRModal() {
 							a.qrStatus = msg
 						}
 						a.mu.Unlock()
-						a.win.Invalidate()
+						a.invalidate()
 						return
 					}
 					a.mu.Lock()
@@ -2131,7 +2451,7 @@ func (a *App) startQRModal() {
 					a.mu.Unlock()
 					a.ensureLikedLoaded()
 					a.loadHome(true)
-					a.win.Invalidate()
+					a.invalidate()
 					return
 				}
 			}
@@ -2160,7 +2480,7 @@ func (a *App) openFontPicker(curFamily string) {
 	}
 	a.filterFontsLocked()
 	a.mu.Unlock()
-	a.win.Invalidate()
+	a.invalidate()
 	if !needLoad {
 		return
 	}
@@ -2178,7 +2498,7 @@ func (a *App) openFontPicker(curFamily string) {
 		if err != nil {
 			a.setError("获取系统字体失败: " + err.Error())
 		}
-		a.win.Invalidate()
+		a.invalidate()
 	}()
 }
 
@@ -2192,7 +2512,7 @@ func (a *App) updateFontFilter(q string) {
 	}
 	a.mu.Unlock()
 	if changed {
-		a.win.Invalidate()
+		a.invalidate()
 	}
 }
 

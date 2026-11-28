@@ -5,7 +5,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"os"
@@ -38,8 +37,7 @@ type coreService struct {
 	quitCh   chan struct{}
 
 	user       *protocol.UserProfile
-	queue      []protocol.Track
-	queueIndex int
+	qm         playbackQueue
 	current    *protocol.Track
 	lyrics     []protocol.LyricLine
 	statusNote string
@@ -53,8 +51,9 @@ type coreService struct {
 }
 
 type persistedQueue struct {
-	Queue []protocol.Track `json:"queue"`
-	Index int              `json:"index"`
+	Queue     []protocol.Track `json:"queue"`
+	OrigQueue []protocol.Track `json:"orig_queue,omitempty"`
+	Index     int              `json:"index"`
 }
 
 func main() {
@@ -110,7 +109,7 @@ func main() {
 		token:       config.NewToken(),
 		quitCh:      make(chan struct{}),
 		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
-		queueIndex:  -1,
+		qm:          playbackQueue{activeIdx: -1},
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
 	svc.player.SetProxyMode(cfg.ProxyMode)
@@ -246,22 +245,20 @@ func (s *coreService) loadSavedQueue() {
 	if err := config.ReadJSON(filepath.Join(dir, "queue.json"), &saved); err != nil {
 		return
 	}
-	if len(saved.Queue) == 0 {
+	if len(saved.Queue) == 0 && len(saved.OrigQueue) == 0 {
 		return
 	}
-	s.queue = saved.Queue
-	if saved.Index >= 0 && saved.Index < len(saved.Queue) {
-		s.queueIndex = saved.Index
-		tr := saved.Queue[saved.Index]
-		s.current = &tr
+	s.qm.LoadPersisted(saved.OrigQueue, saved.Queue, saved.Index, s.cfg.PlayMode)
+	if cur, _ := s.qm.Current(s.cfg.PlayMode); cur != nil {
+		s.current = cur
 	}
 }
 
 func (s *coreService) saveQueueAsync() {
 	s.mu.RLock()
-	cp := make([]protocol.Track, len(s.queue))
-	copy(cp, s.queue)
-	idx := s.queueIndex
+	act := cloneTracks(s.qm.Active(s.cfg.PlayMode))
+	orig := cloneTracks(s.qm.Orig())
+	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
 	s.mu.RUnlock()
 
 	go func() {
@@ -270,22 +267,21 @@ func (s *coreService) saveQueueAsync() {
 			return
 		}
 		_ = config.WriteJSONAtomic(filepath.Join(dir, "queue.json"), persistedQueue{
-			Queue: cp,
-			Index: idx,
+			Queue:     act,
+			OrigQueue: orig,
+			Index:     idx,
 		})
 	}()
 }
 
 func (s *coreService) refreshQueueLikeFlags() {
 	s.mu.Lock()
-	for i := range s.queue {
-		s.queue[i].Liked = s.ncm.IsLiked(s.queue[i].ID)
-	}
+	s.qm.UpdateLikes(s.ncm.IsLiked)
 	if s.current != nil {
 		s.current.Liked = s.ncm.IsLiked(s.current.ID)
 	}
 	s.mu.Unlock()
-	s.broadcastSnapshot()
+	s.broadcastFullSnapshot()
 }
 
 func (s *coreService) tickerLoop() {
@@ -397,6 +393,8 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		userCopy = &u
 	}
 
+	actIdx := s.qm.ActiveIndex(s.cfg.PlayMode)
+	origIdx := s.qm.OrigIndexFor(curCopy, s.cfg.PlayMode)
 	cacheStats := s.player.CacheStats()
 	snap := protocol.PlayerSnapshot{
 		Playing:        playing,
@@ -406,7 +404,8 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		PlayMode:       s.cfg.PlayMode,
 		Quality:        s.cfg.Quality,
 		Current:        curCopy,
-		QueueIndex:     s.queueIndex,
+		QueueIndex:     actIdx,
+		OrigQueueIndex: origIdx,
 		Lyrics:         s.lyrics,
 		ActiveLine:     activeLine,
 		WordProgress:   sweep,
@@ -436,15 +435,24 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		User:                userCopy,
 		LikeVer:             s.likeVer,
 	}
-	if !lite && len(s.queue) > 0 {
-		snap.Queue = make([]protocol.Track, len(s.queue))
-		copy(snap.Queue, s.queue)
+	if !lite {
+		snap.Queue = cloneTracks(s.qm.Active(s.cfg.PlayMode))
+		snap.OrigQueue = cloneTracks(s.qm.Orig())
 	}
 	return snap
 }
 
 func (s *coreService) broadcastSnapshot() {
 	snap := s.buildSnapshot(true)
+	s.pushOverlay(snap)
+	if s.smtcCtrl != nil {
+		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
+	}
+	s.broadcast(snap)
+}
+
+func (s *coreService) broadcastFullSnapshot() {
+	snap := s.buildSnapshot(false)
 	s.pushOverlay(snap)
 	if s.smtcCtrl != nil {
 		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
@@ -474,12 +482,13 @@ func (s *coreService) broadcast(snap protocol.PlayerSnapshot) {
 
 func (s *coreService) playAtIndex(idx int) {
 	s.mu.Lock()
-	if idx < 0 || idx >= len(s.queue) {
+	act := s.qm.Active(s.cfg.PlayMode)
+	if idx < 0 || idx >= len(act) {
 		s.mu.Unlock()
 		return
 	}
-	s.queueIndex = idx
-	tr := s.queue[idx]
+	s.qm.activeIdx = idx
+	tr := act[idx]
 	tr.Liked = s.ncm.IsLiked(tr.ID)
 	s.current = &tr
 	s.lyrics = nil
@@ -489,7 +498,7 @@ func (s *coreService) playAtIndex(idx int) {
 
 	s.saveQueueAsync()
 	s.syncSMTCTrack(&tr)
-	s.broadcastSnapshot()
+	s.broadcastFullSnapshot()
 
 	// Fetch lyrics concurrently with audio stream resolution.
 	go func(songID int64) {
@@ -523,7 +532,7 @@ func (s *coreService) playAtIndex(idx int) {
 func (s *coreService) playOrResume() {
 	s.mu.RLock()
 	cur := s.current
-	idx := s.queueIndex
+	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
 	s.mu.RUnlock()
 
 	_, _, playing := s.player.PositionMs()
@@ -554,46 +563,23 @@ func (s *coreService) togglePlay() {
 }
 
 func (s *coreService) stepTrack(delta int) {
-	s.mu.RLock()
-	n := len(s.queue)
-	idx := s.queueIndex
-	mode := s.cfg.PlayMode
-	s.mu.RUnlock()
-	if n == 0 {
+	s.mu.Lock()
+	next, ok := s.qm.Step(delta, false, s.cfg.PlayMode)
+	s.mu.Unlock()
+	if !ok {
 		return
-	}
-	var next int
-	if mode == "shuffle" && n > 1 {
-		next = rand.IntN(n)
-		if next == idx {
-			next = (idx + 1) % n
-		}
-	} else {
-		next = (idx + delta) % n
-		if next < 0 {
-			next += n
-		}
 	}
 	s.playAtIndex(next)
 }
 
 func (s *coreService) onTrackEnded() {
-	s.mu.RLock()
-	n := len(s.queue)
-	idx := s.queueIndex
-	mode := s.cfg.PlayMode
-	s.mu.RUnlock()
-	if n == 0 {
+	s.mu.Lock()
+	next, ok := s.qm.Step(1, true, s.cfg.PlayMode)
+	s.mu.Unlock()
+	if !ok {
 		return
 	}
-	switch mode {
-	case "single":
-		s.playAtIndex(idx)
-	case "shuffle":
-		s.stepTrack(1)
-	default:
-		s.stepTrack(1)
-	}
+	s.playAtIndex(next)
 }
 
 func (s *coreService) toggleLikeCurrent() error {
@@ -1064,11 +1050,14 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	case "mode":
 		if req.Mode == "list" || req.Mode == "single" || req.Mode == "shuffle" {
 			s.mu.Lock()
+			oldMode := s.cfg.PlayMode
 			s.cfg.PlayMode = req.Mode
+			s.qm.SwitchMode(oldMode, req.Mode)
 			cfg := s.cfg
 			s.mu.Unlock()
 			_ = config.SaveConfig(cfg)
-			s.broadcastSnapshot()
+			s.saveQueueAsync()
+			s.broadcastFullSnapshot()
 		}
 	case "quality":
 		if req.Quality != "" {
@@ -1081,19 +1070,36 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		}
 	case "play_queue":
 		if len(req.Queue) > 0 {
-			idx := req.Index
-			if idx < 0 || idx >= len(req.Queue) {
-				idx = 0
-			}
-			cp := make([]protocol.Track, len(req.Queue))
-			copy(cp, req.Queue)
 			s.mu.Lock()
-			s.queue = cp
+			startIdx := s.qm.Set(req.Queue, req.Index, req.RandomStart || req.Index < 0, s.cfg.PlayMode)
 			s.mu.Unlock()
-			s.playAtIndex(idx)
+			if startIdx >= 0 {
+				s.playAtIndex(startIdx)
+			}
 		}
 	case "play_index":
 		s.playAtIndex(req.Index)
+	case "play_orig_index":
+		s.mu.Lock()
+		resolved, ok := s.qm.ResolveOrigIndex(req.OrigIndex, s.cfg.PlayMode)
+		s.mu.Unlock()
+		if ok {
+			s.playAtIndex(resolved)
+		}
+	case "play_next":
+		if req.Track != nil && req.Track.ID > 0 {
+			tr := *req.Track
+			tr.Liked = s.ncm.IsLiked(tr.ID)
+			s.mu.Lock()
+			needPlay, idx := s.qm.PlayNext(tr, s.cfg.PlayMode)
+			s.mu.Unlock()
+			if needPlay {
+				s.playAtIndex(idx)
+			} else {
+				s.saveQueueAsync()
+				s.broadcastFullSnapshot()
+			}
+		}
 	case "remove_queue_index":
 		s.removeQueueIndex(req.Index)
 	case "clear_queue":
@@ -1297,17 +1303,9 @@ func (s *coreService) removeQueueIndex(idx int) {
 	_, _, wasPlaying := s.player.PositionMs()
 
 	s.mu.Lock()
-	if idx < 0 || idx >= len(s.queue) {
-		s.mu.Unlock()
-		return
-	}
-	nextQueue := make([]protocol.Track, 0, len(s.queue)-1)
-	nextQueue = append(nextQueue, s.queue[:idx]...)
-	nextQueue = append(nextQueue, s.queue[idx+1:]...)
-	s.queue = nextQueue
-
-	if len(s.queue) == 0 {
-		s.queueIndex = -1
+	mode := s.cfg.PlayMode
+	wasCurrent, nextIdx, empty := s.qm.RemoveActiveIndex(idx, mode)
+	if empty {
 		s.current = nil
 		s.lyrics = nil
 		s.statusNote = ""
@@ -1315,46 +1313,39 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.player.Stop()
 		s.saveQueueAsync()
 		s.syncSMTCTrack(nil)
-		s.broadcastSnapshot()
+		s.broadcastFullSnapshot()
 		return
 	}
 
-	if idx == s.queueIndex {
-		nextIdx := idx
-		if nextIdx >= len(s.queue) {
-			nextIdx = 0
-		}
+	if wasCurrent {
 		if wasPlaying {
 			s.mu.Unlock()
 			s.playAtIndex(nextIdx)
 			return
 		}
-		s.queueIndex = nextIdx
-		tr := s.queue[nextIdx]
-		tr.Liked = s.ncm.IsLiked(tr.ID)
-		s.current = &tr
+		tr, _ := s.qm.Current(mode)
+		if tr != nil {
+			tr.Liked = s.ncm.IsLiked(tr.ID)
+		}
+		s.current = tr
 		s.lyrics = nil
 		s.statusNote = ""
 		s.mu.Unlock()
 		s.player.Stop()
 		s.saveQueueAsync()
-		s.syncSMTCTrack(&tr)
-		s.broadcastSnapshot()
+		s.syncSMTCTrack(tr)
+		s.broadcastFullSnapshot()
 		return
 	}
 
-	if idx < s.queueIndex {
-		s.queueIndex--
-	}
 	s.mu.Unlock()
 	s.saveQueueAsync()
-	s.broadcastSnapshot()
+	s.broadcastFullSnapshot()
 }
 
 func (s *coreService) clearQueue() {
 	s.mu.Lock()
-	s.queue = nil
-	s.queueIndex = -1
+	s.qm.Clear()
 	s.current = nil
 	s.lyrics = nil
 	s.statusNote = ""
@@ -1362,7 +1353,7 @@ func (s *coreService) clearQueue() {
 	s.player.Stop()
 	s.saveQueueAsync()
 	s.syncSMTCTrack(nil)
-	s.broadcastSnapshot()
+	s.broadcastFullSnapshot()
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

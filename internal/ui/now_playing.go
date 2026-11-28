@@ -63,7 +63,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 			return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(24), Left: unit.Dp(32), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutNowPlayingTopBar(gtx, snap, fgPrimary)
+						return a.layoutNowPlayingTopBar(gtx, v, fgPrimary)
 					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -122,12 +122,16 @@ func (a *App) npPillButton(gtx layout.Context, clk *widget.Clickable, ic *widget
 	})
 }
 
-func (a *App) layoutNowPlayingTopBar(gtx layout.Context, snap protocol.PlayerSnapshot, fg color.NRGBA) layout.Dimensions {
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.NRGBA) layout.Dimensions {
+	snap := v.snap
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return a.npPillButton(gtx, &a.btnNpCollapse, a.icons.ExpandMore, "收起", false, fg, func() {
 				a.showNowPlaying = false
 			})
+		}),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return a.dragTitleSpacer(gtx, unit.Dp(34))
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -156,6 +160,10 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, snap protocol.PlayerSna
 						next := nextQuality(snap.Quality)
 						a.sendControl(protocol.ControlRequest{Action: "quality", Quality: next})
 					})
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWindowControls(gtx, v.winMode, &a.btnNpWinMin, &a.btnNpWinMax, &a.btnNpWinClose, fg, color.NRGBA{R: 255, G: 255, B: 255, A: 36})
 				}),
 			)
 		}),

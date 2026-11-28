@@ -1,0 +1,183 @@
+package main
+
+import (
+	"testing"
+
+	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+)
+
+func makeTracks(names ...string) []protocol.Track {
+	out := make([]protocol.Track, len(names))
+	for i, n := range names {
+		out[i] = protocol.Track{ID: int64(i + 1), Name: n}
+	}
+	return out
+}
+
+func trackNames(list []protocol.Track) string {
+	var b []byte
+	for _, tr := range list {
+		b = append(b, tr.Name...)
+	}
+	return string(b)
+}
+
+func TestQueueRandomPlaylistStartAndPrevNextConsistency(t *testing.T) {
+	orig := makeTracks("a", "b", "c", "d", "e", "f")
+	var q playbackQueue
+
+	firstPicked := make(map[int64]bool)
+	for run := 0; run < 24; run++ {
+		idx := q.Set(orig, -1, true, "shuffle")
+		if idx != 0 {
+			t.Fatalf("random start must start at index 0 of shuffle queue, got %d", idx)
+		}
+		cur, _ := q.Current("shuffle")
+		firstPicked[cur.ID] = true
+	}
+	if len(firstPicked) < 2 {
+		t.Fatalf("expected multiple distinct random first tracks across 24 shuffles, got %v", firstPicked)
+	}
+
+	// Verify next/prev walks cleanly in exact reversible order within the active shuffled list.
+	seq := cloneTracks(q.Active("shuffle"))
+	if len(seq) != len(orig) {
+		t.Fatalf("shuffled len = %d, want %d", len(seq), len(orig))
+	}
+	for i := 0; i < len(seq); i++ {
+		if q.activeIdx != i {
+			t.Fatalf("step %d: activeIdx=%d", i, q.activeIdx)
+		}
+		if cur, _ := q.Current("shuffle"); cur.ID != seq[i].ID {
+			t.Fatalf("step %d: cur=%s, want %s", i, cur.Name, seq[i].Name)
+		}
+		q.Step(1, false, "shuffle")
+	}
+	// After full wrap back to 0, step backwards and verify reverse exactness.
+	if q.activeIdx != 0 {
+		t.Fatalf("expected wrap back to 0, got %d", q.activeIdx)
+	}
+	for i := len(seq) - 1; i >= 0; i-- {
+		nextIdx, ok := q.Step(-1, false, "shuffle")
+		if !ok || nextIdx != i {
+			t.Fatalf("prev step want %d, got %d", i, nextIdx)
+		}
+		if cur, _ := q.Current("shuffle"); cur.ID != seq[i].ID {
+			t.Fatalf("prev cur = %s, want %s", cur.Name, seq[i].Name)
+		}
+	}
+}
+
+func TestQueueSpecificRowClickAnchoredFirstInShuffle(t *testing.T) {
+	orig := makeTracks("a", "b", "c", "d", "e", "f")
+	var q playbackQueue
+	idx := q.Set(orig, 2, false, "shuffle") // click "c"
+	if idx != 0 {
+		t.Fatalf("expected clicked track anchored at index 0, got %d", idx)
+	}
+	cur, _ := q.Current("shuffle")
+	if cur.Name != "c" {
+		t.Fatalf("expected current = c, got %s", cur.Name)
+	}
+	if origIdx := q.OrigIndexFor(cur, "shuffle"); origIdx != 2 {
+		t.Fatalf("OrigIndexFor(c) = %d, want 2", origIdx)
+	}
+}
+
+func TestQueuePlayNextShuffleOrderExactCEFBAD(t *testing.T) {
+	orig := makeTracks("a", "b", "c", "d", "e", "f")
+	// Construct exact cbadef order as specified by user.
+	shuffled := []protocol.Track{orig[2], orig[1], orig[0], orig[3], orig[4], orig[5]}
+
+	var q playbackQueue
+	q.LoadPersisted(orig, shuffled, 0, "shuffle")
+
+	// Playing c (index 0); click f then e for "下一首播放".
+	if needPlay, idx := q.PlayNext(orig[5], "shuffle"); needPlay || idx != 1 {
+		t.Fatalf("first PlayNext(f) = (%v, %d), want (false, 1)", needPlay, idx)
+	}
+	if needPlay, idx := q.PlayNext(orig[4], "shuffle"); needPlay || idx != 1 {
+		t.Fatalf("second PlayNext(e) = (%v, %d), want (false, 1)", needPlay, idx)
+	}
+
+	gotShuffle := trackNames(q.Active("shuffle"))
+	if gotShuffle != "cefbad" {
+		t.Fatalf("shuffled queue = %q, want %q", gotShuffle, "cefbad")
+	}
+	gotOrig := trackNames(q.Orig())
+	if gotOrig != "abcdef" {
+		t.Fatalf("orig queue mutated: got %q, want %q", gotOrig, "abcdef")
+	}
+
+	// Next -> e -> f -> b -> a -> d cleanly!
+	var played []byte
+	cur, _ := q.Current("shuffle")
+	played = append(played, cur.Name...)
+	for i := 0; i < 5; i++ {
+		q.Step(1, false, "shuffle")
+		c, _ := q.Current("shuffle")
+		played = append(played, c.Name...)
+	}
+	if string(played) != "cefbad" {
+		t.Fatalf("playback sequence = %q, want %q", string(played), "cefbad")
+	}
+}
+
+func TestQueuePlayNextExternalAndEmpty(t *testing.T) {
+	var q playbackQueue
+	ext := protocol.Track{ID: 99, Name: "x"}
+
+	if needPlay, idx := q.PlayNext(ext, "shuffle"); !needPlay || idx != 0 {
+		t.Fatalf("empty queue PlayNext = (%v, %d), want (true, 0)", needPlay, idx)
+	}
+	if got := trackNames(q.Active("shuffle")); got != "x" {
+		t.Fatalf("active after empty PlayNext = %q, want x", got)
+	}
+
+	orig := makeTracks("a", "b", "c")
+	q.Set(orig, 1, false, "list") // playing b
+	if needPlay, idx := q.PlayNext(ext, "list"); needPlay || idx != 2 {
+		t.Fatalf("list PlayNext(x) = (%v, %d), want (false, 2)", needPlay, idx)
+	}
+	if got := trackNames(q.Active("list")); got != "abxc" {
+		t.Fatalf("list after PlayNext(x) = %q, want abxc", got)
+	}
+}
+
+func TestQueueModeSwitchingAndResolveOrigIndex(t *testing.T) {
+	orig := makeTracks("a", "b", "c", "d")
+	var q playbackQueue
+	q.Set(orig, 2, false, "list") // c at index 2
+
+	q.SwitchMode("list", "shuffle")
+	cur, idx := q.Current("shuffle")
+	if idx != 0 || cur == nil || cur.Name != "c" {
+		t.Fatalf("SwitchMode to shuffle should anchor c at 0, got idx=%d cur=%v", idx, cur)
+	}
+
+	// Single repeat keeps same track on autoEnded, advances on manual step.
+	if ni, ok := q.Step(1, true, "single"); !ok || ni != 0 {
+		t.Fatalf("single autoEnded step = (%d, %v), want (0, true)", ni, ok)
+	}
+	if ni, ok := q.Step(1, false, "single"); !ok || ni != 1 {
+		t.Fatalf("single manual step = (%d, %v), want (1, true)", ni, ok)
+	}
+
+	// Switching back to list anchors back in origQueue.
+	curBefore, _ := q.Current("shuffle")
+	q.SwitchMode("shuffle", "list")
+	curAfter, listIdx := q.Current("list")
+	if curAfter == nil || curAfter.ID != curBefore.ID {
+		t.Fatalf("SwitchMode back to list changed current track: %v vs %v", curAfter, curBefore)
+	}
+	if listIdx < 0 || listIdx >= len(orig) {
+		t.Fatalf("invalid listIdx %d", listIdx)
+	}
+
+	// Switch back to shuffle and test ResolveOrigIndex.
+	q.SwitchMode("list", "shuffle")
+	resolved, ok := q.ResolveOrigIndex(0, "shuffle")
+	if !ok || q.Active("shuffle")[resolved].Name != "a" {
+		t.Fatalf("ResolveOrigIndex(0) resolved to %d (%v), want 'a'", resolved, ok)
+	}
+}
