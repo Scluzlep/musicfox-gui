@@ -3,8 +3,13 @@ package ui
 import (
 	"image"
 	"image/color"
+	"math"
 
+	"gioui.org/f32"
 	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 	"golang.org/x/exp/shiny/materialdesign/icons"
@@ -41,6 +46,10 @@ type Icons struct {
 	VolumeOff      *widget.Icon
 	VolumeDown     *widget.Icon
 	Schedule       *widget.Icon
+	SwapVert       *widget.Icon
+	Album          *widget.Icon
+	Person         *widget.Icon
+	Check          *widget.Icon
 }
 
 func mustNewIcon(data []byte) *widget.Icon {
@@ -83,6 +92,10 @@ func NewIcons() *Icons {
 		VolumeOff:      mustNewIcon(icons.AVVolumeOff),
 		VolumeDown:     mustNewIcon(icons.AVVolumeDown),
 		Schedule:       mustNewIcon(icons.ActionSchedule),
+		SwapVert:       mustNewIcon(icons.ActionSwapVert),
+		Album:          mustNewIcon(icons.AVAlbum),
+		Person:         mustNewIcon(icons.SocialPerson),
+		Check:          mustNewIcon(icons.NavigationCheck),
 	}
 }
 
@@ -97,4 +110,128 @@ func drawIcon(gtx layout.Context, ic *widget.Icon, dp unit.Dp, col color.NRGBA) 
 	}
 	gtx.Constraints = layout.Exact(image.Pt(px, px))
 	return ic.Layout(gtx, col)
+}
+
+func strokeRoundedBar(ops *op.Ops, x0, y0, x1, y1, r float32, col color.NRGBA) {
+	if col.A == 0 {
+		return
+	}
+	ix0 := int(math.Round(float64(x0)))
+	iy0 := int(math.Round(float64(y0)))
+	ix1 := int(math.Round(float64(x1)))
+	iy1 := int(math.Round(float64(y1)))
+	if ix1 <= ix0 {
+		ix1 = ix0 + 1
+	}
+	if iy1 <= iy0 {
+		iy1 = iy0 + 1
+	}
+	ir := int(math.Round(float64(r)))
+	if ir < 1 {
+		ir = 1
+	}
+	rr := clip.UniformRRect(image.Rect(ix0, iy0, ix1, iy1), ir)
+	paint.FillShape(ops, col, rr.Op(ops))
+}
+
+func drawYPMPlayIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(dp)
+	if px < 8 {
+		px = 8
+	}
+	sz := float32(px)
+	var p clip.Path
+	p.Begin(gtx.Ops)
+	// Slightly rounded equilateral play triangle optically centered (+5% X).
+	xL := sz * 0.28
+	xR := sz * 0.84
+	yT := sz * 0.16
+	yB := sz * 0.84
+	yM := sz * 0.50
+	p.MoveTo(f32.Pt(xL, yT))
+	p.LineTo(f32.Pt(xR, yM))
+	p.LineTo(f32.Pt(xL, yB))
+	p.Close()
+	paint.FillShape(gtx.Ops, col, clip.Outline{Path: p.End()}.Op())
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
+
+func drawYPMPauseIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(dp)
+	if px < 8 {
+		px = 8
+	}
+	sz := float32(px)
+	barW := sz * 0.22
+	if barW < 2 {
+		barW = 2
+	}
+	r := barW * 0.38
+	yT := sz * 0.17
+	yB := sz * 0.83
+	strokeRoundedBar(gtx.Ops, sz*0.24, yT, sz*0.24+barW, yB, r, col)
+	strokeRoundedBar(gtx.Ops, sz*0.76-barW, yT, sz*0.76, yB, r, col)
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
+
+func drawYPMNextIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(dp)
+	if px < 8 {
+		px = 8
+	}
+	sz := float32(px)
+	var p clip.Path
+	p.Begin(gtx.Ops)
+	p.MoveTo(f32.Pt(sz*0.18, sz*0.20))
+	p.LineTo(f32.Pt(sz*0.66, sz*0.50))
+	p.LineTo(f32.Pt(sz*0.18, sz*0.80))
+	p.Close()
+	paint.FillShape(gtx.Ops, col, clip.Outline{Path: p.End()}.Op())
+
+	barW := sz * 0.11
+	if barW < 2 {
+		barW = 2
+	}
+	strokeRoundedBar(gtx.Ops, sz*0.71, sz*0.21, sz*0.71+barW, sz*0.79, barW*0.45, col)
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
+
+func drawYPMPrevIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(dp)
+	if px < 8 {
+		px = 8
+	}
+	sz := float32(px)
+	barW := sz * 0.11
+	if barW < 2 {
+		barW = 2
+	}
+	strokeRoundedBar(gtx.Ops, sz*0.18, sz*0.21, sz*0.18+barW, sz*0.79, barW*0.45, col)
+
+	var p clip.Path
+	p.Begin(gtx.Ops)
+	p.MoveTo(f32.Pt(sz*0.82, sz*0.20))
+	p.LineTo(f32.Pt(sz*0.34, sz*0.50))
+	p.LineTo(f32.Pt(sz*0.82, sz*0.80))
+	p.Close()
+	paint.FillShape(gtx.Ops, col, clip.Outline{Path: p.End()}.Op())
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
+
+func drawYPMPlusIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(dp)
+	if px < 8 {
+		px = 8
+	}
+	sz := float32(px)
+	thick := sz * 0.11
+	if thick < 1.6 {
+		thick = 1.6
+	}
+	r := thick * 0.5
+	mid := sz * 0.5
+	inset := sz * 0.18
+	strokeRoundedBar(gtx.Ops, inset, mid-thick/2, sz-inset, mid+thick/2, r, col)
+	strokeRoundedBar(gtx.Ops, mid-thick/2, inset, mid+thick/2, sz-inset, r, col)
+	return layout.Dimensions{Size: image.Pt(px, px)}
 }

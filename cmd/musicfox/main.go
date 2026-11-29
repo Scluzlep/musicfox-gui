@@ -56,9 +56,7 @@ func main() {
 	}
 	_ = proc.Release()
 
-	if !waitCoreReady(requireNewPID, 5*time.Second) {
-		os.Exit(1)
-	}
+	_ = waitCoreReady(requireNewPID, 12*time.Second)
 	focusOrStartUI(uiPath)
 }
 
@@ -88,6 +86,7 @@ func focusOrStartUI(uiPath string) {
 	if win32.FocusWindowByTitle("MusicFox") {
 		return
 	}
+	win32.AllowForeground()
 	proc, err := win32.StartDetached(uiPath)
 	if err != nil {
 		os.Exit(1)

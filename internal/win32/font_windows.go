@@ -59,9 +59,18 @@ var fontQueryAliases = map[string][]string{
 // to its regular and optional bold OpenType/TrueType file paths and TTC face indices without
 // loading full font payloads into the Go heap.
 func ResolveFontFiles(family string) (regularPath string, regularFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
+	return ResolveFontFilesForWeight(family, 400)
+}
+
+// ResolveFontFilesForWeight resolves the base face closest to baseWeight and the paired bold face
+// closest to targetBold (>= 650/700) without loading full font payloads into memory.
+func ResolveFontFilesForWeight(family string, baseWeight int) (basePath string, baseFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
 	query := strings.ToLower(strings.TrimSpace(family))
 	if query == "" {
 		return "", 0, "", 0, false
+	}
+	if baseWeight <= 0 {
+		baseWeight = 400
 	}
 
 	// Fast path: match candidate files via Windows font registry value names/filenames first
@@ -71,7 +80,7 @@ func ResolveFontFiles(family string) (regularPath string, regularFaceIdx int, bo
 		for _, p := range candidates {
 			fastEntries = append(fastEntries, parseFontFileMetadata(p)...)
 		}
-		if rp, ri, bp, bi, found := selectBestFontPair(fastEntries, query); found {
+		if rp, ri, bp, bi, found := selectBestFontPairForWeight(fastEntries, query, baseWeight); found {
 			return rp, ri, bp, bi, true
 		}
 	}
@@ -79,13 +88,20 @@ func ResolveFontFiles(family string) (regularPath string, regularFaceIdx int, bo
 	fontIndexOnce.Do(func() {
 		fontIndexList = buildSystemFontIndex()
 	})
-	return selectBestFontPair(fontIndexList, query)
+	return selectBestFontPairForWeight(fontIndexList, query, baseWeight)
 }
 
-func selectBestFontPair(entries []fontFaceEntry, query string) (regularPath string, regularFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
-	regScore := -1
+func selectBestFontPairForWeight(entries []fontFaceEntry, query string, baseWeight int) (basePath string, baseFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
+	baseScore := -1
 	boldScore := -1
-	var regEntry, boldEntry fontFaceEntry
+	var baseEntry, boldEntry fontFaceEntry
+
+	targetBold := 700
+	if baseWeight >= 650 {
+		targetBold = 900
+	} else if baseWeight <= 350 {
+		targetBold = 600
+	}
 
 	for _, entry := range entries {
 		if entry.isItalic {
@@ -96,39 +112,33 @@ func selectBestFontPair(entries []fontFaceEntry, query string) (regularPath stri
 			continue
 		}
 
-		if !entry.isBold {
-			score := matchTier*1000 - absInt(int(entry.weight)-400)
-			if entry.isRegular {
-				score += 200
-			}
-			if score > regScore {
-				regScore = score
-				regEntry = entry
-			}
-		} else {
-			score := matchTier*1000 - absInt(int(entry.weight)-700)
-			if entry.weight == 700 {
-				score += 200
-			}
-			if score > boldScore {
-				boldScore = score
-				boldEntry = entry
-			}
+		bScore := matchTier*10000 - absInt(int(entry.weight)-baseWeight)*5
+		if baseWeight == 400 && entry.isRegular && !entry.isBold {
+			bScore += 200
+		}
+		if bScore > baseScore {
+			baseScore = bScore
+			baseEntry = entry
+		}
+
+		bldScore := matchTier*10000 - absInt(int(entry.weight)-targetBold)*5
+		if entry.weight >= 600 || entry.isBold {
+			bldScore += 300
+		}
+		if bldScore > boldScore {
+			boldScore = bldScore
+			boldEntry = entry
 		}
 	}
 
-	if regScore < 0 && boldScore >= 0 {
-		regEntry = boldEntry
-		regScore = boldScore
-	}
-	if regScore < 0 {
+	if baseScore < 0 {
 		return "", 0, "", 0, false
 	}
 
 	if boldScore >= 0 {
-		return regEntry.path, regEntry.faceIdx, boldEntry.path, boldEntry.faceIdx, true
+		return baseEntry.path, baseEntry.faceIdx, boldEntry.path, boldEntry.faceIdx, true
 	}
-	return regEntry.path, regEntry.faceIdx, "", 0, true
+	return baseEntry.path, baseEntry.faceIdx, "", 0, true
 }
 
 func matchRegistryFontCandidates(query string) []string {

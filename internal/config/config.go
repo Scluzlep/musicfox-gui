@@ -57,11 +57,18 @@ type HotkeysConfig struct {
 type Config struct {
 	Quality           string        `json:"quality"`
 	Volume            float64       `json:"volume"`
-	PlayMode          string        `json:"play_mode"`        // list | single | shuffle
-	Theme             string        `json:"theme"`            // "system" (default) | "light" | "dark"
-	DisableHWAccel    bool          `json:"disable_hw_accel"` // false (default) | true
-	ProxyMode         string        `json:"proxy_mode"`       // "direct" (default) | "system"
-	UIFontFamily      string        `json:"ui_font_family"`
+	PlayMode          string        `json:"play_mode"`            // list | single | shuffle
+	Theme             string        `json:"theme"`                // "system" (default) | "light" | "dark"
+	AccentColor       string        `json:"accent_color"`         // "default" | "system" | "akari" | ... | "#RRGGBB"
+	DisableHWAccel    bool          `json:"disable_hw_accel"`     // false (default) | true
+	ProxyMode         string        `json:"proxy_mode"`           // "direct" (default) | "system"
+	UIFontFamily      string        `json:"ui_font_family"`       // "" (default: Barlow + Microsoft YaHei UI)
+	UIFontWeight      int           `json:"ui_font_weight"`       // 300 | 400 | 500 | 600 | 700
+	UIFontSize        int           `json:"ui_font_size"`         // 12..18 (default 14)
+	NPLyricFontFamily string        `json:"np_lyric_font_family"` // "" (default: Barlow + Microsoft YaHei UI)
+	NPLyricFontWeight int           `json:"np_lyric_font_weight"` // 300 | 400 | 500 | 600 | 700
+	NPLyricFontSize   float32       `json:"np_lyric_font_size"`   // 14..32 (default 20)
+	LyricsBackground  string        `json:"lyrics_background"`    // "off" | "gradient" | "blur" | "dynamic"
 	ShowClock         bool          `json:"show_clock"`
 	AudioDeviceID     string        `json:"audio_device_id"`
 	AudioEnhancements bool          `json:"audio_enhancements"`
@@ -177,9 +184,16 @@ func DefaultConfig() Config {
 		Volume:            0.8,
 		PlayMode:          "list",
 		Theme:             "system",
+		AccentColor:       "default",
 		DisableHWAccel:    false,
 		ProxyMode:         "direct",
 		UIFontFamily:      "",
+		UIFontWeight:      400,
+		UIFontSize:        14,
+		NPLyricFontFamily: "",
+		NPLyricFontWeight: 600,
+		NPLyricFontSize:   20,
+		LyricsBackground:  "blur",
 		ShowClock:         true,
 		AudioDeviceID:     "default",
 		AudioEnhancements: false,
@@ -235,10 +249,17 @@ func LoadConfig() Config {
 		cfg.PlayMode = "list"
 	}
 	cfg.Theme = NormalizeTheme(cfg.Theme)
+	cfg.AccentColor = NormalizeAccentColor(cfg.AccentColor)
 	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
 		cfg.ProxyMode = "direct"
 	}
 	cfg.UIFontFamily = strings.TrimSpace(cfg.UIFontFamily)
+	cfg.UIFontWeight = NormalizeUIFontWeight(cfg.UIFontWeight)
+	cfg.UIFontSize = NormalizeUIFontSize(cfg.UIFontSize)
+	cfg.NPLyricFontFamily = strings.TrimSpace(cfg.NPLyricFontFamily)
+	cfg.NPLyricFontWeight = NormalizeNPLyricFontWeight(cfg.NPLyricFontWeight)
+	cfg.NPLyricFontSize = NormalizeNPLyricFontSize(cfg.NPLyricFontSize)
+	cfg.LyricsBackground = NormalizeLyricsBackground(cfg.LyricsBackground)
 	cfg.AudioDeviceID = strings.TrimSpace(cfg.AudioDeviceID)
 	if cfg.AudioDeviceID == "" {
 		cfg.AudioDeviceID = "default"
@@ -274,6 +295,93 @@ func NormalizeTheme(t string) string {
 		return "dark"
 	default:
 		return "system"
+	}
+}
+
+// NormalizeAccentColor normalizes accent color IDs ("system", "album", "default", League Akari presets) or "#RRGGBB".
+func NormalizeAccentColor(s string) string {
+	v := strings.ToLower(strings.TrimSpace(s))
+	switch v {
+	case "", "default":
+		return "default"
+	case "system", "album", "akari", "graphite", "aurora", "sakura", "mint", "butter", "cyber":
+		return v
+	default:
+		if r, g, b, ok := parseHexRGBStrict(v); ok {
+			return fmt.Sprintf("#%02X%02X%02X", r, g, b)
+		}
+		return "default"
+	}
+}
+
+// NormalizeUIFontWeight snaps UI font weight to 300|400|500|600|700 (default 400).
+func NormalizeUIFontWeight(w int) int {
+	if w <= 0 {
+		return 400
+	}
+	switch {
+	case w <= 350:
+		return 300
+	case w <= 450:
+		return 400
+	case w <= 550:
+		return 500
+	case w <= 650:
+		return 600
+	default:
+		return 700
+	}
+}
+
+// NormalizeUIFontSize clamps global UI base font size to 12..18 (default 14).
+func NormalizeUIFontSize(sz int) int {
+	if sz <= 0 {
+		return 14
+	}
+	if sz < 12 {
+		return 12
+	}
+	if sz > 18 {
+		return 18
+	}
+	return sz
+}
+
+// NormalizeNPLyricFontWeight snaps NowPlaying lyric font weight to 300|400|500|600|700 (default 600).
+func NormalizeNPLyricFontWeight(w int) int {
+	if w <= 0 {
+		return 600
+	}
+	return NormalizeUIFontWeight(w)
+}
+
+// NormalizeNPLyricFontSize clamps NowPlaying lyric font size to 14..32 (default 20).
+func NormalizeNPLyricFontSize(sz float32) float32 {
+	if sz <= 0 {
+		return 20
+	}
+	if sz < 14 {
+		return 14
+	}
+	if sz > 32 {
+		return 32
+	}
+	return sz
+}
+
+// NormalizeLyricsBackground normalizes NowPlaying background mode: off | gradient | blur | dynamic.
+func NormalizeLyricsBackground(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "off":
+		return "off"
+	case "gradient":
+		return "gradient"
+	case "dynamic":
+		return "dynamic"
+	case "", "blur":
+		return "blur"
+	default:
+		return "blur"
 	}
 }
 

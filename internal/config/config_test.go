@@ -310,3 +310,67 @@ func TestNormalizeThemeAndDefaultSystem(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeV201AppearanceAndTypographyConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.AccentColor != "default" || def.UIFontWeight != 400 || def.UIFontSize != 14 {
+		t.Fatalf("unexpected UI defaults: %+v", def)
+	}
+	if def.NPLyricFontFamily != "" || def.NPLyricFontWeight != 600 || def.NPLyricFontSize != 20 || def.LyricsBackground != "blur" {
+		t.Fatalf("unexpected NP lyric defaults: %+v", def)
+	}
+
+	accentCases := map[string]string{
+		"":         "default",
+		"SYSTEM":   "system",
+		"ALBUM":    "album",
+		"Akari":    "akari",
+		"graphite": "graphite",
+		"Aurora":   "aurora",
+		"sakura":   "sakura",
+		"mint":     "mint",
+		"butter":   "butter",
+		"cyber":    "cyber",
+		"#3af":     "#33AAFF",
+		"ff4d6a":   "#FF4D6A",
+		"invalid":  "default",
+	}
+	for in, want := range accentCases {
+		if got := NormalizeAccentColor(in); got != want {
+			t.Fatalf("NormalizeAccentColor(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	if got := NormalizeUIFontWeight(0); got != 400 {
+		t.Fatalf("NormalizeUIFontWeight(0) = %d, want 400", got)
+	}
+	if got := NormalizeUIFontWeight(620); got != 600 {
+		t.Fatalf("NormalizeUIFontWeight(620) = %d, want 600", got)
+	}
+	if got := NormalizeUIFontSize(9); got != 12 {
+		t.Fatalf("NormalizeUIFontSize(9) = %d, want 12", got)
+	}
+	if got := NormalizeUIFontSize(30); got != 18 {
+		t.Fatalf("NormalizeUIFontSize(30) = %d, want 18", got)
+	}
+	if got := NormalizeNPLyricFontWeight(0); got != 600 {
+		t.Fatalf("NormalizeNPLyricFontWeight(0) = %d, want 600", got)
+	}
+	if got := NormalizeNPLyricFontSize(0); got != 20 {
+		t.Fatalf("NormalizeNPLyricFontSize(0) = %v, want 20", got)
+	}
+	if got := NormalizeNPLyricFontSize(99); got != 32 {
+		t.Fatalf("NormalizeNPLyricFontSize(99) = %v, want 32", got)
+	}
+	for in, want := range map[string]string{
+		"":         "blur",
+		"off":      "off",
+		"GRADIENT": "gradient",
+		"dynamic":  "dynamic",
+		"other":    "blur",
+	} {
+		if got := NormalizeLyricsBackground(in); got != want {
+			t.Fatalf("NormalizeLyricsBackground(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

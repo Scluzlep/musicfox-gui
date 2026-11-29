@@ -27,7 +27,7 @@ import (
 const (
 	AppUserModelID = "MusicFox"
 	AppDisplayName = "MusicFox"
-	appVersion     = "2.0.0"
+	appVersion     = "2.0.1"
 	appPublisher   = "Scluzlep"
 
 	uninstallRegPath = `Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicFox`
@@ -71,6 +71,96 @@ func DefaultInstallDir() string {
 		return filepath.Join(home, "AppData", "Local", "Programs", AppDisplayName)
 	}
 	return filepath.Join(".", AppDisplayName)
+}
+
+func readRegistryStringValue(root registry.Key, subKey, valueName string) string {
+	k, err := registry.OpenKey(root, subKey, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+	v, _, err := k.GetStringValue(valueName)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(v)
+}
+
+func existingInstallDir(raw string) string {
+	dir := strings.TrimSpace(strings.Trim(raw, `"`))
+	if dir == "" {
+		return ""
+	}
+	dir = filepath.Clean(dir)
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		return dir
+	}
+	return ""
+}
+
+func extractExePathFromCommand(raw, expectedExeName string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var exe string
+	if strings.HasPrefix(s, `"`) {
+		if end := strings.Index(s[1:], `"`); end >= 0 {
+			exe = s[1 : 1+end]
+		}
+	} else {
+		exe = s
+		if idx := strings.LastIndex(exe, ","); idx > 0 && strings.LastIndexAny(exe, `/\`) < idx {
+			exe = exe[:idx]
+		}
+		if idx := strings.Index(strings.ToLower(exe), ".exe"); idx >= 0 {
+			exe = exe[:idx+4]
+		}
+	}
+	exe = strings.TrimSpace(strings.Trim(exe, `"`))
+	if exe == "" || (expectedExeName != "" && !strings.EqualFold(filepath.Base(exe), expectedExeName)) {
+		return ""
+	}
+	return existingInstallDir(filepath.Dir(exe))
+}
+
+func detectPreviousInstallDir(readVal func(subKey, valueName string) string) string {
+	if readVal == nil {
+		return ""
+	}
+	if dir := existingInstallDir(readVal(uninstallRegPath, "InstallLocation")); dir != "" {
+		return dir
+	}
+	if dir := extractExePathFromCommand(readVal(uninstallRegPath, "DisplayIcon"), "MusicFox.exe"); dir != "" {
+		return dir
+	}
+	if dir := extractExePathFromCommand(readVal(aumidRegPath, "IconUri"), "MusicFox.exe"); dir != "" {
+		return dir
+	}
+	if dir := extractExePathFromCommand(readVal(uninstallRegPath, "UninstallString"), "Uninstall.exe"); dir != "" {
+		return dir
+	}
+	return ""
+}
+
+// DetectPreviousInstallDir returns the existing MusicFox install directory from the Windows registry, if still present.
+func DetectPreviousInstallDir() string {
+	for _, root := range []registry.Key{registry.CURRENT_USER, registry.LOCAL_MACHINE} {
+		if dir := detectPreviousInstallDir(func(subKey, valueName string) string {
+			return readRegistryStringValue(root, subKey, valueName)
+		}); dir != "" {
+			return dir
+		}
+	}
+	return ""
+}
+
+// PreferredInstallDir returns the previously detected install path or falls back to DefaultInstallDir.
+func PreferredInstallDir() string {
+	if prev := DetectPreviousInstallDir(); prev != "" {
+		return prev
+	}
+	return DefaultInstallDir()
 }
 
 func DefaultStartMenuDir() string {
@@ -197,7 +287,7 @@ func Uninstall(opts UninstallOptions) error {
 		if selfExe != "" && strings.EqualFold(filepath.Base(selfExe), "Uninstall.exe") {
 			installDir = filepath.Dir(selfExe)
 		} else {
-			installDir = DefaultInstallDir()
+			installDir = PreferredInstallDir()
 		}
 	}
 	absInstallDir, err := filepath.Abs(filepath.Clean(installDir))

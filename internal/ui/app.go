@@ -19,6 +19,7 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/f32"
+	"gioui.org/font"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -94,12 +95,20 @@ type frameView struct {
 	playlistTracks       []protocol.Track
 	playlistTrackLoading bool
 
-	selectedAlbum  *protocol.Album
-	albumTracks    []protocol.Track
-	albumLoading   bool
-	selectedArtist *protocol.Artist
-	artistTracks   []protocol.Track
-	artistLoading  bool
+	selectedAlbum       *protocol.Album
+	albumTracks         []protocol.Track
+	albumLoading        bool
+	selectedArtist      *protocol.Artist
+	artistTracks        []protocol.Track
+	artistAlbums        []protocol.Album
+	artistTab           int // 0=hot songs, 1=albums
+	artistLoading       bool
+	subAlbumsLoaded     bool
+	subAlbumsLoading    bool
+	subAlbums           []protocol.Album
+	subArtistsLoaded    bool
+	subArtistsLoading   bool
+	subArtists          []protocol.Artist
 
 	cloudLoaded  bool
 	cloudLoading bool
@@ -280,7 +289,7 @@ type App struct {
 	playlists        []protocol.Playlist
 	libList          widget.List
 	libFilter        int
-	libFilterClicks  [3]widget.Clickable
+	libFilterClicks  [5]widget.Clickable
 	btnLibLikedCard  widget.Clickable
 	btnLibLikedPlay  widget.Clickable
 	libQuickClicks   []widget.Clickable
@@ -289,6 +298,12 @@ type App struct {
 	libQuickTags     [6]byte
 	libCardClicks    []widget.Clickable
 	libDelClicks     []widget.Clickable
+	subAlbumsLoaded  bool
+	subAlbumsLoading bool
+	subAlbums        []protocol.Album
+	subArtistsLoaded bool
+	subArtistsLoading bool
+	subArtists       []protocol.Artist
 
 	// Detail views state
 	selectedPlaylist     *protocol.Playlist
@@ -297,8 +312,15 @@ type App struct {
 	selectedAlbum        *protocol.Album
 	albumTracks          []protocol.Track
 	albumLoading         bool
+	btnAlbumSub          widget.Clickable
+	btnAlbumArtist       widget.Clickable
 	selectedArtist       *protocol.Artist
 	artistTracks         []protocol.Track
+	artistAlbums         []protocol.Album
+	artistTab            int
+	artistTabClicks      [2]widget.Clickable
+	artistAlbumClicks    []widget.Clickable
+	btnArtistFollow      widget.Clickable
 	artistLoading        bool
 	detailList           widget.List
 	detailRowState       []trackRowWidgets
@@ -339,8 +361,7 @@ type App struct {
 	btnQueueScrim      widget.Clickable
 	btnQueueClear      widget.Clickable
 	btnQueueClose      widget.Clickable
-	btnQueueOrderShuf  widget.Clickable
-	btnQueueOrderOrig  widget.Clickable
+	btnQueueOrderMode  widget.Clickable
 	queueShowOrig      bool
 	lastQueueOpen      bool
 	lastQueueCenterKey string
@@ -515,30 +536,94 @@ type App struct {
 	btnMiniQueue   widget.Clickable
 	btnMiniExpand  widget.Clickable
 
-	btnNpCollapse   widget.Clickable
-	btnNpShowLyric  widget.Clickable
-	btnNpLock       widget.Clickable
-	btnNpQuality    widget.Clickable
-	btnNpQueue      widget.Clickable
-	btnNpClock      widget.Clickable
-	btnNpFullscreen widget.Clickable
-	btnNpArtist     widget.Clickable
-	btnNpHeart      widget.Clickable
-	btnNpMode       widget.Clickable
-	btnNpPrev       widget.Clickable
-	btnNpPlay       widget.Clickable
-	btnNpNext       widget.Clickable
+	btnNpCollapse      widget.Clickable
+	btnNpSource        widget.Clickable
+	btnNpShowLyric     widget.Clickable
+	btnNpLock          widget.Clickable
+	btnNpQuality       widget.Clickable
+	btnNpQueue         widget.Clickable
+	btnNpClock         widget.Clickable
+	btnNpFullscreen    widget.Clickable
+	btnNpArtist        widget.Clickable
+	btnNpArtistClicks  [4]widget.Clickable
+	btnNpAlbum         widget.Clickable
+	btnNpHeart         widget.Clickable
+	btnNpAddPl         widget.Clickable
+	btnNpMode          widget.Clickable
+	btnNpPrev          widget.Clickable
+	btnNpPlay          widget.Clickable
+	btnNpNext          widget.Clickable
+
+	// Typography & accent state
+	uiTypeface          font.Typeface
+	lyricTypeface       font.Typeface
+	lastFontSpec        string
+	sysAccent           color.NRGBA
+	sysAccentOK         bool
+	albumAccent         color.NRGBA
+	albumAccentCur      color.NRGBA
+	albumAccentOK       bool
+	lastAccentPollAt    time.Time
+	accentHexEditor     widget.Editor
+	lastSyncedAccentHex string
+	btnAccentHexApply   widget.Clickable
+	accentPresetClicks  [10]widget.Clickable
+
+	// Settings section jump & controls
+	settingsSectionY        [6]int
+	settingsAnchorClicks    [6]widget.Clickable
+	uiWeightClicks          [5]widget.Clickable
+	uiSizeClicks            [7]widget.Clickable
+	npLyricWeightClicks     [5]widget.Clickable
+	npLyricSizeClicks       [10]widget.Clickable
+	btnNpLyricSizeMinus     widget.Clickable
+	btnNpLyricSizePlus      widget.Clickable
+	btnNpLyricFontPicker    widget.Clickable
+	btnNpLyricFontDefault   widget.Clickable
+	npBgDropdownOpen        bool
+	npBgDropdownAnim        float32
+	btnNpBgToggle           widget.Clickable
+	btnNpBgScrim            widget.Clickable
+	npBgMenuClicks          [4]widget.Clickable
+	uiFontDropdownClicks    [4]widget.Clickable
+
+	// NowPlaying chrome, seek, and vertical volume popover state
+	npChromeAlpha     float32
+	npChromeLastMove  time.Time
+	npChromePtrTag    byte
+	npStartTime       time.Time
+	npSeekHoverTag    byte
+	npSeekHover       bool
+	npSeekDotAnim     float32
+	npVolHoverTag     byte
+	npVolPopupTag     byte
+	npVolSliderTag    byte
+	npVolHovered      bool
+	npVolPopupHovered bool
+	npVolOpen         bool
+	npVolHoverUntil   time.Time
+	npVolPopoverAnim  float32
+	npVolFloat        widget.Float
+	miniVolHoverTag   byte
+	miniVolHovered    bool
+	miniVolHoverUntil time.Time
+	miniTrackCtxTag   byte
 
 	lyricList           widget.List
 	lyricClicks         []widget.Clickable
+	lyricRowHeights     []int
 	lastLyricLine       int
 	lastLyricCount      int
 	manualScrollAt      time.Time
+	lyricScrollShowAt   time.Time
+	lyricScrollAlpha    float32
 	lyricScrollOffsetPx float32
 	lyricActiveFlash    float32
 
-	coverScale   float32
-	lastAnimTime time.Time
+	coverScale          float32
+	lastAnimTime        time.Time
+	lastNpClockRendered bool
+	lastNpCoverPx       int
 }
 
 func Run(client *protocol.Client) {
@@ -557,21 +642,36 @@ func Run(client *protocol.Client) {
 			preMuteVol = 0.5
 		}
 		sysDark := win32.IsSystemDarkMode()
+		sysR, sysG, sysB, sysOK := win32.SystemAccentColor()
 		initThemeMix := float32(0)
 		if resolveEffectiveDark(cfg.Theme, sysDark) {
 			initThemeMix = 1
 		}
+		th := NewTheme(cfg.UIFontFamily)
+		uiTF, lyricTF := UpdateThemeFonts(th, cfg.UIFontFamily, cfg.UIFontWeight, cfg.NPLyricFontFamily, cfg.NPLyricFontWeight)
 		a := &App{
 			win:                w,
-			th:                 NewTheme(cfg.UIFontFamily),
+			th:                 th,
+			uiTypeface:         uiTF,
+			lyricTypeface:      lyricTF,
+			lastFontSpec:       fontSpecKey(cfg.UIFontFamily, cfg.UIFontWeight, cfg.NPLyricFontFamily, cfg.NPLyricFontWeight),
+			sysAccent:          color.NRGBA{R: sysR, G: sysG, B: sysB, A: 255},
+			sysAccentOK:        sysOK,
 			icons:              NewIcons(),
 			client:             client,
 			bootDisableHWAccel: cfg.DisableHWAccel,
 			snap: protocol.PlayerSnapshot{
 				Theme:               cfg.Theme,
+				AccentColor:         cfg.AccentColor,
 				DisableHWAccel:      cfg.DisableHWAccel,
 				ProxyMode:           cfg.ProxyMode,
 				UIFontFamily:        cfg.UIFontFamily,
+				UIFontWeight:        cfg.UIFontWeight,
+				UIFontSize:          cfg.UIFontSize,
+				NPLyricFontFamily:   cfg.NPLyricFontFamily,
+				NPLyricFontWeight:   cfg.NPLyricFontWeight,
+				NPLyricFontSize:     cfg.NPLyricFontSize,
+				LyricsBackground:    cfg.LyricsBackground,
 				ShowClock:           cfg.ShowClock,
 				AudioDeviceID:       cfg.AudioDeviceID,
 				AudioEnhancements:   cfg.AudioEnhancements,
@@ -601,7 +701,8 @@ func Run(client *protocol.Client) {
 			navIdx:              0,
 			exploreCategory:     "全部",
 			searchType:          1,
-			coverScale:          0.93,
+			coverScale:          0.95,
+			npChromeAlpha:       1.0,
 			preFullscreenMode:   app.Windowed,
 			restoreW:            unit.Dp(1120),
 			restoreH:            unit.Dp(740),
@@ -647,6 +748,7 @@ func Run(client *protocol.Client) {
 		a.addPlList.List.Axis = layout.Vertical
 		a.lyricList.List.Axis = layout.Vertical
 		a.fontPickerList.List.Axis = layout.Vertical
+		a.accentHexEditor.SingleLine = true
 
 		a.covers = NewCoverManager(func() {
 			w.Invalidate()
@@ -664,14 +766,22 @@ func Run(client *protocol.Client) {
 					return
 				case <-ticker.C:
 					cur := win32.IsSystemDarkMode()
+					sr, sg, sb, sok := win32.SystemAccentColor()
+					newSysAc := color.NRGBA{R: sr, G: sg, B: sb, A: 255}
 					a.mu.Lock()
 					changed := cur != a.sysDark
 					if changed {
 						a.sysDark = cur
 					}
+					accentChanged := sok != a.sysAccentOK || (sok && a.sysAccent != newSysAc)
+					if accentChanged {
+						a.sysAccent = newSysAc
+						a.sysAccentOK = sok
+					}
 					isSysTheme := config.NormalizeTheme(a.snap.Theme) == "system"
+					isSysAccent := config.NormalizeAccentColor(a.snap.AccentColor) == "system"
 					a.mu.Unlock()
-					if changed && isSysTheme {
+					if (changed && isSysTheme) || (accentChanged && isSysAccent) {
 						w.Invalidate()
 					}
 				}
@@ -951,7 +1061,9 @@ func (a *App) snapshotView() frameView {
 		}
 		a.themeMixReady = true
 	}
-	pal := lerpPalette(lightPalette(), darkPalette(), a.themeMix)
+	lightPal := paletteForThemeWithAccent("light", a.snap.AccentColor, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+	darkPal := paletteForThemeWithAccent("dark", a.snap.AccentColor, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+	pal := lerpPalette(lightPal, darkPal, a.themeMix)
 	return frameView{
 		pal:                     pal,
 		snap:                    a.snap,
@@ -986,7 +1098,15 @@ func (a *App) snapshotView() frameView {
 		albumLoading:            a.albumLoading,
 		selectedArtist:          a.selectedArtist,
 		artistTracks:            a.artistTracks,
+		artistAlbums:            a.artistAlbums,
+		artistTab:               a.artistTab,
 		artistLoading:           a.artistLoading,
+		subAlbumsLoaded:         a.subAlbumsLoaded,
+		subAlbumsLoading:        a.subAlbumsLoading,
+		subAlbums:               a.subAlbums,
+		subArtistsLoaded:        a.subArtistsLoaded,
+		subArtistsLoading:       a.subArtistsLoading,
+		subArtists:              a.subArtists,
 		cloudLoaded:             a.cloudLoaded,
 		cloudLoading:            a.cloudLoading,
 		cloudTotal:              a.cloudTotal,
@@ -1029,6 +1149,17 @@ func (a *App) snapshotView() frameView {
 		ctxMenuAnim:             a.ctxMenuAnim,
 		modalAnim:               a.modalAnim,
 	}
+}
+
+func (a *App) isAnyEditorFocused(gtx layout.Context) bool {
+	return gtx.Focused(&a.searchEditor) ||
+		gtx.Focused(&a.cacheDirEditor) ||
+		gtx.Focused(&a.cacheMaxEditor) ||
+		gtx.Focused(&a.lyricColorEditor) ||
+		gtx.Focused(&a.accentHexEditor) ||
+		gtx.Focused(&a.fontSearchEditor) ||
+		gtx.Focused(&a.fontCustomEditor) ||
+		gtx.Focused(&a.createPlEditor)
 }
 
 func (a *App) handleGlobalKeys(gtx layout.Context) {
@@ -1080,6 +1211,9 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		key.Filter{Name: key.NameF11},
 		key.Filter{Name: key.NameF12},
 	}
+	if !a.isAnyEditorFocused(gtx) && !a.fontPickerVisible && !a.createPlVisible {
+		filters = append(filters, key.Filter{Name: key.NameSpace})
+	}
 	if a.currentEntry().kind == routeSettings && !a.showNowPlaying && !a.fontPickerVisible {
 		filters = append(filters,
 			key.Filter{Name: key.NamePageDown},
@@ -1096,6 +1230,12 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			continue
 		}
 		switch ke.Name {
+		case key.NameSpace:
+			if !a.isAnyEditorFocused(gtx) {
+				// Clear Clickable focus so Space toggles playback instead of re-clicking focused buttons.
+				gtx.Execute(key.FocusCmd{Tag: nil})
+				a.sendControl(protocol.ControlRequest{Action: "toggle"})
+			}
 		case key.NameEscape:
 			a.mu.Lock()
 			qrOpen := a.qrVisible
@@ -1313,6 +1453,10 @@ func gioNameToVK(name key.Name) (uint32, string) {
 	return 0, ""
 }
 
+func fontSpecKey(uiFam string, uiW int, npFam string, npW int) string {
+	return fmt.Sprintf("%s|%d|%s|%d", strings.TrimSpace(uiFam), config.NormalizeUIFontWeight(uiW), strings.TrimSpace(npFam), config.NormalizeNPLyricFontWeight(npW))
+}
+
 func (a *App) renderFrame(gtx layout.Context) {
 	a.mu.Lock()
 	pendingNav := a.pendingNav
@@ -1323,10 +1467,24 @@ func (a *App) renderFrame(gtx layout.Context) {
 	a.createPlDone = false
 	pendingUIFont := a.pendingUIFont
 	a.pendingUIFont = nil
+	uiFam := a.snap.UIFontFamily
+	uiW := a.snap.UIFontWeight
+	npFam := a.snap.NPLyricFontFamily
+	npW := a.snap.NPLyricFontWeight
+	themeName := a.snap.Theme
+	sysDark := a.sysDark
+	qrVisibleNow := a.qrVisible
+	curTrack := a.snap.Current
+	accentMode := config.NormalizeAccentColor(a.snap.AccentColor)
 	a.mu.Unlock()
 
 	if pendingUIFont != nil {
-		UpdateThemeFont(a.th, *pendingUIFont)
+		uiFam = *pendingUIFont
+	}
+	spec := fontSpecKey(uiFam, uiW, npFam, npW)
+	if pendingUIFont != nil || a.lastFontSpec != spec {
+		a.uiTypeface, a.lyricTypeface = UpdateThemeFonts(a.th, uiFam, uiW, npFam, npW)
+		a.lastFontSpec = spec
 	}
 	if createDone {
 		a.createPlVisible = false
@@ -1375,13 +1533,6 @@ func (a *App) renderFrame(gtx layout.Context) {
 		clear(a.widgetAnims)
 	}
 
-	a.mu.Lock()
-	themeName := a.snap.Theme
-	sysDark := a.sysDark
-	qrVisibleNow := a.qrVisible
-	curTrack := a.snap.Current
-	a.mu.Unlock()
-
 	wantDark := resolveEffectiveDark(themeName, sysDark)
 	targetMix := float32(0)
 	if wantDark {
@@ -1392,6 +1543,31 @@ func (a *App) renderFrame(gtx layout.Context) {
 		a.themeMixReady = true
 	}
 	animating := expApproach(&a.themeMix, targetMix, dt, 14.0, 0.003)
+
+	if accentMode == "album" && curTrack != nil && curTrack.PicURL != "" {
+		hero := a.covers.GetHero(curTrack.PicURL)
+		if hero.HasAccent {
+			if !a.albumAccentOK {
+				a.albumAccentCur = hero.Accent
+			}
+			a.albumAccent = hero.Accent
+			a.albumAccentOK = true
+		}
+	}
+	if a.albumAccentOK && a.albumAccentCur != a.albumAccent {
+		blend := float32(1 - math.Exp(-8.0*dt))
+		if blend < 0.08 {
+			blend = 0.08
+		}
+		nextCur := lerpNRGBA(a.albumAccentCur, a.albumAccent, blend)
+		if nextCur == a.albumAccentCur {
+			nextCur = a.albumAccent
+		}
+		a.albumAccentCur = nextCur
+		if a.albumAccentCur != a.albumAccent {
+			animating = true
+		}
+	}
 
 	if curTrack != nil {
 		if curTrack.ID == a.lastLikedID && !a.lastLikedVal && curTrack.Liked {
@@ -1416,16 +1592,21 @@ func (a *App) renderFrame(gtx layout.Context) {
 		qTarget = 1
 	}
 	animating = expApproach(&a.queueAnim, qTarget, dt, 16.0, 0.002) || animating
-	qmTarget := float32(0)
 	if a.qualityMenuOpen {
-		qmTarget = 1
+		animating = expApproach(&a.qualityMenuAnim, 1, dt, 28.0, 0.003) || animating
+	} else if a.qualityMenuAnim > 0 {
+		animating = stepAnim(&a.qualityMenuAnim, 0, dt, 0.09) || animating
 	}
-	animating = expApproach(&a.qualityMenuAnim, qmTarget, dt, 20.0, 0.003) || animating
-	ctxTarget := float32(0)
 	if a.ctxMenu != nil {
-		ctxTarget = 1
+		animating = expApproach(&a.ctxMenuAnim, 1, dt, 28.0, 0.003) || animating
+	} else if a.ctxMenuAnim > 0 {
+		animating = stepAnim(&a.ctxMenuAnim, 0, dt, 0.09) || animating
 	}
-	animating = expApproach(&a.ctxMenuAnim, ctxTarget, dt, 20.0, 0.003) || animating
+	if a.npBgDropdownOpen {
+		animating = expApproach(&a.npBgDropdownAnim, 1, dt, 28.0, 0.003) || animating
+	} else if a.npBgDropdownAnim > 0 {
+		animating = stepAnim(&a.npBgDropdownAnim, 0, dt, 0.08) || animating
+	}
 	modalTarget := float32(0)
 	if qrVisibleNow || a.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil {
 		modalTarget = 1
@@ -1605,6 +1786,8 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 		a.homeLoaded = false
 		a.likedLoaded = false
 		a.playlistsLoaded = false
+		a.subAlbumsLoaded = false
+		a.subArtistsLoaded = false
 		a.cloudLoaded = false
 		a.exploreLoadedCat = ""
 	}
@@ -1676,7 +1859,17 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 	if (a.Current == nil) != (b.Current == nil) {
 		return true
 	}
-	if a.Current != nil && *a.Current != *b.Current {
+	if a.Current != nil && !protocol.TrackEqual(*a.Current, *b.Current) {
+		return true
+	}
+	if a.AccentColor != b.AccentColor ||
+		a.UIFontWeight != b.UIFontWeight ||
+		a.UIFontSize != b.UIFontSize ||
+		a.NPLyricFontFamily != b.NPLyricFontFamily ||
+		a.NPLyricFontWeight != b.NPLyricFontWeight ||
+		a.NPLyricFontSize != b.NPLyricFontSize ||
+		a.LyricsBackground != b.LyricsBackground ||
+		!protocol.PlaySourceEqual(a.Source, b.Source) {
 		return true
 	}
 	if (a.User == nil) != (b.User == nil) {
@@ -1686,12 +1879,12 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		return true
 	}
 	for i := range a.Queue {
-		if a.Queue[i] != b.Queue[i] {
+		if !protocol.TrackEqual(a.Queue[i], b.Queue[i]) {
 			return true
 		}
 	}
 	for i := range a.OrigQueue {
-		if a.OrigQueue[i] != b.OrigQueue[i] {
+		if !protocol.TrackEqual(a.OrigQueue[i], b.OrigQueue[i]) {
 			return true
 		}
 	}
@@ -1951,15 +2144,124 @@ func cloneTracksWithLikedSet(src []protocol.Track, likedSet map[int64]bool) []pr
 	return cp
 }
 
+func (a *App) toggleMute() {
+	now := time.Now()
+	a.mu.Lock()
+	cur := a.snap.Volume
+	a.mu.Unlock()
+	if a.volDragging || now.Before(a.volHoldUntil) {
+		cur = float64(a.volFloat.Value)
+	}
+	var next float64
+	if cur > 0.005 {
+		a.preMuteVol = cur
+		next = 0
+	} else {
+		next = a.preMuteVol
+		if next <= 0.01 {
+			next = 0.5
+		}
+	}
+	a.volFloat.Value = float32(next)
+	a.volHoldUntil = now.Add(450 * time.Millisecond)
+	a.volLastSentAt = now
+	a.volLastSentVal = float32(next)
+	a.sendVolume(next)
+}
+
+func (a *App) adjustVolumeStep(delta float64) {
+	now := time.Now()
+	a.mu.Lock()
+	base := a.snap.Volume
+	a.mu.Unlock()
+	if a.volDragging || now.Before(a.volHoldUntil) {
+		base = float64(a.volFloat.Value)
+	}
+	next := math.Round((base+delta)*100) / 100
+	if next < 0 {
+		next = 0
+	} else if next > 1 {
+		next = 1
+	}
+	a.volFloat.Value = float32(next)
+	a.volHoldUntil = now.Add(450 * time.Millisecond)
+	a.volLastSentAt = now
+	a.volLastSentVal = float32(next)
+	a.sendVolume(next)
+}
+
+func (a *App) inferCurrentPlaySource() *protocol.PlaySource {
+	a.mu.Lock()
+	cur := a.currentEntry()
+	cat := a.exploreCategory
+	sq := a.searchQuery
+	pl := a.selectedPlaylist
+	al := a.selectedAlbum
+	ar := a.selectedArtist
+	a.mu.Unlock()
+
+	switch cur.kind {
+	case routePlaylist:
+		if cur.playlist != nil {
+			return &protocol.PlaySource{Kind: "playlist", ID: cur.playlist.ID, Name: cur.playlist.Name}
+		}
+		if pl != nil {
+			return &protocol.PlaySource{Kind: "playlist", ID: pl.ID, Name: pl.Name}
+		}
+	case routeAlbum:
+		if cur.album != nil {
+			return &protocol.PlaySource{Kind: "album", ID: cur.album.ID, Name: cur.album.Name}
+		}
+		if al != nil {
+			return &protocol.PlaySource{Kind: "album", ID: al.ID, Name: al.Name}
+		}
+	case routeArtist:
+		if cur.artist != nil {
+			return &protocol.PlaySource{Kind: "artist", ID: cur.artist.ID, Name: cur.artist.Name}
+		}
+		if ar != nil {
+			return &protocol.PlaySource{Kind: "artist", ID: ar.ID, Name: ar.Name}
+		}
+	case routeSearch:
+		q := cur.query
+		if q == "" {
+			q = sq
+		}
+		return &protocol.PlaySource{Kind: "search", Name: q}
+	case routeCloud:
+		return &protocol.PlaySource{Kind: "cloud", Name: "音乐云盘"}
+	case routeDaily:
+		return &protocol.PlaySource{Kind: "daily", Name: "每日推荐"}
+	case routeExplore:
+		if cat == "排行榜" {
+			return &protocol.PlaySource{Kind: "toplist", Name: "排行榜"}
+		}
+		return &protocol.PlaySource{Kind: "explore", Name: cat}
+	case routeLibrary:
+		return &protocol.PlaySource{Kind: "playlist", Name: "音乐库"}
+	}
+	return nil
+}
+
 func (a *App) playQueue(tracks []protocol.Track, idx int) {
+	a.playQueueWithSource(tracks, idx, a.inferCurrentPlaySource())
+}
+
+func (a *App) playQueueWithSource(tracks []protocol.Track, idx int, src *protocol.PlaySource) {
 	if len(tracks) == 0 {
 		return
 	}
 	cp := make([]protocol.Track, len(tracks))
 	copy(cp, tracks)
+	var srcCopy *protocol.PlaySource
+	if src != nil && strings.TrimSpace(src.Kind) != "" {
+		c := *src
+		srcCopy = &c
+	}
 	randomStart := idx < 0
 	a.mu.Lock()
 	a.queueCleared = false
+	a.snap.Source = srcCopy
 	mode := a.snap.PlayMode
 	if !randomStart && mode != "shuffle" {
 		a.snap.Queue = cp
@@ -1973,6 +2275,7 @@ func (a *App) playQueue(tracks []protocol.Track, idx int) {
 		Queue:       cp,
 		Index:       idx,
 		RandomStart: randomStart,
+		Source:      srcCopy,
 	})
 }
 
@@ -2314,7 +2617,7 @@ func (a *App) playPersonalFM(advance bool) {
 	if idx < len(fm) {
 		a.fmIndex = idx
 		a.mu.Unlock()
-		a.playQueue(fm, idx)
+		a.playQueueWithSource(fm, idx, &protocol.PlaySource{Kind: "fm", Name: "私人 FM"})
 		if idx >= len(fm)-1 {
 			a.fetchMoreFM(false)
 		}
@@ -2352,7 +2655,7 @@ func (a *App) fetchMoreFM(playFirst bool) {
 		}
 		a.mu.Unlock()
 		if playFirst && len(tracks) > 0 {
-			a.playQueue(tracks, 0)
+			a.playQueueWithSource(tracks, 0, &protocol.PlaySource{Kind: "fm", Name: "私人 FM"})
 		}
 		a.invalidate()
 	}()
@@ -2391,7 +2694,7 @@ func (a *App) loadDaily(playWhenReady bool) {
 		a.dailyLoading = false
 		a.mu.Unlock()
 		if playWhenReady && err == nil && len(tracks) > 0 {
-			a.playQueue(tracks, -1)
+			a.playQueueWithSource(tracks, -1, &protocol.PlaySource{Kind: "daily", Name: "每日推荐"})
 		}
 		a.invalidate()
 	}()
@@ -2580,6 +2883,8 @@ func (a *App) loadArtistDetail(ar protocol.Artist) {
 	a.selectedArtist = &cp
 	a.artistLoading = true
 	a.artistTracks = nil
+	a.artistAlbums = nil
+	a.artistTab = 0
 	a.mu.Unlock()
 
 	go func() {
@@ -2593,9 +2898,19 @@ func (a *App) loadArtistDetail(ar protocol.Artist) {
 		if a.selectedArtist != nil && a.selectedArtist.ID == ar.ID {
 			if err == nil {
 				if res.Artist.ID != 0 {
-					a.selectedArtist = &res.Artist
+					art := res.Artist
+					if !art.Followed && a.subArtistsLoaded {
+						for _, sa := range a.subArtists {
+							if sa.ID == art.ID {
+								art.Followed = true
+								break
+							}
+						}
+					}
+					a.selectedArtist = &art
 				}
 				a.artistTracks = res.Tracks
+				a.artistAlbums = res.Albums
 			}
 			a.artistLoading = false
 		}
@@ -2615,6 +2930,224 @@ func primaryArtistQuery(raw string) string {
 	return s
 }
 
+func (a *App) openArtistFromTrack(tr protocol.Track, idx int) {
+	if idx >= 0 && idx < len(tr.Artists) && tr.Artists[idx].ID > 0 {
+		ar := tr.Artists[idx]
+		a.openArtistDetail(protocol.Artist{ID: ar.ID, Name: ar.Name})
+		return
+	}
+	a.openArtistByName(tr.Artist)
+}
+
+func (a *App) openAlbumFromTrack(tr protocol.Track) {
+	if tr.AlbumID > 0 {
+		a.openAlbumDetail(protocol.Album{
+			ID:     tr.AlbumID,
+			Name:   tr.Album,
+			Artist: tr.Artist,
+			PicURL: tr.PicURL,
+		})
+		return
+	}
+	a.openAlbumByName(tr.Album)
+}
+
+func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
+	if src == nil || strings.TrimSpace(src.Kind) == "" {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(src.Kind)) {
+	case "playlist":
+		if src.ID > 0 {
+			a.openPlaylistDetail(protocol.Playlist{ID: src.ID, Name: src.Name})
+		} else {
+			a.navigateTo(navEntry{kind: routeLibrary})
+		}
+	case "album":
+		if src.ID > 0 {
+			a.openAlbumDetail(protocol.Album{ID: src.ID, Name: src.Name})
+		} else if src.Name != "" {
+			a.openAlbumByName(src.Name)
+		}
+	case "artist":
+		if src.ID > 0 {
+			a.openArtistDetail(protocol.Artist{ID: src.ID, Name: src.Name})
+		} else if src.Name != "" {
+			a.openArtistByName(src.Name)
+		}
+	case "search":
+		if src.Name != "" {
+			a.runSearchWithQuery(src.Name, 1)
+		} else {
+			a.navigateTo(navEntry{kind: routeSearch})
+		}
+	case "cloud":
+		a.navigateTo(navEntry{kind: routeCloud})
+	case "daily":
+		a.navigateTo(navEntry{kind: routeDaily})
+	case "toplist":
+		a.exploreCategory = "排行榜"
+		a.navigateTo(navEntry{kind: routeExplore})
+	case "explore":
+		if src.Name != "" {
+			a.exploreCategory = src.Name
+		}
+		a.navigateTo(navEntry{kind: routeExplore})
+	case "fm":
+		a.navigateTo(navEntry{kind: routeHome})
+	}
+}
+
+func (a *App) ensureSubAlbumsLoaded() {
+	a.mu.Lock()
+	skip := a.subAlbumsLoaded || a.subAlbumsLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadSubAlbums(false)
+}
+
+func (a *App) loadSubAlbums(force bool) {
+	a.mu.Lock()
+	if a.subAlbumsLoading && !force {
+		a.mu.Unlock()
+		return
+	}
+	a.subAlbumsLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		albs, err := a.client.SubscribedAlbums(ctx)
+		a.mu.Lock()
+		if err == nil {
+			a.subAlbums = albs
+			a.subAlbumsLoaded = true
+		} else {
+			a.asyncErr = "获取收藏专辑失败: " + err.Error()
+		}
+		a.subAlbumsLoading = false
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) toggleAlbumSub(al protocol.Album) {
+	if al.ID <= 0 {
+		return
+	}
+	next := !al.Subscribed
+	a.mu.Lock()
+	if a.selectedAlbum != nil && a.selectedAlbum.ID == al.ID {
+		cp := *a.selectedAlbum
+		cp.Subscribed = next
+		a.selectedAlbum = &cp
+	}
+	a.subAlbumsLoaded = false
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.SubAlbum(ctx, al.ID, next); err != nil {
+			a.setError("专辑收藏操作失败: " + err.Error())
+			a.mu.Lock()
+			if a.selectedAlbum != nil && a.selectedAlbum.ID == al.ID {
+				cp := *a.selectedAlbum
+				cp.Subscribed = !next
+				a.selectedAlbum = &cp
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.loadSubAlbums(true)
+	}()
+}
+
+func (a *App) ensureSubArtistsLoaded() {
+	a.mu.Lock()
+	skip := a.subArtistsLoaded || a.subArtistsLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadSubArtists(false)
+}
+
+func (a *App) loadSubArtists(force bool) {
+	a.mu.Lock()
+	if a.subArtistsLoading && !force {
+		a.mu.Unlock()
+		return
+	}
+	a.subArtistsLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		arts, err := a.client.SubscribedArtists(ctx)
+		a.mu.Lock()
+		if err == nil {
+			a.subArtists = arts
+			a.subArtistsLoaded = true
+			if a.selectedArtist != nil {
+				for _, sa := range arts {
+					if sa.ID == a.selectedArtist.ID {
+						cp := *a.selectedArtist
+						cp.Followed = true
+						a.selectedArtist = &cp
+						break
+					}
+				}
+			}
+		} else {
+			a.asyncErr = "获取关注歌手失败: " + err.Error()
+		}
+		a.subArtistsLoading = false
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) toggleArtistFollow(ar protocol.Artist) {
+	if ar.ID <= 0 {
+		return
+	}
+	next := !ar.Followed
+	a.mu.Lock()
+	if a.selectedArtist != nil && a.selectedArtist.ID == ar.ID {
+		cp := *a.selectedArtist
+		cp.Followed = next
+		a.selectedArtist = &cp
+	}
+	a.subArtistsLoaded = false
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.SubArtist(ctx, ar.ID, next); err != nil {
+			a.setError("关注操作失败: " + err.Error())
+			a.mu.Lock()
+			if a.selectedArtist != nil && a.selectedArtist.ID == ar.ID {
+				cp := *a.selectedArtist
+				cp.Followed = !next
+				a.selectedArtist = &cp
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.loadSubArtists(true)
+	}()
+}
+
 func (a *App) openArtistByName(name string) {
 	q := primaryArtistQuery(name)
 	if q == "" {
@@ -2632,14 +3165,10 @@ func (a *App) openArtistByName(name string) {
 					break
 				}
 			}
-			a.loadArtistDetail(chosen)
-			a.mu.Lock()
-			a.invalidate()
-			a.mu.Unlock()
 			a.navigateToFromBG(navEntry{kind: routeArtist, artist: &chosen})
 			return
 		}
-		a.runSearchWithQuery(q, 100)
+		a.navigateToFromBG(navEntry{kind: routeSearch, query: q, searchTy: 100})
 	}()
 }
 
@@ -2660,21 +3189,19 @@ func (a *App) openAlbumByName(name string) {
 					break
 				}
 			}
-			a.loadAlbumDetail(chosen)
 			a.navigateToFromBG(navEntry{kind: routeAlbum, album: &chosen})
 			return
 		}
-		a.runSearchWithQuery(q, 10)
+		a.navigateToFromBG(navEntry{kind: routeSearch, query: q, searchTy: 10})
 	}()
 }
 
-// navigateToFromBG safely pushes a navigation entry by posting back to UI?
-// Wait: navHistory is UI-only! Let's make navHistory guarded or only call navigateTo from UI thread,
-// OR guard navHistory with a.mu! Guarding navHistory/navIdx/showNowPlaying/queueOpen or keeping
-// openArtistByName synchronously pushing a loading placeholder before launching the goroutine is even cleaner!
 func (a *App) navigateToFromBG(entry navEntry) {
-	// Replaced by synchronous UI-thread navigation below; kept unused? Let's remove the race by
-	// having openArtistByName/openAlbumByName run search and update only a.mu fields, or open Search!
+	cp := entry
+	a.mu.Lock()
+	a.pendingNav = &cp
+	a.mu.Unlock()
+	a.invalidate()
 }
 
 func (a *App) ensureCloudLoaded() {

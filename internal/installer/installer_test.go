@@ -386,3 +386,43 @@ func TestInstallAcceptsMinimalEmptyZip(t *testing.T) {
 		t.Fatalf("expected cache dir, err=%v", err)
 	}
 }
+
+func TestDetectPreviousInstallDir(t *testing.T) {
+	dirA := filepath.Join(t.TempDir(), "MusicFox-Custom")
+	if err := os.MkdirAll(dirA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirB := filepath.Join(t.TempDir(), "MusicFox-Icon")
+	if err := os.MkdirAll(dirB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dirC := filepath.Join(t.TempDir(), "MusicFox-Uninst")
+	if err := os.MkdirAll(dirC, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	makeReader := func(m map[string]string) func(subKey, val string) string {
+		return func(subKey, val string) string {
+			return m[subKey+"|"+val]
+		}
+	}
+
+	if got := detectPreviousInstallDir(makeReader(map[string]string{
+		uninstallRegPath + "|InstallLocation": dirA,
+	})); got != filepath.Clean(dirA) {
+		t.Fatalf("InstallLocation got %q, want %q", got, dirA)
+	}
+
+	if got := detectPreviousInstallDir(makeReader(map[string]string{
+		uninstallRegPath + "|InstallLocation": filepath.Join(t.TempDir(), "missing-dir"),
+		uninstallRegPath + "|DisplayIcon":     filepath.Join(dirB, "MusicFox.exe") + ",0",
+	})); got != filepath.Clean(dirB) {
+		t.Fatalf("DisplayIcon got %q, want %q", got, dirB)
+	}
+
+	if got := detectPreviousInstallDir(makeReader(map[string]string{
+		uninstallRegPath + "|UninstallString": `"` + filepath.Join(dirC, "Uninstall.exe") + `" --uninstall`,
+	})); got != filepath.Clean(dirC) {
+		t.Fatalf("UninstallString got %q, want %q", got, dirC)
+	}
+}

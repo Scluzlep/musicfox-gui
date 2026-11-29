@@ -106,3 +106,45 @@ func TestQualityCascadeAndPlayableFormat(t *testing.T) {
 		t.Fatalf("expected .mp3 URL to be playable, got (%q, %v)", ext, ok)
 	}
 }
+
+func TestRawTrackAlbumArtistIDMapping(t *testing.T) {
+	var rt rawTrack
+	rt.ID = 1001
+	rt.Name = "Track A"
+	rt.Ar = []struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}{{ID: 21, Name: "Artist One"}, {ID: 22, Name: "Artist Two"}}
+	rt.Al.ID = 301
+	rt.Al.Name = "Album One"
+	rt.Al.PicURL = "http://p1.music.126.net/a.jpg"
+
+	tr := rt.toDTO(func(id int64) bool { return id == 1001 })
+	if tr.AlbumID != 301 || tr.Album != "Album One" || !tr.Liked {
+		t.Fatalf("unexpected track mapping: %+v", tr)
+	}
+	if len(tr.Artists) != 2 || tr.Artists[0].ID != 21 || tr.Artists[1].Name != "Artist Two" {
+		t.Fatalf("unexpected Artists slice: %+v", tr.Artists)
+	}
+
+	var ra rawAlbum
+	ra.ID = 301
+	ra.Name = "Album One"
+	ra.Description = "  desc  "
+	ra.Artist.ID = 21
+	ra.Artist.Name = "Artist One"
+	alb := ra.toDTO()
+	if alb.ArtistID != 21 || alb.Description != "desc" {
+		t.Fatalf("unexpected album mapping: %+v", alb)
+	}
+
+	var rar rawArtist
+	rar.ID = 21
+	rar.Name = "Artist One"
+	rar.BriefDesc = "bio"
+	rar.Followed = true
+	art := rar.toDTO()
+	if !art.Followed || art.BriefDesc != "bio" {
+		t.Fatalf("unexpected artist mapping: %+v", art)
+	}
+}

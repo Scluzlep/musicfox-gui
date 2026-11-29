@@ -40,6 +40,7 @@ type coreService struct {
 	user       *protocol.UserProfile
 	qm         playbackQueue
 	current    *protocol.Track
+	playSource *protocol.PlaySource
 	lyrics     []protocol.LyricLine
 	lyricsVer  uint64
 	statusNote string
@@ -62,9 +63,10 @@ type coreService struct {
 }
 
 type persistedQueue struct {
-	Queue     []protocol.Track `json:"queue"`
-	OrigQueue []protocol.Track `json:"orig_queue,omitempty"`
-	Index     int              `json:"index"`
+	Queue     []protocol.Track     `json:"queue"`
+	OrigQueue []protocol.Track     `json:"orig_queue,omitempty"`
+	Index     int                  `json:"index"`
+	Source    *protocol.PlaySource `json:"source,omitempty"`
 }
 
 func main() {
@@ -151,20 +153,6 @@ func main() {
 		svc.syncSMTCTrack(svc.current)
 	}
 
-	if ncm.HasLoginCookie() {
-		if prof, err := ncm.AccountInfo(); err == nil {
-			svc.user = prof
-			go func(uid int64) {
-				if err := svc.ncm.RefreshLikes(uid); err == nil {
-					svc.mu.Lock()
-					svc.likeVer++
-					svc.mu.Unlock()
-				}
-				svc.refreshQueueLikeFlags()
-			}(prof.UserID)
-		}
-	}
-
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		os.Exit(1)
@@ -216,6 +204,23 @@ func main() {
 		_ = svc.server.Serve(ln)
 	}()
 	go svc.tickerLoop()
+
+	if ncm.HasLoginCookie() {
+		go func() {
+			if prof, err := svc.ncm.AccountInfo(); err == nil && prof != nil {
+				svc.mu.Lock()
+				svc.user = prof
+				svc.mu.Unlock()
+				svc.broadcastSnapshot()
+				if err := svc.ncm.RefreshLikes(prof.UserID); err == nil {
+					svc.mu.Lock()
+					svc.likeVer++
+					svc.mu.Unlock()
+				}
+				svc.refreshQueueLikeFlags()
+			}
+		}()
+	}
 
 	<-svc.quitCh
 	svc.cleanup()
@@ -269,9 +274,18 @@ func (s *coreService) loadSavedQueue() {
 		return
 	}
 	s.qm.LoadPersisted(saved.OrigQueue, saved.Queue, saved.Index, s.cfg.PlayMode)
+	s.playSource = clonePlaySource(saved.Source)
 	if cur, _ := s.qm.Current(s.cfg.PlayMode); cur != nil {
 		s.current = cur
 	}
+}
+
+func clonePlaySource(src *protocol.PlaySource) *protocol.PlaySource {
+	if src == nil || strings.TrimSpace(src.Kind) == "" {
+		return nil
+	}
+	cp := *src
+	return &cp
 }
 
 func (s *coreService) saveQueueAsync() {
@@ -279,6 +293,7 @@ func (s *coreService) saveQueueAsync() {
 	act := cloneTracks(s.qm.Active(s.cfg.PlayMode))
 	orig := cloneTracks(s.qm.Orig())
 	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
+	src := clonePlaySource(s.playSource)
 	s.mu.RUnlock()
 
 	go func() {
@@ -290,6 +305,7 @@ func (s *coreService) saveQueueAsync() {
 			Queue:     act,
 			OrigQueue: orig,
 			Index:     idx,
+			Source:    src,
 		})
 	}()
 }
@@ -543,9 +559,17 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		TripleClick:         s.cfg.Lyric.TripleClickControl,
 		OffsetMs:            s.cfg.Lyric.OffsetMs,
 		Theme:               s.cfg.Theme,
+		AccentColor:         s.cfg.AccentColor,
 		DisableHWAccel:      s.cfg.DisableHWAccel,
 		ProxyMode:           s.cfg.ProxyMode,
 		UIFontFamily:        s.cfg.UIFontFamily,
+		UIFontWeight:        s.cfg.UIFontWeight,
+		UIFontSize:          s.cfg.UIFontSize,
+		NPLyricFontFamily:   s.cfg.NPLyricFontFamily,
+		NPLyricFontWeight:   s.cfg.NPLyricFontWeight,
+		NPLyricFontSize:     s.cfg.NPLyricFontSize,
+		LyricsBackground:    s.cfg.LyricsBackground,
+		Source:              clonePlaySource(s.playSource),
 		ShowClock:           s.cfg.ShowClock,
 		AudioDeviceID:       s.cfg.AudioDeviceID,
 		AudioEnhancements:   s.cfg.AudioEnhancements,
@@ -743,6 +767,10 @@ func (s *coreService) toggleLikeCurrent() error {
 func (s *coreService) toggleLyricEnabled() {
 	s.mu.Lock()
 	s.cfg.Lyric.Enabled = !s.cfg.Lyric.Enabled
+	if s.cfg.Lyric.Enabled {
+		// Turning lyrics ON always starts unlocked to prevent accidental passthrough confusion.
+		s.cfg.Lyric.Locked = false
+	}
 	cfg := s.cfg
 	s.mu.Unlock()
 	_ = config.SaveConfig(cfg)
@@ -811,6 +839,7 @@ func (s *coreService) openUI() {
 		return
 	}
 	uiPath := filepath.Join(filepath.Dir(exe), "musicfox-ui.exe")
+	win32.AllowForeground()
 	proc, err := win32.StartDetached(uiPath)
 	if err != nil {
 		return
@@ -1117,6 +1146,94 @@ func (s *coreService) routes() http.Handler {
 		writeJSON(w, http.StatusOK, res)
 	}))
 
+	mux.HandleFunc("/api/artist/albums", auth(func(w http.ResponseWriter, r *http.Request) {
+		id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || id <= 0 {
+			http.Error(w, "invalid artist id", http.StatusBadRequest)
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		if limit <= 0 || limit > 100 {
+			limit = 50
+		}
+		if offset < 0 {
+			offset = 0
+		}
+		res, err := s.ncm.ArtistAlbums(id, limit, offset)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/album/sublist", auth(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		u := s.user
+		s.mu.RUnlock()
+		if (u == nil || u.UserID == 0) && !s.ncm.HasLoginCookie() {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		}
+		res, err := s.ncm.SubscribedAlbums(100, 0)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/album/sub", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.SubRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.SubAlbum(req.ID, req.Subscribe); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/artist/sublist", auth(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		u := s.user
+		s.mu.RUnlock()
+		if (u == nil || u.UserID == 0) && !s.ncm.HasLoginCookie() {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		}
+		res, err := s.ncm.SubscribedArtists(100, 0)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/artist/sub", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.SubRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.SubArtist(req.ID, req.Subscribe); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
 	mux.HandleFunc("/api/playlist/create", auth(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -1212,6 +1329,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	case "play_queue":
 		if len(req.Queue) > 0 {
 			s.mu.Lock()
+			s.playSource = clonePlaySource(req.Source)
 			startIdx := s.qm.Set(req.Queue, req.Index, req.RandomStart || req.Index < 0, s.cfg.PlayMode)
 			s.mu.Unlock()
 			if startIdx >= 0 {
@@ -1264,7 +1382,11 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	case "lyric_enabled":
 		if req.Enabled != nil {
 			s.mu.Lock()
+			wasEnabled := s.cfg.Lyric.Enabled
 			s.cfg.Lyric.Enabled = *req.Enabled
+			if *req.Enabled && !wasEnabled {
+				s.cfg.Lyric.Locked = false
+			}
 			cfg := s.cfg
 			s.mu.Unlock()
 			_ = config.SaveConfig(cfg)
@@ -1378,12 +1500,67 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		netease.ApplyProxyMode(mode)
 		s.player.SetProxyMode(mode)
 		s.broadcastSnapshot()
+	case "set_accent_color":
+		if req.AccentColor != nil {
+			s.mu.Lock()
+			s.cfg.AccentColor = config.NormalizeAccentColor(*req.AccentColor)
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
 	case "set_ui_font":
 		if req.UIFontFamily != nil {
 			s.mu.Lock()
 			s.cfg.UIFontFamily = strings.TrimSpace(*req.UIFontFamily)
 			cfg := s.cfg
 			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_ui_typography":
+		changed := false
+		s.mu.Lock()
+		if req.UIFontFamily != nil {
+			s.cfg.UIFontFamily = strings.TrimSpace(*req.UIFontFamily)
+			changed = true
+		}
+		if req.UIFontWeight != nil {
+			s.cfg.UIFontWeight = config.NormalizeUIFontWeight(*req.UIFontWeight)
+			changed = true
+		}
+		if req.UIFontSize != nil {
+			s.cfg.UIFontSize = config.NormalizeUIFontSize(*req.UIFontSize)
+			changed = true
+		}
+		cfg := s.cfg
+		s.mu.Unlock()
+		if changed {
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_np_lyric_style":
+		changed := false
+		s.mu.Lock()
+		if req.NPLyricFontFamily != nil {
+			s.cfg.NPLyricFontFamily = strings.TrimSpace(*req.NPLyricFontFamily)
+			changed = true
+		}
+		if req.NPLyricFontWeight != nil {
+			s.cfg.NPLyricFontWeight = config.NormalizeNPLyricFontWeight(*req.NPLyricFontWeight)
+			changed = true
+		}
+		if req.NPLyricFontSize != nil {
+			s.cfg.NPLyricFontSize = config.NormalizeNPLyricFontSize(*req.NPLyricFontSize)
+			changed = true
+		}
+		if req.LyricsBackground != nil {
+			s.cfg.LyricsBackground = config.NormalizeLyricsBackground(*req.LyricsBackground)
+			changed = true
+		}
+		cfg := s.cfg
+		s.mu.Unlock()
+		if changed {
 			_ = config.SaveConfig(cfg)
 			s.broadcastSnapshot()
 		}
@@ -1605,6 +1782,7 @@ func (s *coreService) clearQueue() {
 	s.mu.Lock()
 	s.qm.Clear()
 	s.current = nil
+	s.playSource = nil
 	s.lyrics = nil
 	s.lyricsVer++
 	s.statusNote = ""

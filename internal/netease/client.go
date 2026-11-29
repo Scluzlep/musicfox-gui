@@ -950,6 +950,11 @@ func (c *Client) AlbumDetail(albumID int64) (protocol.AlbumDetailResponse, error
 		return protocol.AlbumDetailResponse{}, err
 	}
 	alb := payload.Album.toDTO()
+	if c.HasLoginCookie() {
+		if sub, err := c.AlbumDynamic(albumID); err == nil {
+			alb.Subscribed = sub
+		}
+	}
 	tracks := c.convertTracks(payload.Songs, false)
 	for i := range tracks {
 		if tracks[i].PicURL == "" {
@@ -958,6 +963,9 @@ func (c *Client) AlbumDetail(albumID int64) (protocol.AlbumDetailResponse, error
 		if tracks[i].Album == "" {
 			tracks[i].Album = alb.Name
 		}
+		if tracks[i].AlbumID == 0 {
+			tracks[i].AlbumID = alb.ID
+		}
 	}
 	return protocol.AlbumDetailResponse{
 		Album:  alb,
@@ -965,14 +973,99 @@ func (c *Client) AlbumDetail(albumID int64) (protocol.AlbumDetailResponse, error
 	}, nil
 }
 
+func (c *Client) AlbumDynamic(albumID int64) (bool, error) {
+	if albumID <= 0 {
+		return false, fmt.Errorf("invalid album id %d", albumID)
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/album/detail/dynamic", map[string]any{
+		"id": albumID,
+	})
+	if err != nil {
+		return false, err
+	}
+	if code != 200 {
+		return false, apiError("album dynamic failed", code, body)
+	}
+	var payload struct {
+		IsSub bool `json:"isSub"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false, err
+	}
+	return payload.IsSub, nil
+}
+
+func (c *Client) SubscribedAlbums(limit, offset int) ([]protocol.Album, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/album/sublist", map[string]any{
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, apiError("subscribed albums failed", code, body)
+	}
+	var payload struct {
+		Data []rawAlbum `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Album, 0, len(payload.Data))
+	for _, a := range payload.Data {
+		dto := a.toDTO()
+		dto.Subscribed = true
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+func (c *Client) SubAlbum(albumID int64, subscribe bool) error {
+	if albumID <= 0 {
+		return fmt.Errorf("invalid album id %d", albumID)
+	}
+	action := "unsub"
+	if subscribe {
+		action = "sub"
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/album/"+action, map[string]any{
+		"id": albumID,
+	})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("album sub failed", code, body)
+	}
+	return nil
+}
+
 func (c *Client) ArtistDetail(artistID int64) (protocol.ArtistDetailResponse, error) {
 	if artistID <= 0 {
 		return protocol.ArtistDetailResponse{}, fmt.Errorf("invalid artist id %d", artistID)
 	}
+	var albums []protocol.Album
+	albDone := make(chan struct{})
+	go func() {
+		defer close(albDone)
+		if res, err := c.ArtistAlbums(artistID, 50, 0); err == nil {
+			albums = res
+		}
+	}()
+
 	api := fmt.Sprintf("https://music.163.com/weapi/v1/artist/%d", artistID)
 	code, body, err := c.callWeapi(api, map[string]any{
 		"id": artistID,
 	})
+	<-albDone
 	if err != nil {
 		return protocol.ArtistDetailResponse{}, err
 	}
@@ -989,7 +1082,97 @@ func (c *Client) ArtistDetail(artistID int64) (protocol.ArtistDetailResponse, er
 	return protocol.ArtistDetailResponse{
 		Artist: payload.Artist.toDTO(),
 		Tracks: c.convertTracks(payload.HotSongs, false),
+		Albums: albums,
 	}, nil
+}
+
+func (c *Client) ArtistAlbums(artistID int64, limit, offset int) ([]protocol.Album, error) {
+	if artistID <= 0 {
+		return nil, fmt.Errorf("invalid artist id %d", artistID)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	api := fmt.Sprintf("https://music.163.com/weapi/artist/albums/%d", artistID)
+	code, body, err := c.callWeapi(api, map[string]any{
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, apiError("artist albums failed", code, body)
+	}
+	var payload struct {
+		HotAlbums []rawAlbum `json:"hotAlbums"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Album, 0, len(payload.HotAlbums))
+	for _, a := range payload.HotAlbums {
+		out = append(out, a.toDTO())
+	}
+	return out, nil
+}
+
+func (c *Client) SubscribedArtists(limit, offset int) ([]protocol.Artist, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/artist/sublist", map[string]any{
+		"limit":  limit,
+		"offset": offset,
+		"total":  true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, apiError("subscribed artists failed", code, body)
+	}
+	var payload struct {
+		Data []rawArtist `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Artist, 0, len(payload.Data))
+	for _, a := range payload.Data {
+		dto := a.toDTO()
+		dto.Followed = true
+		out = append(out, dto)
+	}
+	return out, nil
+}
+
+func (c *Client) SubArtist(artistID int64, follow bool) error {
+	if artistID <= 0 {
+		return fmt.Errorf("invalid artist id %d", artistID)
+	}
+	action := "unsub"
+	if follow {
+		action = "sub"
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/artist/"+action, map[string]any{
+		"artistId":  artistID,
+		"artistIds": fmt.Sprintf("[%d]", artistID),
+	})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("artist sub failed", code, body)
+	}
+	return nil
 }
 
 func buildQualityCascade(preferred string) []string {
@@ -1209,31 +1392,43 @@ type rawAlbum struct {
 	PicURL      string `json:"picUrl"`
 	Size        int    `json:"size"`
 	PublishTime int64  `json:"publishTime"`
+	Description string `json:"description"`
 	Artist      struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"artist"`
 	Artists []struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"artists"`
 }
 
 func (a rawAlbum) toDTO() protocol.Album {
 	names := make([]string, 0, len(a.Artists))
+	var artistID int64
 	for _, ar := range a.Artists {
 		if ar.Name != "" {
 			names = append(names, ar.Name)
+		}
+		if artistID == 0 && ar.ID > 0 {
+			artistID = ar.ID
 		}
 	}
 	if len(names) == 0 && a.Artist.Name != "" {
 		names = append(names, a.Artist.Name)
 	}
+	if artistID == 0 && a.Artist.ID > 0 {
+		artistID = a.Artist.ID
+	}
 	return protocol.Album{
-		ID:        a.ID,
-		Name:      a.Name,
-		Artist:    strings.Join(names, " / "),
-		PicURL:    normalizeHTTPS(a.PicURL),
-		Size:      a.Size,
-		PublishMs: a.PublishTime,
+		ID:          a.ID,
+		Name:        a.Name,
+		Artist:      strings.Join(names, " / "),
+		ArtistID:    artistID,
+		PicURL:      normalizeHTTPS(a.PicURL),
+		Size:        a.Size,
+		PublishMs:   a.PublishTime,
+		Description: strings.TrimSpace(a.Description),
 	}
 }
 
@@ -1244,6 +1439,8 @@ type rawArtist struct {
 	Img1v1URL string `json:"img1v1Url"`
 	AlbumSize int    `json:"albumSize"`
 	MusicSize int    `json:"musicSize"`
+	BriefDesc string `json:"briefDesc"`
+	Followed  bool   `json:"followed"`
 }
 
 func (a rawArtist) toDTO() protocol.Artist {
@@ -1257,6 +1454,8 @@ func (a rawArtist) toDTO() protocol.Artist {
 		PicURL:    normalizeHTTPS(pic),
 		AlbumSize: a.AlbumSize,
 		MusicSize: a.MusicSize,
+		BriefDesc: strings.TrimSpace(a.BriefDesc),
+		Followed:  a.Followed,
 	}
 }
 
@@ -1265,18 +1464,22 @@ type rawTrack struct {
 	Name string `json:"name"`
 	Dt   int64  `json:"dt"`
 	Ar   []struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"ar"`
 	Al struct {
+		ID     int64  `json:"id"`
 		Name   string `json:"name"`
 		PicURL string `json:"picUrl"`
 	} `json:"al"`
 	// Alternate search/FM field names if API returns older shape
 	Duration int64 `json:"duration"`
 	Artists  []struct {
+		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"artists"`
 	Album struct {
+		ID     int64  `json:"id"`
 		Name   string `json:"name"`
 		PicURL string `json:"picUrl"`
 	} `json:"album"`
@@ -1284,15 +1487,18 @@ type rawTrack struct {
 
 func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
 	artists := make([]string, 0, len(t.Ar)+len(t.Artists))
+	briefs := make([]protocol.ArtistBrief, 0, len(t.Ar)+len(t.Artists))
 	for _, a := range t.Ar {
 		if a.Name != "" {
 			artists = append(artists, a.Name)
+			briefs = append(briefs, protocol.ArtistBrief{ID: a.ID, Name: a.Name})
 		}
 	}
 	if len(artists) == 0 {
 		for _, a := range t.Artists {
 			if a.Name != "" {
 				artists = append(artists, a.Name)
+				briefs = append(briefs, protocol.ArtistBrief{ID: a.ID, Name: a.Name})
 			}
 		}
 	}
@@ -1303,6 +1509,10 @@ func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
 	alb := t.Al.Name
 	if alb == "" {
 		alb = t.Album.Name
+	}
+	albID := t.Al.ID
+	if albID == 0 {
+		albID = t.Album.ID
 	}
 	pic := t.Al.PicURL
 	if pic == "" {
@@ -1316,7 +1526,9 @@ func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
 		ID:         t.ID,
 		Name:       t.Name,
 		Artist:     strings.Join(artists, " / "),
+		Artists:    briefs,
 		Album:      alb,
+		AlbumID:    albID,
 		PicURL:     normalizeHTTPS(pic),
 		DurationMs: dur,
 		Liked:      liked,

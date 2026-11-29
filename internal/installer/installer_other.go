@@ -46,6 +46,10 @@ func DefaultInstallDir() string {
 	return AppDisplayName
 }
 
+func DetectPreviousInstallDir() string { return "" }
+
+func PreferredInstallDir() string { return DefaultInstallDir() }
+
 func DefaultStartMenuDir() string { return "" }
 
 func DefaultDesktopDir() string { return "" }

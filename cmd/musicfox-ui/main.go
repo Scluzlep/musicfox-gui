@@ -65,7 +65,7 @@ func ensureCoreRunning() *protocol.Client {
 	}
 	_ = proc.Release()
 
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(120 * time.Millisecond)
 		c, err := protocol.NewClientFromDaemonFile()

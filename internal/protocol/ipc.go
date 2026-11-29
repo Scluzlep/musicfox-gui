@@ -18,15 +18,61 @@ import (
 
 const TokenHeader = "X-Musicfox-Token"
 
+type ArtistBrief struct {
+	ID   int64  `json:"id"`
+	Name string `json:"name"`
+}
+
+type PlaySource struct {
+	Kind string `json:"kind,omitempty"` // playlist, artist, album, search, fm, cloud, toplist, daily, explore
+	ID   int64  `json:"id,omitempty"`
+	Name string `json:"name,omitempty"`
+}
+
+// PlaySourceEqual reports whether two optional PlaySource values match.
+func PlaySourceEqual(a, b *PlaySource) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 type Track struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	Artist     string `json:"artist"`
-	Album      string `json:"album"`
-	PicURL     string `json:"pic_url"`
-	DurationMs int64  `json:"duration_ms"`
-	IsCloud    bool   `json:"is_cloud"`
-	Liked      bool   `json:"liked"`
+	ID         int64         `json:"id"`
+	Name       string        `json:"name"`
+	Artist     string        `json:"artist"`
+	Artists    []ArtistBrief `json:"artists,omitempty"`
+	Album      string        `json:"album"`
+	AlbumID    int64         `json:"album_id,omitempty"`
+	PicURL     string        `json:"pic_url"`
+	DurationMs int64         `json:"duration_ms"`
+	IsCloud    bool          `json:"is_cloud"`
+	Liked      bool          `json:"liked"`
+}
+
+// TrackEqual compares two Tracks by value including their Artists slice.
+func TrackEqual(a, b Track) bool {
+	if a.ID != b.ID ||
+		a.Name != b.Name ||
+		a.Artist != b.Artist ||
+		a.Album != b.Album ||
+		a.AlbumID != b.AlbumID ||
+		a.PicURL != b.PicURL ||
+		a.DurationMs != b.DurationMs ||
+		a.IsCloud != b.IsCloud ||
+		a.Liked != b.Liked ||
+		len(a.Artists) != len(b.Artists) {
+		return false
+	}
+	for i := range a.Artists {
+		if a.Artists[i] != b.Artists[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type Playlist struct {
@@ -38,12 +84,15 @@ type Playlist struct {
 }
 
 type Album struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	Artist    string `json:"artist"`
-	PicURL    string `json:"pic_url"`
-	Size      int    `json:"size"`
-	PublishMs int64  `json:"publish_ms"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	Artist      string `json:"artist"`
+	ArtistID    int64  `json:"artist_id,omitempty"`
+	PicURL      string `json:"pic_url"`
+	Size        int    `json:"size"`
+	PublishMs   int64  `json:"publish_ms"`
+	Description string `json:"description,omitempty"`
+	Subscribed  bool   `json:"subscribed,omitempty"`
 }
 
 type Artist struct {
@@ -52,6 +101,8 @@ type Artist struct {
 	PicURL    string `json:"pic_url"`
 	AlbumSize int    `json:"album_size"`
 	MusicSize int    `json:"music_size"`
+	BriefDesc string `json:"brief_desc,omitempty"`
+	Followed  bool   `json:"followed,omitempty"`
 }
 
 type AlbumDetailResponse struct {
@@ -62,6 +113,7 @@ type AlbumDetailResponse struct {
 type ArtistDetailResponse struct {
 	Artist Artist  `json:"artist"`
 	Tracks []Track `json:"tracks"`
+	Albums []Album `json:"albums,omitempty"`
 }
 
 type LyricWord struct {
@@ -131,9 +183,17 @@ type PlayerSnapshot struct {
 	TripleClick         bool                 `json:"triple_click"`
 	OffsetMs            int64                `json:"offset_ms"`
 	Theme               string               `json:"theme"`
+	AccentColor         string               `json:"accent_color,omitempty"`
 	DisableHWAccel      bool                 `json:"disable_hw_accel"`
 	ProxyMode           string               `json:"proxy_mode"`
 	UIFontFamily        string               `json:"ui_font_family"`
+	UIFontWeight        int                  `json:"ui_font_weight,omitempty"`
+	UIFontSize          int                  `json:"ui_font_size,omitempty"`
+	NPLyricFontFamily   string               `json:"np_lyric_font_family,omitempty"`
+	NPLyricFontWeight   int                  `json:"np_lyric_font_weight,omitempty"`
+	NPLyricFontSize     float32              `json:"np_lyric_font_size,omitempty"`
+	LyricsBackground    string               `json:"lyrics_background,omitempty"`
+	Source              *PlaySource          `json:"source,omitempty"`
 	ShowClock           bool                 `json:"show_clock"`
 	AudioDeviceID       string               `json:"audio_device_id"`
 	AudioEnhancements   bool                 `json:"audio_enhancements"`
@@ -162,6 +222,7 @@ type ControlRequest struct {
 	Index               int                   `json:"index,omitempty"`
 	OrigIndex           int                   `json:"orig_index,omitempty"`
 	RandomStart         bool                  `json:"random_start,omitempty"`
+	Source              *PlaySource           `json:"source,omitempty"`
 	Track               *Track                `json:"track,omitempty"`
 	TrackID             int64                 `json:"track_id,omitempty"`
 	Liked               *bool                 `json:"liked,omitempty"`
@@ -179,9 +240,16 @@ type ControlRequest struct {
 	LyricOutlineEnabled *bool                 `json:"lyric_outline_enabled,omitempty"`
 	LyricOutlineWidth   int                   `json:"lyric_outline_width,omitempty"`
 	Theme               string                `json:"theme,omitempty"`
+	AccentColor         *string               `json:"accent_color,omitempty"`
 	DisableHWAccel      *bool                 `json:"disable_hw_accel,omitempty"`
 	ProxyMode           string                `json:"proxy_mode,omitempty"`
 	UIFontFamily        *string               `json:"ui_font_family,omitempty"`
+	UIFontWeight        *int                  `json:"ui_font_weight,omitempty"`
+	UIFontSize          *int                  `json:"ui_font_size,omitempty"`
+	NPLyricFontFamily   *string               `json:"np_lyric_font_family,omitempty"`
+	NPLyricFontWeight   *int                  `json:"np_lyric_font_weight,omitempty"`
+	NPLyricFontSize     *float32              `json:"np_lyric_font_size,omitempty"`
+	LyricsBackground    *string               `json:"lyrics_background,omitempty"`
 	ShowClock           *bool                 `json:"show_clock,omitempty"`
 	AudioDeviceID       string                `json:"audio_device_id,omitempty"`
 	AudioEnhancements   *bool                 `json:"audio_enhancements,omitempty"`
@@ -229,6 +297,11 @@ type CreatePlaylistRequest struct {
 
 type DeletePlaylistRequest struct {
 	ID int64 `json:"id"`
+}
+
+type SubRequest struct {
+	ID        int64 `json:"id"`
+	Subscribe bool  `json:"subscribe"`
 }
 
 type Client struct {
@@ -302,6 +375,16 @@ func (c *Client) State(ctx context.Context) (PlayerSnapshot, error) {
 
 func (c *Client) Control(ctx context.Context, req ControlRequest) error {
 	return c.do(ctx, http.MethodPost, "/api/control", req, nil)
+}
+
+func (c *Client) PlayQueueWithSource(ctx context.Context, tracks []Track, index int, randomStart bool, source *PlaySource) error {
+	return c.Control(ctx, ControlRequest{
+		Action:      "play_queue",
+		Queue:       tracks,
+		Index:       index,
+		RandomStart: randomStart,
+		Source:      source,
+	})
 }
 
 func (c *Client) QRStart(ctx context.Context) (QRStartResponse, error) {
@@ -403,6 +486,39 @@ func (c *Client) ArtistDetail(ctx context.Context, artistID int64) (ArtistDetail
 	path := "/api/artist?id=" + strconv.FormatInt(artistID, 10)
 	err := c.do(ctx, http.MethodGet, path, nil, &res)
 	return res, err
+}
+
+func (c *Client) ArtistAlbums(ctx context.Context, artistID int64, limit, offset int) ([]Album, error) {
+	var res []Album
+	path := fmt.Sprintf("/api/artist/albums?id=%d&limit=%d&offset=%d", artistID, limit, offset)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) SubscribedAlbums(ctx context.Context) ([]Album, error) {
+	var res []Album
+	err := c.do(ctx, http.MethodGet, "/api/album/sublist", nil, &res)
+	return res, err
+}
+
+func (c *Client) SubAlbum(ctx context.Context, albumID int64, subscribe bool) error {
+	return c.do(ctx, http.MethodPost, "/api/album/sub", SubRequest{
+		ID:        albumID,
+		Subscribe: subscribe,
+	}, nil)
+}
+
+func (c *Client) SubscribedArtists(ctx context.Context) ([]Artist, error) {
+	var res []Artist
+	err := c.do(ctx, http.MethodGet, "/api/artist/sublist", nil, &res)
+	return res, err
+}
+
+func (c *Client) SubArtist(ctx context.Context, artistID int64, follow bool) error {
+	return c.do(ctx, http.MethodPost, "/api/artist/sub", SubRequest{
+		ID:        artistID,
+		Subscribe: follow,
+	}, nil)
 }
 
 func (c *Client) CreatePlaylist(ctx context.Context, name string, privacy bool) (Playlist, error) {

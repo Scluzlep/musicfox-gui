@@ -102,7 +102,7 @@ func main() {
 	if cli.silent {
 		installDir := cli.installDir
 		if installDir == "" {
-			installDir = installer.DefaultInstallDir()
+			installDir = installer.PreferredInstallDir()
 		}
 		err := installer.Install(installer.InstallOptions{
 			InstallDir:      installDir,
@@ -290,7 +290,7 @@ func runWizardGUI(cli cliConfig, exePath string) {
 
 	initDir := cli.installDir
 	if initDir == "" {
-		initDir = installer.DefaultInstallDir()
+		initDir = installer.PreferredInstallDir()
 	}
 
 	go func() {
@@ -406,7 +406,7 @@ func (w *wizardApp) layout(gtx layout.Context) layout.Dimensions {
 func (w *wizardApp) layoutHeader(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.0")
+			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.1")
 			lbl.Font.Weight = font.Bold
 			lbl.Color = w.pal.Text
 			return lbl.Layout(gtx)

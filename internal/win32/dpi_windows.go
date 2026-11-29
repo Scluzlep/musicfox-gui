@@ -33,6 +33,11 @@ var (
 	procMonitorFromWindow                       = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW                         = user32.NewProc("GetMonitorInfoW")
 	procFindWindowW                             = user32.NewProc("FindWindowW")
+	procEnumWindows                             = user32.NewProc("EnumWindows")
+	procGetWindowTextW                          = user32.NewProc("GetWindowTextW")
+	procGetWindowThreadProcessId                = user32.NewProc("GetWindowThreadProcessId")
+	procAllowSetForegroundWindow                = user32.NewProc("AllowSetForegroundWindow")
+	procBringWindowToTop                        = user32.NewProc("BringWindowToTop")
 	procIsIconic                                = user32.NewProc("IsIconic")
 	procGetForegroundWindow                     = user32.NewProc("GetForegroundWindow")
 	procSendMessageW                            = user32.NewProc("SendMessageW")
@@ -200,15 +205,86 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
+// AllowForeground grants child processes permission to activate foreground windows.
+func AllowForeground() {
+	if procAllowSetForegroundWindow.Find() == nil {
+		_, _, _ = procAllowSetForegroundWindow.Call(^uintptr(0)) // ASFW_ANY
+	}
+}
+
+type enumWindowSearch struct {
+	title     string
+	foundHWND uintptr
+	foundPID  uint32
+}
+
+var (
+	enumWindowMu    sync.Mutex
+	enumWindowState *enumWindowSearch
+	enumWindowCB    = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		st := enumWindowState
+		if st == nil || hwnd == 0 {
+			return 1
+		}
+		var buf [256]uint16
+		n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if n == 0 || windows.UTF16ToString(buf[:n]) != st.title {
+			return 1
+		}
+		var pid uint32
+		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		if pid == 0 {
+			return 1
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+		if err != nil {
+			return 1
+		}
+		var exeBuf [windows.MAX_PATH]uint16
+		sz := uint32(len(exeBuf))
+		qErr := windows.QueryFullProcessImageName(h, 0, &exeBuf[0], &sz)
+		_ = windows.CloseHandle(h)
+		if qErr != nil || sz == 0 {
+			return 1
+		}
+		exeName := filepath.Base(windows.UTF16ToString(exeBuf[:sz]))
+		if !strings.EqualFold(exeName, "musicfox-ui.exe") {
+			return 1
+		}
+		st.foundHWND = hwnd
+		st.foundPID = pid
+		return 0
+	})
+)
+
+func findMusicFoxUIWindow(title string) (uintptr, uint32) {
+	if title == "" || procEnumWindows.Find() != nil {
+		return 0, 0
+	}
+	enumWindowMu.Lock()
+	defer enumWindowMu.Unlock()
+	st := &enumWindowSearch{title: title}
+	enumWindowState = st
+	_, _, _ = procEnumWindows.Call(enumWindowCB, 0)
+	enumWindowState = nil
+	return st.foundHWND, st.foundPID
+}
+
 func FocusWindowByTitle(title string) bool {
-	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(title))))
+	hwnd, pid := findMusicFoxUIWindow(title)
 	if hwnd == 0 {
 		return false
+	}
+	if pid != 0 && procAllowSetForegroundWindow.Find() == nil {
+		_, _, _ = procAllowSetForegroundWindow.Call(uintptr(pid))
 	}
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
 		_, _, _ = procShowWindow.Call(hwnd, 9) // SW_RESTORE
 	} else {
 		_, _, _ = procShowWindow.Call(hwnd, 5) // SW_SHOW
+	}
+	if procBringWindowToTop.Find() == nil {
+		_, _, _ = procBringWindowToTop.Call(hwnd)
 	}
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 	return true
@@ -225,7 +301,7 @@ func CloseWindowByTitle(title string) bool {
 	if title == "" {
 		return false
 	}
-	hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(utf16Ptr(title))))
+	hwnd, _ := findMusicFoxUIWindow(title)
 	if hwnd == 0 {
 		return false
 	}
@@ -466,4 +542,43 @@ func IsSystemDarkMode() bool {
 		return false
 	}
 	return typ == windows.REG_DWORD && size == 4 && val == 0
+}
+
+// SystemAccentColor reads the user's Windows DWM accent color (R, G, B).
+func SystemAccentColor() (r, g, b uint8, ok bool) {
+	subkey, err := windows.UTF16PtrFromString(`Software\Microsoft\Windows\DWM`)
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	var key windows.Handle
+	if err := windows.RegOpenKeyEx(windows.HKEY_CURRENT_USER, subkey, 0, windows.KEY_READ, &key); err != nil {
+		return 0, 0, 0, false
+	}
+	defer windows.RegCloseKey(key)
+
+	queryDWORD := func(name string) (uint32, bool) {
+		valName, err := windows.UTF16PtrFromString(name)
+		if err != nil {
+			return 0, false
+		}
+		var typ, val uint32
+		sz := uint32(unsafe.Sizeof(val))
+		if err := windows.RegQueryValueEx(key, valName, nil, &typ, (*byte)(unsafe.Pointer(&val)), &sz); err != nil {
+			return 0, false
+		}
+		if typ != windows.REG_DWORD || sz != 4 {
+			return 0, false
+		}
+		return val, true
+	}
+
+	// DWM\AccentColor is stored as ABGR (0xAABBGGRR).
+	if v, ok := queryDWORD("AccentColor"); ok && (v&0x00FFFFFF) != 0 {
+		return uint8(v & 0xFF), uint8((v >> 8) & 0xFF), uint8((v >> 16) & 0xFF), true
+	}
+	// Fallback: DWM\ColorizationColor is stored as ARGB (0xAARRGGBB).
+	if v, ok := queryDWORD("ColorizationColor"); ok && (v&0x00FFFFFF) != 0 {
+		return uint8((v >> 16) & 0xFF), uint8((v >> 8) & 0xFF), uint8(v & 0xFF), true
+	}
+	return 0, 0, 0, false
 }

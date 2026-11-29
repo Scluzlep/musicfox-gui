@@ -16,17 +16,33 @@ import (
 	"sync"
 	"time"
 
+	"gioui.org/op"
+	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"golang.org/x/image/draw"
 )
 
 type coverEntry struct {
-	key     string
-	elem    *list.Element
-	op      paint.ImageOp
-	palette [4]color.NRGBA
-	ready   bool
-	loading bool
+	key       string
+	elem      *list.Element
+	op        paint.ImageOp
+	blurOp    paint.ImageOp
+	hasBlur   bool
+	palette   [4]color.NRGBA
+	accent    color.NRGBA
+	hasAccent bool
+	ready     bool
+	loading   bool
+}
+
+type CoverHero struct {
+	Op        paint.ImageOp
+	Ready     bool
+	BgBlurOp  paint.ImageOp
+	HasBlur   bool
+	Palette   [4]color.NRGBA
+	Accent    color.NRGBA
+	HasAccent bool
 }
 
 type CoverManager struct {
@@ -42,13 +58,16 @@ type CoverManager struct {
 	ambientCache map[[4]color.NRGBA]paint.ImageOp
 	dailyHeroOp  paint.ImageOp
 	hasDailyHero bool
+
+	pinnedKey string
+	lastHero  CoverHero
 }
 
 var defaultFluidPalette = [4]color.NRGBA{
-	{R: 51, G: 94, B: 234, A: 255},
-	{R: 38, G: 68, B: 146, A: 255},
-	{R: 118, G: 52, B: 92, A: 255},
-	{R: 28, G: 30, B: 36, A: 255},
+	{R: 32, G: 34, B: 40, A: 255},
+	{R: 26, G: 28, B: 34, A: 255},
+	{R: 36, G: 36, B: 42, A: 255},
+	{R: 22, G: 24, B: 28, A: 255},
 }
 
 func NewCoverManager(onInvalidate func()) *CoverManager {
@@ -56,12 +75,13 @@ func NewCoverManager(onInvalidate func()) *CoverManager {
 	m := &CoverManager{
 		cache:        make(map[string]*coverEntry),
 		order:        list.New(),
-		maxEntries:   20,
+		maxEntries:   96,
 		onInvalidate: onInvalidate,
 		proxyMode:    mode,
 		httpClient:   buildCoverHTTPClient(mode),
 		fetchSem:     make(chan struct{}, 4),
 		ambientCache: make(map[[4]color.NRGBA]paint.ImageOp),
+		lastHero:     CoverHero{Palette: defaultFluidPalette},
 	}
 	m.ambientCache[defaultFluidPalette] = buildAmbientOp(defaultFluidPalette)
 	return m
@@ -102,7 +122,99 @@ func coverBucketSize(sizeParam int) int {
 	if sizeParam > 0 && sizeParam <= 240 {
 		return 160
 	}
-	return 280
+	if sizeParam > 0 && sizeParam <= 320 {
+		return 280
+	}
+	return 560
+}
+
+func (m *CoverManager) evictLocked() {
+	for m.order.Len() > m.maxEntries {
+		var victim *list.Element
+		for el := m.order.Front(); el != nil; el = el.Next() {
+			evict := el.Value.(*coverEntry)
+			if evict.key != "" && evict.key == m.pinnedKey {
+				continue
+			}
+			victim = el
+			break
+		}
+		if victim == nil {
+			break
+		}
+		evict := victim.Value.(*coverEntry)
+		m.order.Remove(victim)
+		evict.elem = nil
+		if cur, exists := m.cache[evict.key]; exists && cur == evict {
+			delete(m.cache, evict.key)
+		}
+	}
+}
+
+func (m *CoverManager) GetHero(rawURL string) CoverHero {
+	if rawURL == "" {
+		m.mu.Lock()
+		m.pinnedKey = ""
+		m.mu.Unlock()
+		return CoverHero{Palette: defaultFluidPalette}
+	}
+	bucket := 560
+	url := normalizeCoverURL(rawURL, bucket)
+	key := fmt.Sprintf("%d|%s", bucket, url)
+
+	m.mu.Lock()
+	m.pinnedKey = key
+	if entry, ok := m.cache[key]; ok {
+		if entry.elem != nil {
+			m.order.MoveToBack(entry.elem)
+		}
+		if entry.ready {
+			m.lastHero = CoverHero{
+				Op:        entry.op,
+				Ready:     true,
+				BgBlurOp:  entry.blurOp,
+				HasBlur:   entry.hasBlur,
+				Palette:   entry.palette,
+				Accent:    entry.accent,
+				HasAccent: entry.hasAccent,
+			}
+			res := m.lastHero
+			m.mu.Unlock()
+			return res
+		}
+		// Still loading: keep last ready hero background & accent to avoid blue/blank flicker.
+		res := CoverHero{
+			BgBlurOp:  m.lastHero.BgBlurOp,
+			HasBlur:   m.lastHero.HasBlur,
+			Palette:   m.lastHero.Palette,
+			Accent:    m.lastHero.Accent,
+			HasAccent: m.lastHero.HasAccent,
+		}
+		if res.Palette == ([4]color.NRGBA{}) {
+			res.Palette = defaultFluidPalette
+		}
+		m.mu.Unlock()
+		return res
+	}
+	entry := &coverEntry{key: key, loading: true, palette: defaultFluidPalette}
+	entry.elem = m.order.PushBack(entry)
+	m.cache[key] = entry
+	m.evictLocked()
+	client := m.httpClient
+	res := CoverHero{
+		BgBlurOp:  m.lastHero.BgBlurOp,
+		HasBlur:   m.lastHero.HasBlur,
+		Palette:   m.lastHero.Palette,
+		Accent:    m.lastHero.Accent,
+		HasAccent: m.lastHero.HasAccent,
+	}
+	if res.Palette == ([4]color.NRGBA{}) {
+		res.Palette = defaultFluidPalette
+	}
+	m.mu.Unlock()
+
+	go m.fetch(client, key, url, bucket, entry)
+	return res
 }
 
 func (m *CoverManager) Get(rawURL string, sizeParam int) (paint.ImageOp, [4]color.NRGBA, bool) {
@@ -128,18 +240,7 @@ func (m *CoverManager) Get(rawURL string, sizeParam int) (paint.ImageOp, [4]colo
 	entry = &coverEntry{key: key, loading: true, palette: defaultFluidPalette}
 	entry.elem = m.order.PushBack(entry)
 	m.cache[key] = entry
-	for m.order.Len() > m.maxEntries {
-		front := m.order.Front()
-		if front == nil {
-			break
-		}
-		evict := front.Value.(*coverEntry)
-		m.order.Remove(front)
-		evict.elem = nil
-		if cur, exists := m.cache[evict.key]; exists && cur == evict {
-			delete(m.cache, evict.key)
-		}
-	}
+	m.evictLocked()
 	client := m.httpClient
 	m.mu.Unlock()
 
@@ -222,19 +323,53 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 	dst := image.NewRGBA(image.Rect(0, 0, targetSize, targetSize))
 	draw.BiLinear.Scale(dst, dst.Bounds(), src, srcRect, draw.Over, nil)
 
-	pal := extractQuadrantPalette(dst)
 	imgOp := paint.NewImageOp(dst)
-	ambOp := buildAmbientOp(pal)
+	pal := defaultFluidPalette
+	var (
+		ambOp     paint.ImageOp
+		hasAmb    bool
+		blurOp    paint.ImageOp
+		hasBlur   bool
+		accent    color.NRGBA
+		hasAccent bool
+	)
+	if bucket >= 280 {
+		pal = extractQuadrantPalette(dst)
+		ambOp = buildAmbientOp(pal)
+		hasAmb = true
+		accent, hasAccent = extractDominantAccent(dst)
+		if bucket >= 400 {
+			blurOp = buildBlurredCoverOp(dst)
+			hasBlur = true
+		}
+	}
 
 	m.mu.Lock()
 	entry.op = imgOp
+	entry.blurOp = blurOp
+	entry.hasBlur = hasBlur
 	entry.palette = pal
+	entry.accent = accent
+	entry.hasAccent = hasAccent
 	entry.ready = true
 	entry.loading = false
-	if len(m.ambientCache) >= 6 {
-		clear(m.ambientCache)
+	if hasAmb {
+		if len(m.ambientCache) >= 6 {
+			clear(m.ambientCache)
+		}
+		m.ambientCache[pal] = ambOp
 	}
-	m.ambientCache[pal] = ambOp
+	if key == m.pinnedKey {
+		m.lastHero = CoverHero{
+			Op:        imgOp,
+			Ready:     true,
+			BgBlurOp:  blurOp,
+			HasBlur:   hasBlur,
+			Palette:   pal,
+			Accent:    accent,
+			HasAccent: hasAccent,
+		}
+	}
 	ok = true
 	m.mu.Unlock()
 
@@ -402,6 +537,199 @@ func buildAmbientOp(pal [4]color.NRGBA) paint.ImageOp {
 		}
 	}
 	return paint.NewImageOp(img)
+}
+
+func extractDominantAccent(img *image.RGBA) (color.NRGBA, bool) {
+	if img == nil {
+		return color.NRGBA{}, false
+	}
+	b := img.Bounds()
+	step := b.Dx() / 24
+	if step < 2 {
+		step = 2
+	}
+	var buckets [12]struct {
+		rSum, gSum, bSum float64
+		weight           float64
+	}
+	var meanR, meanG, meanB, meanN float64
+	for y := b.Min.Y; y < b.Max.Y; y += step {
+		for x := b.Min.X; x < b.Max.X; x += step {
+			c := img.RGBAAt(x, y)
+			r, g, bl := float64(c.R), float64(c.G), float64(c.B)
+			meanR += r
+			meanG += g
+			meanB += bl
+			meanN++
+			mx := math.Max(r, math.Max(g, bl))
+			mn := math.Min(r, math.Min(g, bl))
+			if mx < 22 || mn > 238 {
+				continue
+			}
+			sat := 0.0
+			if mx > 0 {
+				sat = (mx - mn) / mx
+			}
+			if sat < 0.14 {
+				continue
+			}
+			delta := mx - mn
+			var hue float64
+			switch mx {
+			case r:
+				hue = math.Mod((g-bl)/delta, 6.0)
+			case g:
+				hue = (bl-r)/delta + 2.0
+			default:
+				hue = (r-g)/delta + 4.0
+			}
+			if hue < 0 {
+				hue += 6.0
+			}
+			idx := int(hue*2.0) % 12
+			w := 0.25 + sat*sat*1.6
+			buckets[idx].rSum += r * w
+			buckets[idx].gSum += g * w
+			buckets[idx].bSum += bl * w
+			buckets[idx].weight += w
+		}
+	}
+	best := -1
+	bestW := 0.0
+	for i := range buckets {
+		if buckets[i].weight > bestW {
+			bestW = buckets[i].weight
+			best = i
+		}
+	}
+	if best >= 0 && bestW > 0 {
+		return color.NRGBA{
+			R: clampByte(buckets[best].rSum / bestW),
+			G: clampByte(buckets[best].gSum / bestW),
+			B: clampByte(buckets[best].bSum / bestW),
+			A: 255,
+		}, true
+	}
+	if meanN > 0 {
+		return color.NRGBA{
+			R: clampByte(meanR / meanN),
+			G: clampByte(meanG / meanN),
+			B: clampByte(meanB / meanN),
+			A: 255,
+		}, true
+	}
+	return color.NRGBA{}, false
+}
+
+func buildBlurredCoverOp(src *image.RGBA) paint.ImageOp {
+	const w, h = 64, 64
+	small := image.NewRGBA(image.Rect(0, 0, w, h))
+	draw.BiLinear.Scale(small, small.Bounds(), src, src.Bounds(), draw.Over, nil)
+
+	tmp := make([]float64, w*h*3)
+	cur := make([]float64, w*h*3)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			off := y*small.Stride + x*4
+			idx := (y*w + x) * 3
+			cur[idx+0] = float64(small.Pix[off+0])
+			cur[idx+1] = float64(small.Pix[off+1])
+			cur[idx+2] = float64(small.Pix[off+2])
+		}
+	}
+
+	const rad = 7
+	// Three passes of separable box blur approximate a wide silky Gaussian blur.
+	for pass := 0; pass < 3; pass++ {
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				var sr, sg, sb, cnt float64
+				for dx := -rad; dx <= rad; dx++ {
+					xx := x + dx
+					if xx < 0 {
+						xx = 0
+					} else if xx >= w {
+						xx = w - 1
+					}
+					idx := (y*w + xx) * 3
+					sr += cur[idx+0]
+					sg += cur[idx+1]
+					sb += cur[idx+2]
+					cnt++
+				}
+				out := (y*w + x) * 3
+				tmp[out+0] = sr / cnt
+				tmp[out+1] = sg / cnt
+				tmp[out+2] = sb / cnt
+			}
+		}
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				var sr, sg, sb, cnt float64
+				for dy := -rad; dy <= rad; dy++ {
+					yy := y + dy
+					if yy < 0 {
+						yy = 0
+					} else if yy >= h {
+						yy = h - 1
+					}
+					idx := (yy*w + x) * 3
+					sr += tmp[idx+0]
+					sg += tmp[idx+1]
+					sb += tmp[idx+2]
+					cnt++
+				}
+				out := (y*w + x) * 3
+				cur[out+0] = sr / cnt
+				cur[out+1] = sg / cnt
+				cur[out+2] = sb / cnt
+			}
+		}
+	}
+
+	for y := 0; y < h; y++ {
+		ny := float64(y)/float64(h-1) - 0.5
+		row := y * small.Stride
+		for x := 0; x < w; x++ {
+			nx := float64(x)/float64(w-1) - 0.5
+			idx := (y*w + x) * 3
+			vig := (1.0 - 0.36*(nx*nx+ny*ny)) * 0.54
+			r := cur[idx+0] * vig
+			g := cur[idx+1] * vig
+			b := cur[idx+2] * vig
+			// Mild floor keeps pitch-black covers softly illuminated rather than flat black.
+			if r < 14 && g < 14 && b < 14 {
+				r, g, b = math.Max(r, 14), math.Max(g, 15), math.Max(b, 18)
+			}
+			off := row + x*4
+			small.Pix[off+0] = clampByte(r)
+			small.Pix[off+1] = clampByte(g)
+			small.Pix[off+2] = clampByte(b)
+			small.Pix[off+3] = 255
+		}
+	}
+	return paint.NewImageOp(small)
+}
+
+func drawCoverShadow(ops *op.Ops, coverSz image.Point, radius int) {
+	if coverSz.X <= 0 || coverSz.Y <= 0 {
+		return
+	}
+	layers := []struct {
+		expand int
+		yOff   int
+		alpha  uint8
+	}{
+		{18, 12, 16},
+		{12, 9, 22},
+		{7, 6, 26},
+		{3, 3, 30},
+	}
+	for _, l := range layers {
+		r := image.Rect(-l.expand, -l.expand+l.yOff, coverSz.X+l.expand, coverSz.Y+l.expand+l.yOff)
+		rr := clip.UniformRRect(r, radius+l.expand/2)
+		paint.FillShape(ops, color.NRGBA{A: l.alpha}, rr.Op(ops))
+	}
 }
 
 func clampByte(v float64) uint8 {

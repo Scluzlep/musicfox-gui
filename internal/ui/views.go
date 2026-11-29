@@ -63,9 +63,25 @@ func centerConstrainedX(gtx layout.Context, maxDp unit.Dp, content layout.Widget
 }
 
 func (a *App) layoutMainWorkspace(gtx layout.Context, v frameView) layout.Dimensions {
+	uiScale := float32(config.NormalizeUIFontSize(v.snap.UIFontSize)) / 14.0
+	barScale := uiScale
+	if barScale > 1.06 {
+		barScale = 1.06
+	}
+	if barScale < 0.92 {
+		barScale = 0.92
+	}
+	baseSp := gtx.Metric.PxPerSp
+	barGtx := gtx
+	barGtx.Metric.PxPerSp = baseSp * barScale
+	bodyGtx := gtx
+	bodyGtx.Metric.PxPerSp = baseSp * uiScale
+
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutTopBar(gtx, v)
+			g := barGtx
+			g.Constraints = gtx.Constraints
+			return a.layoutTopBar(g, v)
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			sz := gtx.Constraints.Max
@@ -84,7 +100,9 @@ func (a *App) layoutMainWorkspace(gtx layout.Context, v frameView) layout.Dimens
 					Offset(center.Add(f32.Pt(dx, 0)))
 				defer op.Affine(tr).Push(gtx.Ops).Pop()
 			}
-			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(8), Left: unit.Dp(28), Right: unit.Dp(28)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			bg := bodyGtx
+			bg.Constraints = gtx.Constraints
+			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(8), Left: unit.Dp(28), Right: unit.Dp(28)}.Layout(bg, func(gtx layout.Context) layout.Dimensions {
 				switch v.route {
 				case routeExplore:
 					return a.layoutExploreView(gtx, v)
@@ -110,7 +128,9 @@ func (a *App) layoutMainWorkspace(gtx layout.Context, v frameView) layout.Dimens
 			})
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutBottomBar(gtx, v)
+			g := barGtx
+			g.Constraints = gtx.Constraints
+			return a.layoutBottomBar(g, v)
 		}),
 	)
 }
@@ -706,7 +726,14 @@ func (a *App) layoutLibraryView(gtx layout.Context, v frameView) layout.Dimensio
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.pillIconButton(gtx, v.pal, &a.btnLibRefresh, a.icons.Refresh, "刷新", false, func() {
-					a.loadLikedTracks(true)
+					switch a.libFilter {
+					case 3:
+						a.loadSubAlbums(true)
+					case 4:
+						a.loadSubArtists(true)
+					default:
+						a.loadLikedTracks(true)
+					}
 				})
 			}),
 		)
@@ -719,29 +746,22 @@ func (a *App) layoutLibraryView(gtx layout.Context, v frameView) layout.Dimensio
 
 	// Filter Tabs + Create Button
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-		filterTitles := [3]string{"全部歌单", "创建的歌单", "收藏的歌单"}
+		filterTitles := [5]string{"全部歌单", "创建的歌单", "收藏的歌单", "收藏的专辑", "关注的歌手"}
 		return layout.Inset{Top: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					var items []layout.FlexChild
-					for i, title := range filterTitles {
-						idx := i
-						lblTxt := title
-						items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if idx > 0 {
-								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return a.pillButton(gtx, v.pal, &a.libFilterClicks[idx], lblTxt, a.libFilter == idx, func() {
-										a.libFilter = idx
-									})
-								})
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWrappedRow(gtx, unit.Dp(8), unit.Dp(6), len(filterTitles), func(gtx layout.Context, idx int) layout.Dimensions {
+						return a.pillButton(gtx, v.pal, &a.libFilterClicks[idx], filterTitles[idx], a.libFilter == idx, func() {
+							a.libFilter = idx
+							if idx == 3 {
+								a.ensureSubAlbumsLoaded()
+							} else if idx == 4 {
+								a.ensureSubArtistsLoaded()
 							}
-							return a.pillButton(gtx, v.pal, &a.libFilterClicks[idx], lblTxt, a.libFilter == idx, func() {
-								a.libFilter = idx
-							})
-						}))
-					}
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, items...)
+						})
+					})
 				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return a.pillIconButton(gtx, v.pal, &a.btnLibCreatePl, a.icons.Add, "新建", false, func() {
 						a.createPlVisible = true
@@ -752,14 +772,51 @@ func (a *App) layoutLibraryView(gtx layout.Context, v frameView) layout.Dimensio
 		})
 	})
 
-	if v.playlistsLoading && len(filtered) == 0 {
-		sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-			return a.inlineMsg(gtx, v.pal, "加载歌单中...")
-		})
-	} else {
-		sections = append(sections, a.playlistGridRows(v, filtered, &a.libCardClicks, cols, true, createdSet, func(pl protocol.Playlist) {
-			a.openPlaylistDetail(pl)
-		})...)
+	switch a.libFilter {
+	case 3:
+		if !v.subAlbumsLoaded && !v.subAlbumsLoading {
+			a.ensureSubAlbumsLoaded()
+		}
+		if v.subAlbumsLoading && len(v.subAlbums) == 0 {
+			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+				return a.inlineMsg(gtx, v.pal, "加载收藏专辑中...")
+			})
+		} else if len(v.subAlbums) == 0 {
+			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+				return a.inlineMsg(gtx, v.pal, "暂无收藏的专辑")
+			})
+		} else {
+			sections = append(sections, a.albumGridRows(v, v.subAlbums, &a.libCardClicks, cols, func(al protocol.Album) {
+				a.openAlbumDetail(al)
+			})...)
+		}
+	case 4:
+		if !v.subArtistsLoaded && !v.subArtistsLoading {
+			a.ensureSubArtistsLoaded()
+		}
+		if v.subArtistsLoading && len(v.subArtists) == 0 {
+			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+				return a.inlineMsg(gtx, v.pal, "加载关注歌手中...")
+			})
+		} else if len(v.subArtists) == 0 {
+			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+				return a.inlineMsg(gtx, v.pal, "暂无关注的歌手")
+			})
+		} else {
+			sections = append(sections, a.artistGridRows(v, v.subArtists, &a.libCardClicks, cols, func(ar protocol.Artist) {
+				a.openArtistDetail(ar)
+			})...)
+		}
+	default:
+		if v.playlistsLoading && len(filtered) == 0 {
+			sections = append(sections, func(gtx layout.Context) layout.Dimensions {
+				return a.inlineMsg(gtx, v.pal, "加载歌单中...")
+			})
+		} else {
+			sections = append(sections, a.playlistGridRows(v, filtered, &a.libCardClicks, cols, true, createdSet, func(pl protocol.Playlist) {
+				a.openPlaylistDetail(pl)
+			})...)
+		}
 	}
 
 	ls := material.List(a.th, &a.libList)
@@ -1082,11 +1139,28 @@ func (a *App) layoutAlbumDetailView(gtx layout.Context, v frameView) layout.Dime
 	al := *v.selectedAlbum
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.detailHeader(gtx, v.pal, al.PicURL, 12, al.Name, al.Artist, fmt.Sprintf("%d 首歌曲", len(v.albumTracks)), len(v.albumTracks) > 0, false, false, true,
+			return a.detailHeaderWithExtra(gtx, v.pal, al.PicURL, 12, al.Name, al.Artist, fmt.Sprintf("%d 首歌曲", len(v.albumTracks)), len(v.albumTracks) > 0, false, false, true,
 				func() { a.playQueue(v.albumTracks, -1) },
 				nil,
 				nil,
-				func() { a.openArtistByName(al.Artist) },
+				func() {
+					if al.ArtistID > 0 {
+						a.openArtistDetail(protocol.Artist{ID: al.ArtistID, Name: al.Artist})
+					} else {
+						a.openArtistByName(al.Artist)
+					}
+				},
+				func(gtx layout.Context) layout.Dimensions {
+					label := "收藏专辑"
+					ic := a.icons.FavoriteBorder
+					if al.Subscribed {
+						label = "已收藏"
+						ic = a.icons.Favorite
+					}
+					return a.pillIconButton(gtx, v.pal, &a.btnAlbumSub, ic, label, al.Subscribed, func() {
+						a.toggleAlbumSub(al)
+					})
+				},
 			)
 		}),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
@@ -1108,19 +1182,67 @@ func (a *App) layoutArtistDetailView(gtx layout.Context, v frameView) layout.Dim
 	if ar.AlbumSize > 0 {
 		meta = fmt.Sprintf("%d 张专辑 · %d 首歌曲", ar.AlbumSize, ar.MusicSize)
 	}
+	cols := gridColumnCount(gtx)
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.detailHeader(gtx, v.pal, ar.PicURL, 74, ar.Name, "歌手主页", meta, len(v.artistTracks) > 0, false, false, false,
+			return a.detailHeaderWithExtra(gtx, v.pal, ar.PicURL, 74, ar.Name, "歌手主页", meta, len(v.artistTracks) > 0, false, false, false,
 				func() { a.playQueue(v.artistTracks, -1) },
 				nil,
 				nil,
 				nil,
+				func(gtx layout.Context) layout.Dimensions {
+					label := "关注歌手"
+					ic := a.icons.Add
+					if ar.Followed {
+						label = "已关注"
+						ic = a.icons.Check
+					}
+					return a.pillIconButton(gtx, v.pal, &a.btnArtistFollow, ic, label, ar.Followed, func() {
+						a.toggleArtistFollow(ar)
+					})
+				},
 			)
 		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return centerConstrainedX(gtx, unit.Dp(1520), func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.pillButton(gtx, v.pal, &a.artistTabClicks[0], "热门歌曲", v.artistTab == 0, func() {
+							a.artistTab = 0
+						})
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						albLabel := "专辑"
+						if len(v.artistAlbums) > 0 {
+							albLabel = fmt.Sprintf("专辑 (%d)", len(v.artistAlbums))
+						}
+						return a.pillButton(gtx, v.pal, &a.artistTabClicks[1], albLabel, v.artistTab == 1, func() {
+							a.artistTab = 1
+						})
+					}),
+				)
+			})
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			if v.artistLoading {
-				return a.centerMsg(gtx, v.pal, "正在加载歌手热门歌曲...")
+				return a.centerMsg(gtx, v.pal, "正在加载歌手数据...")
+			}
+			if v.artistTab == 1 {
+				if len(v.artistAlbums) == 0 {
+					return a.centerMsg(gtx, v.pal, "暂无专辑")
+				}
+				rows := a.albumGridRows(v, v.artistAlbums, &a.artistAlbumClicks, cols, func(al protocol.Album) {
+					a.openAlbumDetail(al)
+				})
+				ls := material.List(a.th, &a.detailList)
+				return ls.Layout(gtx, len(rows), func(gtx layout.Context, i int) layout.Dimensions {
+					return centerConstrainedX(gtx, unit.Dp(1520), func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, rows[i])
+					})
+				})
 			}
 			return a.layoutTrackTable(gtx, v, v.artistTracks, &a.detailList, &a.detailRowState, false, 0)
 		}),
@@ -1151,6 +1273,10 @@ func (a *App) layoutDailyView(gtx layout.Context, v frameView) layout.Dimensions
 }
 
 func (a *App) detailHeader(gtx layout.Context, pal ThemePalette, coverURL string, radiusDp int, title, subtitle, meta string, canPlay, hasRefresh, hasDelete, artistClickable bool, onPlay, onRefresh, onDelete, onArtist func()) layout.Dimensions {
+	return a.detailHeaderWithExtra(gtx, pal, coverURL, radiusDp, title, subtitle, meta, canPlay, hasRefresh, hasDelete, artistClickable, onPlay, onRefresh, onDelete, onArtist, nil)
+}
+
+func (a *App) detailHeaderWithExtra(gtx layout.Context, pal ThemePalette, coverURL string, radiusDp int, title, subtitle, meta string, canPlay, hasRefresh, hasDelete, artistClickable bool, onPlay, onRefresh, onDelete, onArtist func(), extraAction layout.Widget) layout.Dimensions {
 	return centerConstrainedX(gtx, unit.Dp(1520), func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1228,6 +1354,11 @@ func (a *App) detailHeader(gtx layout.Context, pal ThemePalette, coverURL string
 								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									return a.pillIconButton(gtx, pal, &a.btnDetailDeletePl, a.icons.Clear, "删除歌单", false, onDelete)
 								})
+							}))
+						}
+						if extraAction != nil {
+							actions = append(actions, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, extraAction)
 							}))
 						}
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, actions...)
@@ -1360,10 +1491,35 @@ func (a *App) layoutSearchView(gtx layout.Context, v frameView) layout.Dimension
 	)
 }
 
+func accentHexForDisplay(p AccentPreset, dark bool) string {
+	c := p.Light
+	if dark {
+		c = p.Dark
+	}
+	return fmt.Sprintf("#%02X%02X%02X", c.R, c.G, c.B)
+}
+
 func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
 	if len(a.qualityClicks) != len(qualityTiers) {
 		a.qualityClicks = make([]widget.Clickable, len(qualityTiers))
+	}
+	if accNorm := config.NormalizeAccentColor(snap.AccentColor); strings.HasPrefix(accNorm, "#") && accNorm != a.lastSyncedAccentHex {
+		a.lastSyncedAccentHex = accNorm
+		a.accentHexEditor.SetText(accNorm)
+	}
+	for {
+		ev, ok := a.accentHexEditor.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			if c := config.NormalizeAccentColor(a.accentHexEditor.Text()); strings.HasPrefix(c, "#") {
+				a.sendControl(protocol.ControlRequest{Action: "set_accent_color", AccentColor: &c})
+			} else {
+				a.setError("强调色格式需为 #RRGGBB")
+			}
+		}
 	}
 
 	hotkeyRows := []struct {
@@ -1378,16 +1534,75 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 		{"toggle_lyric_lock", "锁定歌词", snap.Hotkeys.ToggleLyricLock},
 	}
 
+	weightOpts := []struct {
+		w     int
+		label string
+	}{
+		{300, "细体"},
+		{400, "常规"},
+		{500, "中黑"},
+		{600, "半粗"},
+		{700, "粗体"},
+	}
+	uiSizeOpts := []int{12, 13, 14, 15, 16, 17, 18}
+	npSizeOpts := []float32{16, 18, 20, 22, 24, 28}
+	bgOpts := [4]struct {
+		id    string
+		label string
+	}{
+		{"off", "关闭"},
+		{"gradient", "打开"},
+		{"blur", "模糊封面"},
+		{"dynamic", "动态 (GPU 占用较高)"},
+	}
+
+	anchors := [6]struct {
+		label string
+		idx   int
+	}{
+		{"常规与主题", 1},
+		{"界面字体", 2},
+		{"播放页歌词", 3},
+		{"音质与输出", 4},
+		{"桌面歌词", 7},
+		{"快捷键", 8},
+	}
+
 	items := []layout.Widget{
 		func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Label(a.th, unit.Sp(24), "设置")
-			lbl.Font.Weight = font.Bold
-			lbl.Color = v.pal.Text
-			return lbl.Layout(gtx)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline, Spacing: layout.SpaceBetween}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Label(a.th, unit.Sp(24), "设置")
+							lbl.Font.Weight = font.Bold
+							lbl.Color = v.pal.Text
+							return lbl.Layout(gtx)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Label(a.th, unit.Sp(12), "MusicFox v2.0.1")
+							lbl.Color = v.pal.Muted
+							return lbl.Layout(gtx)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					curFirst := a.settingsList.List.Position.First
+					return a.layoutWrappedRow(gtx, unit.Dp(8), unit.Dp(6), len(anchors), func(gtx layout.Context, i int) layout.Dimensions {
+						anc := anchors[i]
+						active := curFirst == anc.idx
+						return a.pillButton(gtx, v.pal, &a.settingsAnchorClicks[i], anc.label, active, func() {
+							a.settingsList.List.Position = layout.Position{First: anc.idx, Offset: 0}
+						})
+					})
+				}),
+			)
 		},
 		func(gtx layout.Context) layout.Dimensions {
-			return a.settingsCard(gtx, v.pal, "常规", func(gtx layout.Context) layout.Dimensions {
+			return a.settingsCard(gtx, v.pal, "常规与主题", func(gtx layout.Context) layout.Dimensions {
 				normTheme := config.NormalizeTheme(snap.Theme)
+				normAccent := config.NormalizeAccentColor(snap.AccentColor)
 				showRelaunch := snap.DisableHWAccel != v.bootDisableHWAccel || v.hwAccelToggled
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1412,6 +1627,64 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 								}),
 							)
 						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Label(a.th, unit.Sp(14), "主题强调色")
+						lbl.Color = v.pal.Text
+						return layout.Inset{Bottom: unit.Dp(8)}.Layout(gtx, lbl.Layout)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						totalItems := 2 + len(accentPresets)
+						return a.layoutWrappedRow(gtx, unit.Dp(8), unit.Dp(8), totalItems, func(gtx layout.Context, i int) layout.Dimensions {
+							if i == 0 {
+								return a.pillButton(gtx, v.pal, &a.accentPresetClicks[0], "跟随系统", normAccent == "system", func() {
+									s := "system"
+									a.sendControl(protocol.ControlRequest{Action: "set_accent_color", AccentColor: &s})
+								})
+							}
+							if i == 1 {
+								return a.pillButton(gtx, v.pal, &a.accentPresetClicks[1], "跟随专辑 (实验性)", normAccent == "album", func() {
+									s := "album"
+									a.sendControl(protocol.ControlRequest{Action: "set_accent_color", AccentColor: &s})
+								})
+							}
+							p := accentPresets[i-2]
+							hex := accentHexForDisplay(p, v.pal.Dark)
+							return a.colorSwatchButton(gtx, v.pal, &a.accentPresetClicks[i], p.Label, hex, normAccent == p.ID, func() {
+								id := p.ID
+								a.sendControl(protocol.ControlRequest{Action: "set_accent_color", AccentColor: &id})
+							})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								w := gtx.Dp(unit.Dp(140))
+								gtx.Constraints.Min.X = w
+								gtx.Constraints.Max.X = w
+								return drawBox(gtx, gtx.Dp(unit.Dp(8)), v.pal.InputBg, v.pal.Border, 1, true, func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										ed := material.Editor(a.th, &a.accentHexEditor, "自定义 #RRGGBB")
+										ed.Color = v.pal.Text
+										ed.HintColor = v.pal.Muted
+										ed.TextSize = unit.Sp(12)
+										return ed.Layout(gtx)
+									})
+								})
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return a.pillButton(gtx, v.pal, &a.btnAccentHexApply, "应用色值", false, func() {
+									if c := config.NormalizeAccentColor(a.accentHexEditor.Text()); strings.HasPrefix(c, "#") {
+										a.sendControl(protocol.ControlRequest{Action: "set_accent_color", AccentColor: &c})
+									} else {
+										a.setError("强调色格式需为 #RRGGBB")
+									}
+								})
+							}),
+						)
 					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1468,15 +1741,22 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 							)
 						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+				)
+			})
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			return a.settingsCard(gtx, v.pal, "界面字体", func(gtx layout.Context) layout.Dimensions {
+				uiFam := strings.TrimSpace(snap.UIFontFamily)
+				hasCustom := uiFam != "" && !strings.EqualFold(uiFam, "Microsoft YaHei UI")
+				dispFam := "默认 (Barlow + 微软雅黑)"
+				if hasCustom {
+					dispFam = uiFam
+				}
+				curW := config.NormalizeUIFontWeight(snap.UIFontWeight)
+				curSz := config.NormalizeUIFontSize(snap.UIFontSize)
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						uiFam := strings.TrimSpace(snap.UIFontFamily)
-						hasCustom := uiFam != "" && !strings.EqualFold(uiFam, "Microsoft YaHei UI")
-						dispFam := "Microsoft YaHei UI"
-						if hasCustom {
-							dispFam = uiFam
-						}
-						return a.settingsRow(gtx, v.pal, "界面字体", func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "字体族", func(gtx layout.Context) layout.Dimensions {
 							children := []layout.FlexChild{
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									lbl := material.Label(a.th, unit.Sp(13), dispFam)
@@ -1501,7 +1781,7 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return a.pillButton(gtx, v.pal, &a.btnUIFontDefault, "恢复默认", false, func() {
 											empty := ""
-											a.sendControl(protocol.ControlRequest{Action: "set_ui_font", UIFontFamily: &empty})
+											a.sendControl(protocol.ControlRequest{Action: "set_ui_typography", UIFontFamily: &empty})
 										})
 									}),
 								)
@@ -1509,7 +1789,185 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 						})
 					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "字重", func(gtx layout.Context) layout.Dimensions {
+							return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), len(weightOpts), func(gtx layout.Context, i int) layout.Dimensions {
+								opt := weightOpts[i]
+								return a.pillButton(gtx, v.pal, &a.uiWeightClicks[i], opt.label, curW == opt.w, func() {
+									w := opt.w
+									a.sendControl(protocol.ControlRequest{Action: "set_ui_typography", UIFontWeight: &w})
+								})
+							})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "字号", func(gtx layout.Context) layout.Dimensions {
+							return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), len(uiSizeOpts), func(gtx layout.Context, i int) layout.Dimensions {
+								sz := uiSizeOpts[i]
+								return a.pillButton(gtx, v.pal, &a.uiSizeClicks[i], fmt.Sprintf("%d", sz), curSz == sz, func() {
+									vSz := sz
+									a.sendControl(protocol.ControlRequest{Action: "set_ui_typography", UIFontSize: &vSz})
+								})
+							})
+						})
+					}),
 				)
+			})
+		},
+		func(gtx layout.Context) layout.Dimensions {
+			return a.settingsCard(gtx, v.pal, "播放页歌词", func(gtx layout.Context) layout.Dimensions {
+				bgMode := config.NormalizeLyricsBackground(snap.LyricsBackground)
+				bgLabel := "模糊封面"
+				for _, bo := range bgOpts {
+					if bo.id == bgMode {
+						bgLabel = bo.label
+						break
+					}
+				}
+				npFam := strings.TrimSpace(snap.NPLyricFontFamily)
+				hasCustomNP := npFam != "" && !strings.EqualFold(npFam, "Microsoft YaHei UI")
+				dispNP := "默认 (Barlow + 微软雅黑)"
+				if hasCustomNP {
+					dispNP = npFam
+				}
+				npW := config.NormalizeNPLyricFontWeight(snap.NPLyricFontWeight)
+				npSz := config.NormalizeNPLyricFontSize(snap.NPLyricFontSize)
+
+				children := []layout.FlexChild{
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "歌词背景", func(gtx layout.Context) layout.Dimensions {
+							ic := a.icons.ExpandMore
+							if a.npBgDropdownOpen {
+								ic = a.icons.ExpandLess
+							}
+							return a.pillIconButton(gtx, v.pal, &a.btnNpBgToggle, ic, bgLabel, a.npBgDropdownOpen, func() {
+								a.npBgDropdownOpen = !a.npBgDropdownOpen
+							})
+						})
+					}),
+				}
+				if a.npBgDropdownOpen {
+					children = append(children,
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawBox(gtx, gtx.Dp(unit.Dp(10)), v.pal.InputBg, v.pal.Border, 1, true, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									rows := make([]layout.FlexChild, 0, len(bgOpts))
+									for i, bo := range bgOpts {
+										idx := i
+										opt := bo
+										sel := opt.id == bgMode
+										rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											clk := &a.npBgMenuClicks[idx]
+											if clk.Clicked(gtx) {
+												a.npBgDropdownOpen = false
+												a.npBgDropdownAnim = 0
+												modeVal := opt.id
+												a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", LyricsBackground: &modeVal})
+											}
+											return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												hover, _ := a.animState(clk)
+												bg := scaleColorAlpha(v.pal.CardHover, hover)
+												fg := v.pal.Text
+												if sel {
+													bg = v.pal.AccentSoft
+													fg = v.pal.Accent
+												}
+												return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
+													return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														lbl := material.Label(a.th, unit.Sp(13), opt.label)
+														lbl.Color = fg
+														if sel {
+															lbl.Font.Weight = font.SemiBold
+														}
+														return lbl.Layout(gtx)
+													})
+												})
+											})
+										}))
+									}
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+								})
+							})
+						}),
+					)
+				}
+				children = append(children,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "歌词字体", func(gtx layout.Context) layout.Dimensions {
+							row := []layout.FlexChild{
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Label(a.th, unit.Sp(13), dispNP)
+									lbl.Color = v.pal.Muted
+									lbl.MaxLines = 1
+									return lbl.Layout(gtx)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.pillButton(gtx, v.pal, &a.btnNpLyricFontPicker, "选择字体", false, func() {
+										cur := npFam
+										if cur == "" {
+											cur = "Microsoft YaHei UI"
+										}
+										a.openFontPicker(cur, "np_lyric")
+									})
+								}),
+							}
+							if hasCustomNP {
+								row = append(row,
+									layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.pillButton(gtx, v.pal, &a.btnNpLyricFontDefault, "恢复默认", false, func() {
+											empty := ""
+											a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontFamily: &empty})
+										})
+									}),
+								)
+							}
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "歌词字重", func(gtx layout.Context) layout.Dimensions {
+							return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), len(weightOpts), func(gtx layout.Context, i int) layout.Dimensions {
+								opt := weightOpts[i]
+								return a.pillButton(gtx, v.pal, &a.npLyricWeightClicks[i], opt.label, npW == opt.w, func() {
+									w := opt.w
+									a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontWeight: &w})
+								})
+							})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, fmt.Sprintf("歌词字号 (%d sp)", int(npSz)), func(gtx layout.Context) layout.Dimensions {
+							return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), len(npSizeOpts)+2, func(gtx layout.Context, i int) layout.Dimensions {
+								if i == 0 {
+									return a.pillButton(gtx, v.pal, &a.btnNpLyricSizeMinus, "-", false, func() {
+										next := config.NormalizeNPLyricFontSize(npSz - 1)
+										a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontSize: &next})
+									})
+								}
+								if i <= len(npSizeOpts) {
+									sz := npSizeOpts[i-1]
+									return a.pillButton(gtx, v.pal, &a.npLyricSizeClicks[i-1], fmt.Sprintf("%d", int(sz)), math.Abs(float64(npSz-sz)) < 0.2, func() {
+										vSz := sz
+										a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontSize: &vSz})
+									})
+								}
+								return a.pillButton(gtx, v.pal, &a.btnNpLyricSizePlus, "+", false, func() {
+									next := config.NormalizeNPLyricFontSize(npSz + 1)
+									a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontSize: &next})
+								})
+							})
+						})
+					}),
+				)
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 			})
 		},
 		func(gtx layout.Context) layout.Dimensions {
@@ -1851,10 +2309,26 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 	inNP := v.npAnim > 0.5
 	pal := v.pal
 	panelBg := pal.Bg
-	bottomInset := unit.Dp(64)
+	borderCol := pal.Border
+	cardBg := pal.Card
+	bottomInset := unit.Dp(68)
 	if inNP {
 		pal = darkPalette()
-		panelBg = color.NRGBA{R: 0x18, G: 0x18, B: 0x1D, A: 0xFF}
+		bgMode := config.NormalizeLyricsBackground(v.snap.LyricsBackground)
+		if bgMode == "off" {
+			panelBg = color.NRGBA{R: 28, G: 29, B: 34, A: 244}
+		} else {
+			var curURL string
+			if v.snap.Current != nil {
+				curURL = v.snap.Current.PicURL
+			}
+			hero := a.covers.GetHero(curURL)
+			tinted := lerpNRGBA(color.NRGBA{R: 22, G: 23, B: 28, A: 240}, hero.Palette[0], 0.24)
+			tinted.A = 236
+			panelBg = tinted
+		}
+		borderCol = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
+		cardBg = color.NRGBA{R: 255, G: 255, B: 255, A: 20}
 		bottomInset = 0
 	}
 
@@ -1868,6 +2342,20 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 	if showingOrig {
 		displayList = v.snap.OrigQueue
 		activeIdx = v.snap.OrigQueueIndex
+	}
+
+	// Only show tracks strictly AFTER the current active track under "即将播放".
+	baseOffset := 0
+	if activeIdx >= 0 && activeIdx < len(displayList) {
+		baseOffset = activeIdx + 1
+	} else if v.snap.Current != nil && len(displayList) > 0 {
+		if found := findTrackByID(displayList, v.snap.Current.ID); found >= 0 {
+			baseOffset = found + 1
+		}
+	}
+	var upcoming []protocol.Track
+	if baseOffset < len(displayList) {
+		upcoming = displayList[baseOffset:]
 	}
 
 	var curID int64
@@ -1885,9 +2373,9 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 				}
 				return a.btnQueueScrim.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					sz := gtx.Constraints.Max
-					baseScrim := 72.0
+					baseScrim := 68.0
 					if inNP {
-						baseScrim = 110.0
+						baseScrim = 92.0
 					}
 					scrimA := uint8(math.Round(baseScrim * float64(e)))
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 0, G: 0, B: 0, A: scrimA}, clip.Rect{Max: sz}.Op())
@@ -1895,7 +2383,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 				})
 			}),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				w := gtx.Dp(unit.Dp(368))
+				w := gtx.Dp(unit.Dp(360))
 				xOff := int(math.Round(float64(1-e) * float64(w)))
 				tStack := op.Offset(image.Pt(xOff, 0)).Push(gtx.Ops)
 				defer tStack.Pop()
@@ -1903,27 +2391,17 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 				gtx.Constraints.Min = image.Pt(w, gtx.Constraints.Max.Y)
 				gtx.Constraints.Max = image.Pt(w, gtx.Constraints.Max.Y)
 				paint.FillShape(gtx.Ops, panelBg, clip.Rect{Max: gtx.Constraints.Max}.Op())
-				paint.FillShape(gtx.Ops, pal.Border, clip.Rect{Max: image.Pt(1, gtx.Constraints.Max.Y)}.Op())
+				paint.FillShape(gtx.Ops, borderCol, clip.Rect{Max: image.Pt(1, gtx.Constraints.Max.Y)}.Op())
 
-				return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											lbl := material.Label(a.th, unit.Sp(18), "即将播放")
-											lbl.Font.Weight = font.Bold
-											lbl.Color = pal.Text
-											return lbl.Layout(gtx)
-										}),
-										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											lbl := material.Label(a.th, unit.Sp(12), fmt.Sprintf("%d 首", len(displayList)))
-											lbl.Color = pal.Muted
-											return lbl.Layout(gtx)
-										}),
-									)
+									lbl := material.Label(a.th, unit.Sp(17), "正在播放")
+									lbl.Font.Weight = font.Bold
+									lbl.Color = pal.Text
+									return lbl.Layout(gtx)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -1932,13 +2410,28 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 												return layout.Dimensions{}
 											}
 											return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												return a.pillButton(gtx, pal, &a.btnQueueClear, "清空", false, func() {
+												if a.btnQueueClear.Clicked(gtx) {
 													a.sendControl(protocol.ControlRequest{Action: "clear_queue"})
+												}
+												return a.btnQueueClear.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													hover, _ := a.animState(&a.btnQueueClear)
+													bg := scaleColorAlpha(pal.CardHover, hover)
+													if inNP {
+														bg = scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 26}, hover)
+													}
+													return drawBox(gtx, gtx.Dp(unit.Dp(6)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+														return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(5), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+															lbl := material.Label(a.th, unit.Sp(12), "清空")
+															lbl.Color = lerpNRGBA(scaleColorAlpha(pal.Text, 0.65), pal.Text, hover)
+															lbl.MaxLines = 1
+															return lbl.Layout(gtx)
+														})
+													})
 												})
 											})
 										}),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return a.iconComponentButton(gtx, &a.btnQueueClose, a.icons.Clear, unit.Dp(20), pal.Muted, pal.Text, pal.Accent, pal.CardHover, false, false, func() {
+											return a.iconComponentButton(gtx, &a.btnQueueClose, a.icons.Clear, unit.Dp(20), pal.Muted, pal.Text, pal.Text, pal.CardHover, false, false, func() {
 												a.queueOpen = false
 											})
 										}),
@@ -1947,76 +2440,133 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 							)
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if !isShuffle || len(v.snap.OrigQueue) == 0 {
+							if v.snap.Current == nil {
 								return layout.Dimensions{}
 							}
+							cur := *v.snap.Current
 							return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return a.pillButton(gtx, pal, &a.btnQueueOrderShuf, "随机顺序", !showingOrig, func() {
-											a.queueShowOrig = false
-										})
-									}),
-									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return a.pillButton(gtx, pal, &a.btnQueueOrderOrig, "原始顺序", showingOrig, func() {
-											a.queueShowOrig = true
-										})
-									}),
-								)
+								return drawBox(gtx, gtx.Dp(unit.Dp(10)), cardBg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return a.coverBox(gtx, pal, cur.PicURL, 44, 7, 96)
+											}),
+											layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+												return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														lbl := material.Label(a.th, unit.Sp(14), cur.Name)
+														lbl.Font.Weight = font.SemiBold
+														lbl.Color = pal.Text
+														lbl.MaxLines = 1
+														return lbl.Layout(gtx)
+													}),
+													layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														lbl := material.Label(a.th, unit.Sp(12), cur.Artist)
+														lbl.Color = pal.Muted
+														lbl.MaxLines = 1
+														return lbl.Layout(gtx)
+													}),
+												)
+											}),
+										)
+									})
+								})
 							})
 						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Label(a.th, unit.Sp(17), "即将播放")
+											lbl.Font.Weight = font.Bold
+											lbl.Color = pal.Text
+											return lbl.Layout(gtx)
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Label(a.th, unit.Sp(12), fmt.Sprintf("%d首", len(upcoming)))
+											lbl.Color = pal.Muted
+											return lbl.Layout(gtx)
+										}),
+									)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if !isShuffle || len(v.snap.OrigQueue) == 0 {
+										return layout.Dimensions{}
+									}
+									if a.btnQueueOrderMode.Clicked(gtx) {
+										a.queueShowOrig = !a.queueShowOrig
+									}
+									modeLabel := "随机序"
+									if showingOrig {
+										modeLabel = "原始序"
+									}
+									return a.btnQueueOrderMode.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										hover, _ := a.animState(&a.btnQueueOrderMode)
+										idleCol := scaleColorAlpha(pal.Text, 0.65)
+										hoverCol := scaleColorAlpha(pal.Text, 0.95)
+										col := lerpNRGBA(idleCol, hoverCol, hover)
+										hoverBgCol := pal.CardHover
+										if inNP {
+											hoverBgCol = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
+										}
+										bg := scaleColorAlpha(hoverBgCol, hover)
+										return drawBox(gtx, gtx.Dp(unit.Dp(6)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+											return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(5), Left: unit.Dp(7), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return drawIcon(gtx, a.icons.SwapVert, unit.Dp(14), col)
+													}),
+													layout.Rigid(layout.Spacer{Width: unit.Dp(3)}.Layout),
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														lbl := material.Label(a.th, unit.Sp(12), modeLabel)
+														lbl.Color = col
+														lbl.MaxLines = 1
+														return lbl.Layout(gtx)
+													}),
+												)
+											})
+										})
+									})
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-							if len(displayList) == 0 {
-								return a.centerMsg(gtx, pal, "播放队列为空")
+							if len(upcoming) == 0 {
+								return a.centerMsg(gtx, pal, "后面没有待播歌曲")
 							}
-							if len(a.queueRowClicks) != len(displayList) {
-								a.queueRowClicks = make([]queueRowWidgets, len(displayList))
+							if len(a.queueRowClicks) != len(upcoming) {
+								a.queueRowClicks = make([]queueRowWidgets, len(upcoming))
 							}
 
-							centerKey := fmt.Sprintf("%d:%d:%v:%d", curID, activeIdx, showingOrig, len(displayList))
-							if activeIdx >= 0 && activeIdx < len(displayList) && (justOpened || (v.queueOpen && centerKey != a.lastQueueCenterKey)) {
+							centerKey := fmt.Sprintf("%d:%d:%v:%d", curID, baseOffset, showingOrig, len(upcoming))
+							if justOpened || (v.queueOpen && centerKey != a.lastQueueCenterKey) {
 								a.lastQueueCenterKey = centerKey
-								rowH := gtx.Dp(unit.Dp(54))
-								if rowH < 1 {
-									rowH = 54
-								}
-								visibleRows := gtx.Constraints.Max.Y / rowH
-								if visibleRows < 1 {
-									visibleRows = 1
-								}
-								first := activeIdx - (visibleRows-1)/2
-								maxFirst := len(displayList) - visibleRows
-								if maxFirst < 0 {
-									maxFirst = 0
-								}
-								if first > maxFirst {
-									first = maxFirst
-								}
-								if first < 0 {
-									first = 0
-								}
 								a.queueList.List.Position = layout.Position{
-									First:     first,
+									First:     0,
 									Offset:    0,
 									BeforeEnd: true,
 								}
 							}
 
 							ls := material.List(a.th, &a.queueList)
-							return ls.Layout(gtx, len(displayList), func(gtx layout.Context, idx int) layout.Dimensions {
-								tr := displayList[idx]
-								rw := &a.queueRowClicks[idx]
-								isCur := idx == activeIdx
+							return ls.Layout(gtx, len(upcoming), func(gtx layout.Context, relIdx int) layout.Dimensions {
+								trueIdx := baseOffset + relIdx
+								tr := upcoming[relIdx]
+								rw := &a.queueRowClicks[relIdx]
 								if rw.playBtn.Clicked(gtx) {
 									if showingOrig {
-										a.sendControl(protocol.ControlRequest{Action: "play_orig_index", OrigIndex: idx})
+										a.sendControl(protocol.ControlRequest{Action: "play_orig_index", OrigIndex: trueIdx})
 									} else {
-										a.sendControl(protocol.ControlRequest{Action: "play_index", Index: idx})
+										a.sendControl(protocol.ControlRequest{Action: "play_index", Index: trueIdx})
 									}
 								}
-								removeIdx := idx
+								removeIdx := trueIdx
 								if showingOrig {
 									removeIdx = findTrackByID(v.snap.Queue, tr.ID)
 								}
@@ -2029,19 +2579,20 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 								if remHover > rowHover {
 									rowHover = remHover
 								}
-								bg := scaleColorAlpha(pal.CardHover, rowHover)
-								if isCur {
-									bg = pal.AccentSoft
+								hoverRowBg := pal.CardHover
+								if inNP {
+									hoverRowBg = color.NRGBA{R: 255, G: 255, B: 255, A: 18}
 								}
+								bg := scaleColorAlpha(hoverRowBg, rowHover)
 								dims := layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
-										return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 												layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 													return rw.playBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 														return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																return a.coverBox(gtx, pal, tr.PicURL, 38, 6, 96)
+																return a.coverBox(gtx, pal, tr.PicURL, 40, 6, 96)
 															}),
 															layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 															layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -2050,9 +2601,6 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 																		lbl := material.Label(a.th, unit.Sp(13), tr.Name)
 																		lbl.Font.Weight = font.SemiBold
 																		lbl.Color = pal.Text
-																		if isCur {
-																			lbl.Color = pal.Accent
-																		}
 																		lbl.MaxLines = 1
 																		return lbl.Layout(gtx)
 																	}),
@@ -2068,10 +2616,13 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 													})
 												}),
 												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-													if removeIdx < 0 {
-														return layout.Dimensions{}
+													if removeIdx >= 0 && rowHover >= 0.15 {
+														return a.iconButton(gtx, pal, &rw.removeBtn, a.icons.Clear, unit.Dp(16), pal.Muted, false, func() {})
 													}
-													return a.iconButton(gtx, pal, &rw.removeBtn, a.icons.Clear, unit.Dp(16), pal.Muted, false, func() {})
+													lbl := material.Label(a.th, unit.Sp(11), formatDurationMs(tr.DurationMs))
+													lbl.Color = scaleColorAlpha(pal.Muted, 0.85)
+													lbl.MaxLines = 1
+													return lbl.Layout(gtx)
 												}),
 											)
 										})
@@ -2080,7 +2631,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 								a.handleTrackContextHit(gtx, &rw.ctxTag, dims.Size, trackMenuTarget{
 									track:      tr,
 									tracks:     displayList,
-									index:      idx,
+									index:      trueIdx,
 									fromQueue:  true,
 									queueIdx:   removeIdx,
 									inOrigView: showingOrig,
@@ -2115,10 +2666,10 @@ func (a *App) layoutTrackTable(gtx layout.Context, v frameView, tracks []protoco
 			a.playQueue(tracks, idx)
 		}
 		if rw.artistBtn.Clicked(gtx) && tr.Artist != "" {
-			a.openArtistByName(tr.Artist)
+			a.openArtistFromTrack(tr, 0)
 		}
 		if rw.albumBtn.Clicked(gtx) && tr.Album != "" {
-			a.openAlbumByName(tr.Album)
+			a.openAlbumFromTrack(tr)
 		}
 		if rw.heartBtn.Clicked(gtx) {
 			a.toggleTrackLike(tr.ID, !tr.Liked)
@@ -2261,14 +2812,14 @@ func (a *App) layoutTrackTable(gtx layout.Context, v frameView, tracks []protoco
 func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
 	winW := gtx.Constraints.Max.X
-	h := gtx.Dp(unit.Dp(64))
+	h := gtx.Dp(unit.Dp(68))
 	gtx.Constraints.Min.Y = h
 	gtx.Constraints.Max.Y = h
 	paint.FillShape(gtx.Ops, v.pal.BottomBar, clip.Rect{Max: gtx.Constraints.Max}.Op())
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			return layout.Inset{Top: unit.Dp(5), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(3), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(0.33, func(gtx layout.Context) layout.Dimensions {
 						leftW := gtx.Constraints.Max.X
@@ -2286,9 +2837,9 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 							a.showNowPlaying = true
 						}
 						if a.btnMiniArtist.Clicked(gtx) && snap.Current != nil && artist != "" {
-							a.openArtistByName(artist)
+							a.openArtistFromTrack(*snap.Current, 0)
 						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						leftDims := layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.btnMiniCover.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									hover, _ := a.animState(&a.btnMiniCover)
@@ -2340,7 +2891,7 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 											lbl := material.Label(a.th, unit.Sp(12), artist)
 											lbl.Color = v.pal.Muted
 											if snap.Current != nil {
-												lbl.Color = lerpNRGBA(v.pal.Muted, v.pal.Accent, hover)
+												lbl.Color = lerpNRGBA(v.pal.Muted, v.pal.Text, hover)
 											}
 											lbl.MaxLines = 1
 											return lbl.Layout(gtx)
@@ -2382,16 +2933,23 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 								return renderHeart(gtx)
 							}),
 						)
+						if snap.Current != nil {
+							a.handleTrackContextHit(gtx, &a.miniTrackCtxTag, leftDims.Size, trackMenuTarget{
+								track:  *snap.Current,
+								tracks: snap.Queue,
+								index:  snap.QueueIndex,
+							})
+						}
+						return leftDims
 					}),
 					layout.Flexed(0.34, func(gtx layout.Context) layout.Dimensions {
 						gtx.Constraints.Min.X = gtx.Constraints.Max.X
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									modeActive := snap.PlayMode != "" && snap.PlayMode != "list"
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return a.iconComponentButton(gtx, &a.btnMiniMode, a.modeIcon(snap.PlayMode), unit.Dp(19), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, modeActive, modeActive, func() {
+											return a.iconComponentButton(gtx, &a.btnMiniMode, a.modeIcon(snap.PlayMode), unit.Dp(19), v.pal.Muted, v.pal.Text, v.pal.Text, v.pal.CardHover, false, false, func() {
 												a.sendControl(protocol.ControlRequest{Action: "mode", Mode: nextMode(snap.PlayMode)})
 											})
 										}),
@@ -2437,26 +2995,28 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 											})
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return a.lyricComponentButton(gtx, &a.btnMiniLyric, v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, snap.LyricEnabled, func() {
-												a.userToggleDesktopLyric()
-											})
-										}),
 									}
 									if snap.LyricEnabled {
 										children = append(children,
-											layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												ic := a.icons.Lock
-												if !snap.LyricLocked {
-													ic = a.icons.LockOpen
+												ic := a.icons.LockOpen
+												if snap.LyricLocked {
+													ic = a.icons.Lock
 												}
-												return a.iconComponentButton(gtx, &a.btnMiniLock, ic, unit.Dp(17), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, !snap.LyricLocked, false, func() {
+												return a.iconComponentButton(gtx, &a.btnMiniLock, ic, unit.Dp(17), v.pal.Muted, v.pal.Text, v.pal.Text, v.pal.CardHover, snap.LyricLocked, false, func() {
 													a.sendControl(protocol.ControlRequest{Action: "lyric_lock"})
 												})
 											}),
+											layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
 										)
 									}
+									children = append(children,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.lyricComponentButton(gtx, &a.btnMiniLyric, v.pal.Muted, v.pal.Text, v.pal.Text, v.pal.CardHover, snap.LyricEnabled, func() {
+												a.userToggleDesktopLyric()
+											})
+										}),
+									)
 									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 								})
 							}),
@@ -2676,16 +3236,28 @@ func (a *App) layoutVolumeSlider(gtx layout.Context, v frameView, dpWidth int, i
 	for scrollTag != nil {
 		ev, ok := gtx.Event(pointer.Filter{
 			Target:  scrollTag,
-			Kinds:   pointer.Scroll,
+			Kinds:   pointer.Scroll | pointer.Enter | pointer.Leave,
 			ScrollY: pointer.ScrollRange{Min: -120, Max: 120},
 		})
 		if !ok {
 			break
 		}
 		pe, ok := ev.(pointer.Event)
-		if !ok || pe.Kind != pointer.Scroll {
+		if !ok {
 			continue
 		}
+		if pe.Kind == pointer.Enter {
+			a.miniVolHovered = true
+			continue
+		}
+		if pe.Kind == pointer.Leave {
+			a.miniVolHovered = false
+			continue
+		}
+		if pe.Kind != pointer.Scroll {
+			continue
+		}
+		a.miniVolHoverUntil = now.Add(900 * time.Millisecond)
 		// Gio Windows maps WM_MOUSEWHEEL up to negative Scroll.Y (-120) and down to positive (+120).
 		delta := 0.0
 		if pe.Scroll.Y < 0 {
@@ -2790,8 +3362,16 @@ func (a *App) layoutVolumeSlider(gtx layout.Context, v frameView, dpWidth int, i
 			if gtx.Constraints.Max.X >= w {
 				gtx.Constraints.Min.X = w
 			}
+			showPct := dragging || a.miniVolHovered || now.Before(a.volHoldUntil) || now.Before(a.miniVolHoverUntil)
+			if showPct && !dragging && !a.miniVolHovered && now.Before(a.miniVolHoverUntil) {
+				gtx.Execute(op.InvalidateCmd{At: a.miniVolHoverUntil})
+			}
 			lbl := material.Label(a.th, unit.Sp(11), fmt.Sprintf("%d%%", pct))
-			lbl.Color = iconCol
+			if showPct {
+				lbl.Color = iconCol
+			} else {
+				lbl.Color = color.NRGBA{}
+			}
 			lbl.MaxLines = 1
 			return lbl.Layout(gtx)
 		}),
@@ -3144,33 +3724,27 @@ func (a *App) lyricComponentButton(gtx layout.Context, clk *widget.Clickable, id
 			px := gtx.Dp(unit.Dp(28))
 			sz := image.Pt(px, px)
 			gtx.Constraints = layout.Exact(sz)
-			if hover > 0.01 && hoverBg.A > 0 {
-				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, hover))
+			bgAlpha := hover
+			if active {
+				bgAlpha = 0.85
+				if hover > bgAlpha {
+					bgAlpha = hover
+				}
+			}
+			if bgAlpha > 0.01 && hoverBg.A > 0 {
+				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, bgAlpha))
 			}
 			col := lerpNRGBA(idleCol, hoverCol, hover)
 			if active {
-				bright := lerpNRGBA(activeCol, color.NRGBA{R: 255, G: 255, B: 255, A: activeCol.A}, 0.18)
-				col = lerpNRGBA(activeCol, bright, hover)
+				col = activeCol
 			}
 			layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Label(a.th, unit.Sp(14), "词")
-					lbl.Font.Weight = font.Bold
-					lbl.Color = col
-					lbl.MaxLines = 1
-					return lbl.Layout(gtx)
-				})
+				lbl := material.Label(a.th, unit.Sp(14), "词")
+				lbl.Font.Weight = font.Bold
+				lbl.Color = col
+				lbl.MaxLines = 1
+				return lbl.Layout(gtx)
 			})
-			if active {
-				dotD := gtx.Dp(unit.Dp(4))
-				if dotD < 3 {
-					dotD = 3
-				}
-				dotX := (sz.X - dotD) / 2
-				dotY := sz.Y - dotD
-				dotRect := image.Rect(dotX, dotY, dotX+dotD, dotY+dotD)
-				paint.FillShape(gtx.Ops, activeCol, clip.Ellipse(dotRect).Op(gtx.Ops))
-			}
 			return layout.Dimensions{Size: sz}
 		})
 	})
@@ -3235,7 +3809,7 @@ func (a *App) pillButton(gtx layout.Context, pal ThemePalette, clk *widget.Click
 				borderW = 0
 			}
 			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, border, borderW, false, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(7), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Label(a.th, unit.Sp(13), text)
 					lbl.Color = fg
 					if active {
@@ -3268,7 +3842,7 @@ func (a *App) pillIconButton(gtx layout.Context, pal ThemePalette, clk *widget.C
 				borderW = 0
 			}
 			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, border, borderW, false, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(13)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(7), Left: unit.Dp(12), Right: unit.Dp(13)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return drawIcon(gtx, ic, unit.Dp(16), fg)
@@ -4244,11 +4818,15 @@ func (a *App) layoutFontPickerModal(gtx layout.Context, v frameView) layout.Dime
 		return layout.Dimensions{}
 	}
 	isUITarget := v.fontPickerTarget == "ui"
+	isNPLyricTarget := v.fontPickerTarget == "np_lyric"
 	modalTitle := "选择歌词字体"
 	curFamily := strings.TrimSpace(v.snap.LyricFontFamily)
 	if isUITarget {
 		modalTitle = "选择界面字体"
 		curFamily = strings.TrimSpace(v.snap.UIFontFamily)
+	} else if isNPLyricTarget {
+		modalTitle = "选择播放页歌词字体"
+		curFamily = strings.TrimSpace(v.snap.NPLyricFontFamily)
 	}
 	if curFamily == "" {
 		curFamily = "Microsoft YaHei UI"
@@ -4259,7 +4837,9 @@ func (a *App) layoutFontPickerModal(gtx layout.Context, v frameView) layout.Dime
 			return
 		}
 		if isUITarget {
-			a.sendControl(protocol.ControlRequest{Action: "set_ui_font", UIFontFamily: &trimmed})
+			a.sendControl(protocol.ControlRequest{Action: "set_ui_typography", UIFontFamily: &trimmed})
+		} else if isNPLyricTarget {
+			a.sendControl(protocol.ControlRequest{Action: "set_np_lyric_style", NPLyricFontFamily: &trimmed})
 		} else {
 			a.sendControl(protocol.ControlRequest{Action: "set_lyric_style", LyricFontFamily: trimmed})
 		}
@@ -4784,6 +5364,7 @@ func (a *App) layoutTrackContextMenu(gtx layout.Context, v frameView) layout.Dim
 						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							clk := &a.ctxMenuClicks[idx]
 							if clk.Clicked(gtx) {
+								a.ctxMenuAnim = 0
 								it.action()
 							}
 							return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -4835,13 +5416,12 @@ func (a *App) layoutQualityMenu(gtx layout.Context, v frameView) layout.Dimensio
 	activeRowBg := v.pal.AccentSoft
 	activeCol := v.pal.Accent
 	if inNP {
-		npPal := darkPalette()
 		cardBg = color.NRGBA{R: 26, G: 28, B: 34, A: 246}
 		cardBorder = color.NRGBA{R: 255, G: 255, B: 255, A: 30}
 		textCol = color.NRGBA{R: 247, G: 247, B: 248, A: 255}
 		hoverRowBg = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
-		activeRowBg = npPal.AccentSoft
-		activeCol = npPal.Accent
+		activeRowBg = color.NRGBA{R: 255, G: 255, B: 255, A: 36}
+		activeCol = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
 	}
 
 	menuW := gtx.Dp(unit.Dp(148))
@@ -4863,6 +5443,7 @@ func (a *App) layoutQualityMenu(gtx layout.Context, v frameView) layout.Dimensio
 					clk := &a.qualityMenuClicks[idx]
 					if v.qualityMenuOpen && clk.Clicked(gtx) {
 						a.qualityMenuOpen = false
+						a.qualityMenuAnim = 0
 						a.sendControl(protocol.ControlRequest{Action: "quality", Quality: tier.id})
 					}
 					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {

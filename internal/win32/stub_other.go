@@ -62,6 +62,8 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
+func AllowForeground() {}
+
 func FocusWindowByTitle(title string) bool { return false }
 
 func SetAppUserModelID(appID string) {}
@@ -90,6 +92,14 @@ type AudioDeviceInfo struct {
 
 func ResolveFontFiles(family string) (regularPath string, regularFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
 	return "", 0, "", 0, false
+}
+
+func ResolveFontFilesForWeight(family string, baseWeight int) (basePath string, baseFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
+	return "", 0, "", 0, false
+}
+
+func SystemAccentColor() (r, g, b uint8, ok bool) {
+	return 0, 0, 0, false
 }
 
 func QueryAudioEnv(selectedDeviceID string) (devices []AudioDeviceInfo, sysVolPct int, sysMuted bool, spatialActive bool) {

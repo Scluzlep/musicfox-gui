@@ -115,20 +115,28 @@ func TestQueueDrawerAutoCenterAndShuffleOrigToggle(t *testing.T) {
 	a.queueOpen = true
 	a.queueAnim = 1
 	var r input.Router
-	renderTestFrame(a, &r, time.Now())
+	now := time.Now()
+	renderTestFrame(a, &r, now)
 
-	// Drawer list height is ~600px (~11 rows of 54px); activeIdx 24 should center around First ~19.
-	firstShuf := a.queueList.List.Position.First
-	if firstShuf < 15 || firstShuf > 23 {
-		t.Fatalf("expected shuffle queue auto-centered near index 24, got First=%d", firstShuf)
+	// Upcoming-only list displays strictly tracks after QueueIndex=24 -> 15 tracks starting at top (First=0).
+	if len(a.queueRowClicks) != 15 {
+		t.Fatalf("expected 15 upcoming shuffle rows after index 24, got %d", len(a.queueRowClicks))
+	}
+	if a.queueList.List.Position.First != 0 {
+		t.Fatalf("expected upcoming queue to reset to top First=0, got %d", a.queueList.List.Position.First)
 	}
 
-	// Switch to original order view -> activeIdx 15 should re-center near ~10.
-	a.queueShowOrig = true
-	renderTestFrame(a, &r, time.Now().Add(20*time.Millisecond))
-	firstOrig := a.queueList.List.Position.First
-	if firstOrig < 6 || firstOrig > 14 {
-		t.Fatalf("expected original queue auto-centered near index 15, got First=%d", firstOrig)
+	// Single borderless toggle switches to original order view -> next frame renders 24 upcoming tracks after OrigQueueIndex=15.
+	a.btnQueueOrderMode.Click()
+	now = now.Add(20 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if !a.queueShowOrig {
+		t.Fatalf("expected btnQueueOrderMode click to enable queueShowOrig")
+	}
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.queueRowClicks) != 24 {
+		t.Fatalf("expected 24 upcoming original rows after index 15, got %d", len(a.queueRowClicks))
 	}
 }
 
@@ -901,7 +909,7 @@ func TestConditionalLyricLockAndFullscreenClock(t *testing.T) {
 		t.Fatalf("expected BottomBar Lock button to render when LyricEnabled == true")
 	}
 
-	// 2. NowPlaying Windowed: Lock follows LyricEnabled; Clock button & Clock header NEVER render in Windowed.
+	// 2. NowPlaying Windowed: Lock follows LyricEnabled; Clock button & Clock above cover NEVER render in Windowed.
 	a.showNowPlaying = true
 	a.npAnim = 1
 	a.winMode = app.Windowed
@@ -917,6 +925,9 @@ func TestConditionalLyricLockAndFullscreenClock(t *testing.T) {
 	if a.widgetAnims[&a.btnNpClock] != nil {
 		t.Fatalf("expected NowPlaying Clock toggle hidden in Windowed mode")
 	}
+	if a.lastNpClockRendered {
+		t.Fatalf("expected Clock not to render in Windowed mode")
+	}
 
 	a.snap.ShowClock = true
 	clear(a.widgetAnims)
@@ -926,31 +937,179 @@ func TestConditionalLyricLockAndFullscreenClock(t *testing.T) {
 	if a.widgetAnims[&a.btnNpClock] != nil {
 		t.Fatalf("expected NowPlaying Clock toggle to remain hidden in Windowed mode even when ShowClock=true")
 	}
+	if a.lastNpClockRendered {
+		t.Fatalf("expected Clock above cover not to render in Windowed mode even when ShowClock=true")
+	}
 	if winWithClockFlagPos.Count != winNoClockPos.Count || winWithClockFlagPos.OffsetLast != winNoClockPos.OffsetLast {
-		t.Fatalf("expected Clock header not to render in Windowed mode: pos changed from %+v to %+v", winNoClockPos, winWithClockFlagPos)
+		t.Fatalf("expected Windowed layout unchanged when ShowClock=true")
 	}
 
-	// 3. NowPlaying Fullscreen: Clock toggle appears, and Clock header renders ONLY when ShowClock == true.
+	// 3. NowPlaying Fullscreen: Clock toggle appears, and Clock renders ABOVE album cover ONLY when ShowClock == true.
 	a.winMode = app.Fullscreen
 	a.snap.LyricEnabled = true
 	a.snap.ShowClock = false
 	clear(a.widgetAnims)
 	now = now.Add(16 * time.Millisecond)
 	renderTestFrame(a, &r, now)
-	fsNoClockPos := a.lyricList.List.Position
 	if a.widgetAnims[&a.btnNpLock] == nil {
 		t.Fatalf("expected NowPlaying Lock button visible when LyricEnabled == true")
 	}
 	if a.widgetAnims[&a.btnNpClock] == nil {
 		t.Fatalf("expected NowPlaying Clock toggle visible in Fullscreen mode")
 	}
+	if a.lastNpClockRendered {
+		t.Fatalf("expected Clock hidden when ShowClock=false")
+	}
+	fsNoClockCover := a.lastNpCoverPx
 
 	a.snap.ShowClock = true
 	clear(a.widgetAnims)
 	now = now.Add(16 * time.Millisecond)
 	renderTestFrame(a, &r, now)
-	fsWithClockPos := a.lyricList.List.Position
-	if fsWithClockPos.Count == fsNoClockPos.Count && fsWithClockPos.OffsetLast == fsNoClockPos.OffsetLast {
-		t.Fatalf("expected Clock header to occupy vertical space in Fullscreen when ShowClock=true, pos=%+v", fsWithClockPos)
+	if !a.lastNpClockRendered {
+		t.Fatalf("expected Clock header above album cover to render in Fullscreen when ShowClock=true")
+	}
+	if a.lastNpCoverPx > fsNoClockCover {
+		t.Fatalf("expected Fullscreen clock above cover to fit cleanly without enlarging past cap (%d vs %d)", a.lastNpCoverPx, fsNoClockCover)
+	}
+}
+
+func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
+	reqCh := make(chan protocol.ControlRequest, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil {
+			reqCh <- cr
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	waitCtrl := func(wantAction string) protocol.ControlRequest {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case cr := <-reqCh:
+				if cr.Action == wantAction {
+					return cr
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for control action %q", wantAction)
+			}
+		}
+	}
+
+	// 1. Upcoming row click maps relative index back to true QueueIndex+1+relIdx.
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	tracks := []protocol.Track{
+		{ID: 10, Name: "Track 0", Artist: "A", DurationMs: 180000},
+		{ID: 11, Name: "Track 1", Artist: "B", DurationMs: 190000},
+		{ID: 12, Name: "Track 2", Artist: "C", DurationMs: 200000},
+		{ID: 13, Name: "Track 3", Artist: "D", DurationMs: 210000},
+	}
+	a.snap.PlayMode = "shuffle"
+	a.snap.Queue = tracks
+	a.snap.OrigQueue = tracks
+	a.snap.QueueIndex = 1
+	a.snap.OrigQueueIndex = 1
+	a.snap.Current = &tracks[1]
+	a.queueOpen = true
+	a.queueAnim = 1
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if len(a.queueRowClicks) != 2 {
+		t.Fatalf("expected 2 upcoming rows after QueueIndex=1, got %d", len(a.queueRowClicks))
+	}
+	a.queueRowClicks[0].playBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	crIdx := waitCtrl("play_index")
+	if crIdx.Index != 2 {
+		t.Fatalf("expected clicking first upcoming row to play true index 2, got %d", crIdx.Index)
+	}
+
+	// 2. Focused Space toggles playback when no editor focused; ignored while searchEditor is focused.
+	a.queueOpen = false
+	a.queueAnim = 0
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	r.Queue(key.Event{Name: key.NameSpace, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	_ = waitCtrl("toggle")
+
+	// Focus searchEditor -> Space must NOT trigger toggle.
+	var ops op.Ops
+	now = now.Add(16 * time.Millisecond)
+	gtx := layout.Context{
+		Ops:         &ops,
+		Source:      r.Source(),
+		Now:         now,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: layout.Exact(image.Pt(1120, 740)),
+	}
+	gtx.Execute(key.FocusCmd{Tag: &a.searchEditor})
+	a.renderFrame(gtx)
+	r.Frame(&ops)
+	r.Queue(key.Event{Name: key.NameSpace, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case unexpected := <-reqCh:
+		if unexpected.Action == "toggle" {
+			t.Fatalf("expected Space inside focused editor NOT to trigger play toggle")
+		}
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	// 3. CoverManager pins hero cover across >100 thumbnail evictions & default palette is neutral charcoal.
+	if defaultFluidPalette[0].B > 60 {
+		t.Fatalf("expected neutral charcoal defaultFluidPalette (not bright blue), got %+v", defaultFluidPalette[0])
+	}
+	cm := NewCoverManager(func() {})
+	heroURL := "https://p1.music.126.net/hero.jpg"
+	heroKey := fmt.Sprintf("560|%s", normalizeCoverURL(heroURL, 560))
+	cm.mu.Lock()
+	cm.pinnedKey = heroKey
+	cm.cache[heroKey] = &coverEntry{
+		key:     heroKey,
+		ready:   true,
+		palette: [4]color.NRGBA{{R: 120, G: 80, B: 60, A: 255}},
+	}
+	cm.cache[heroKey].elem = cm.order.PushBack(cm.cache[heroKey])
+	for i := 0; i < 120; i++ {
+		tk := fmt.Sprintf("72|https://p1.music.126.net/thumb%d.jpg?param=72y72", i)
+		e := &coverEntry{key: tk, ready: true}
+		e.elem = cm.order.PushBack(e)
+		cm.cache[tk] = e
+		cm.evictLocked()
+	}
+	_, heroExists := cm.cache[heroKey]
+	cm.mu.Unlock()
+	if !heroExists {
+		t.Fatalf("expected pinned hero cover key to survive >100 thumbnail evictions")
+	}
+
+	// 4. Accent color resolution ("system", "album", "cyber" dark contrast fg, custom hex).
+	sysPal := paletteForThemeWithAccent("dark", "system", color.NRGBA{R: 220, G: 60, B: 90, A: 255}, true, color.NRGBA{}, false)
+	if sysPal.Accent.R < 150 {
+		t.Fatalf("expected system accent in dark mode, got %+v", sysPal.Accent)
+	}
+	albPal := paletteForThemeWithAccent("light", "album", color.NRGBA{}, false, color.NRGBA{R: 180, G: 95, B: 45, A: 255}, true)
+	if albPal.Accent.R <= albPal.Accent.B {
+		t.Fatalf("expected warm album accent tint, got %+v", albPal.Accent)
+	}
+	cyberDark := paletteForThemeWithAccent("dark", "cyber", color.NRGBA{}, false, color.NRGBA{}, false)
+	if cyberDark.AccentFg.R > 30 || cyberDark.AccentFg.G > 30 {
+		t.Fatalf("expected bright cyber dark accent (#DFFF00) to get dark AccentFg, got %+v", cyberDark.AccentFg)
+	}
+	hexPal := paletteForThemeWithAccent("dark", "#ff5577", color.NRGBA{}, false, color.NRGBA{}, false)
+	if hexPal.Accent != (color.NRGBA{R: 0xFF, G: 0x55, B: 0x77, A: 0xFF}) {
+		t.Fatalf("expected custom hex #FF5577, got %+v", hexPal.Accent)
 	}
 }

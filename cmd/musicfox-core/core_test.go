@@ -380,3 +380,128 @@ func TestSuspendHotkeysAndSetHotkeyConflictClearing(t *testing.T) {
 		t.Fatalf("expected all other 4 slots cleared, got %+v", hk)
 	}
 }
+
+func TestV201PlaySourceLyricUnlockAndAppearanceControls(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	// 1. PlayQueueWithSource persists Source and clear_queue clears Source.
+	tracks := []protocol.Track{
+		{ID: 10001, Name: "Track One", Artist: "Artist A", Album: "Album A", AlbumID: 55},
+		{ID: 10002, Name: "Track Two", Artist: "Artist B", Album: "Album B", AlbumID: 56},
+	}
+	src := &protocol.PlaySource{Kind: "playlist", ID: 98765, Name: "Fullest"}
+	if err := client.PlayQueueWithSource(ctx, tracks, 0, false, src); err != nil {
+		t.Fatalf("PlayQueueWithSource failed: %v", err)
+	}
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Source == nil || snap.Source.Kind != "playlist" || snap.Source.ID != 98765 || snap.Source.Name != "Fullest" {
+		t.Fatalf("expected PlaySource playlist/98765/Fullest, got %+v", snap.Source)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "clear_queue"}); err != nil {
+		t.Fatalf("clear_queue failed: %v", err)
+	}
+	snapCleared, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapCleared.Source != nil {
+		t.Fatalf("expected Source to be cleared after clear_queue, got %+v", snapCleared.Source)
+	}
+
+	// 2. Enabling lyrics (from disabled + locked state) automatically unlocks.
+	tr := true
+	fa := false
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &fa}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_lock", Locked: &tr}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &tr}); err != nil {
+		t.Fatal(err)
+	}
+	snapUnlocked, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapUnlocked.LyricEnabled || snapUnlocked.LyricLocked {
+		t.Fatalf("expected LyricEnabled=true, LyricLocked=false when enabling lyrics, got enabled=%v locked=%v", snapUnlocked.LyricEnabled, snapUnlocked.LyricLocked)
+	}
+	// Repeat via toggle: lock -> off -> toggle on -> must unlock.
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_lock", Locked: &tr}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled"}); err != nil {
+		t.Fatal(err)
+	}
+	snapToggled, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapToggled.LyricEnabled || snapToggled.LyricLocked {
+		t.Fatalf("expected toggle on to unlock lyrics, got enabled=%v locked=%v", snapToggled.LyricEnabled, snapToggled.LyricLocked)
+	}
+
+	// 3. Appearance & typography controls round-trip and normalize.
+	for _, accent := range []string{"album", "akari", "#FF5577"} {
+		ac := accent
+		if err := client.Control(ctx, protocol.ControlRequest{Action: "set_accent_color", AccentColor: &ac}); err != nil {
+			t.Fatalf("set_accent_color(%q): %v", accent, err)
+		}
+		st, err := client.State(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.AccentColor != accent {
+			t.Fatalf("AccentColor = %q, want %q", st.AccentColor, accent)
+		}
+	}
+
+	uiFam := "Segoe UI"
+	uiW := 600
+	uiSz := 16
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_ui_typography",
+		UIFontFamily: &uiFam,
+		UIFontWeight: &uiW,
+		UIFontSize:   &uiSz,
+	}); err != nil {
+		t.Fatalf("set_ui_typography: %v", err)
+	}
+
+	npFam := "Microsoft YaHei"
+	npW := 700
+	var npSz float32 = 22
+	npBg := "dynamic"
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:            "set_np_lyric_style",
+		NPLyricFontFamily: &npFam,
+		NPLyricFontWeight: &npW,
+		NPLyricFontSize:   &npSz,
+		LyricsBackground:  &npBg,
+	}); err != nil {
+		t.Fatalf("set_np_lyric_style: %v", err)
+	}
+
+	st, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.UIFontFamily != "Segoe UI" || st.UIFontWeight != 600 || st.UIFontSize != 16 {
+		t.Fatalf("unexpected UI typography: %q w=%d sz=%d", st.UIFontFamily, st.UIFontWeight, st.UIFontSize)
+	}
+	if st.NPLyricFontFamily != "Microsoft YaHei" || st.NPLyricFontWeight != 700 || st.NPLyricFontSize != 22 || st.LyricsBackground != "dynamic" {
+		t.Fatalf("unexpected NP lyric style: %q w=%d sz=%v bg=%q", st.NPLyricFontFamily, st.NPLyricFontWeight, st.NPLyricFontSize, st.LyricsBackground)
+	}
+}
