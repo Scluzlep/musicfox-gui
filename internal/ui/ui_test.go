@@ -16,14 +16,17 @@ import (
 
 	"gioui.org/app"
 	"gioui.org/f32"
+	"gioui.org/font"
 	"gioui.org/io/input"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/io/system"
 	"gioui.org/layout"
 	"gioui.org/op"
+	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
+	"golang.org/x/image/math/fixed"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
@@ -2251,5 +2254,75 @@ func TestDynamicBackgroundBlurSoftOpAndVSyncInvalidate(t *testing.T) {
 			t.Fatalf("expected immediate VSync invalidation (>=60fps) in dynamic Playing mode at DPI %.2f, got wakeup=(%v, %v)", scale, wakeup, ok)
 		}
 		now = now.Add(16 * time.Millisecond)
+	}
+}
+
+func TestShaperAutomaticMultilingualFallback(t *testing.T) {
+	samples := []struct {
+		name string
+		text string
+	}{
+		{"KoreanHangul", "연애의 조건 (LOVE OPTIONS)"},
+		{"JapaneseKanaKanji", "宇多田ヒカル First Love"},
+		{"ChineseUI", "私人 FM"},
+		{"Cyrillic", "Привет мир"},
+		{"Thai", "สวัสดี"},
+		{"Arabic", "مرحبا"},
+		{"Devanagari", "नमस्ते"},
+		{"MusicSymbols", "♪ ♫"},
+	}
+
+	// Test both default font stack and a custom Latin-only UI font stack ("Segoe UI").
+	for _, uiFam := range []string{"", "Segoe UI"} {
+		th, uiTF, npTF := NewThemeWithFonts(uiFam, 400, "", 600)
+		if th == nil || th.Shaper == nil {
+			t.Fatalf("expected valid theme shaper for uiFam=%q", uiFam)
+		}
+		for _, tf := range []font.Typeface{uiTF, npTF} {
+			for _, tc := range samples {
+				th.Shaper.LayoutString(text.Parameters{
+					Font:     font.Font{Typeface: tf, Weight: font.Normal},
+					PxPerEm:  fixed.I(18),
+					MaxWidth: 2000,
+				}, tc.text)
+
+				glyphCount := 0
+				var totalAdv fixed.Int26_6
+				var missing []int
+				idx := 0
+				for {
+					g, ok := th.Shaper.NextGlyph()
+					if !ok {
+						break
+					}
+					if g.Flags&(text.FlagParagraphStart|text.FlagParagraphBreak) != 0 {
+						continue
+					}
+					glyphCount++
+					totalAdv += g.Advance
+					// Low 32 bits of text.GlyphID hold the font's raw OpenType glyph index (0 == .notdef).
+					if uint32(g.ID) == 0 {
+						missing = append(missing, idx)
+					}
+					idx++
+				}
+				if glyphCount == 0 || totalAdv <= 0 {
+					t.Fatalf("uiFam=%q tf=%q sample=%s produced empty layout (count=%d adv=%v)", uiFam, tf, tc.name, glyphCount, totalAdv)
+				}
+				if len(missing) > 0 {
+					t.Fatalf("uiFam=%q tf=%q sample=%s (%q) fell back to .notdef glyph indices %v (rendered tofu box)", uiFam, tf, tc.name, tc.text, missing)
+				}
+			}
+		}
+	}
+}
+
+func TestQuittingSuppressedWhileApplyingUpdate(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.applyingUpdate.Store(true)
+	// Must return cleanly without calling os.Exit(0) when applyingUpdate is true.
+	a.applySnapshotInternal(protocol.PlayerSnapshot{Quitting: true}, false)
+	if !a.applyingUpdate.Load() {
+		t.Fatal("expected applyingUpdate flag to remain true")
 	}
 }

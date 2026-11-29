@@ -1382,6 +1382,17 @@ func LaunchApp(exePath string) error {
 	if err != nil {
 		return err
 	}
+	cmd := exec.Command(absExe)
+	cmd.Dir = filepath.Dir(absExe)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err == nil {
+		if cmd.Process != nil {
+			_ = cmd.Process.Release()
+		}
+		return nil
+	}
 	verbPtr, err := windows.UTF16PtrFromString("open")
 	if err != nil {
 		return err

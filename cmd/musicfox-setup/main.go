@@ -93,8 +93,8 @@ func parseCLIArgs(args []string, exePath string) cliConfig {
 }
 
 func main() {
-	debug.SetMemoryLimit(48 << 20)
-	debug.SetGCPercent(30)
+	debug.SetGCPercent(100)
+	debug.SetMemoryLimit(256 << 20)
 
 	installer.EnableDPIAwareness()
 	installer.SetAppUserModelID(installer.AppUserModelID)

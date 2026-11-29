@@ -8,8 +8,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -681,6 +679,9 @@ func buildDualFontCollection(uiFamily string, uiWeight int, lyricFamily string, 
 			npTypeface = "MusicFoxBarlowLyric, " + npTypeface
 		}
 	}
+	const sysFallbackTail = ", Microsoft YaHei UI, Microsoft YaHei, Segoe UI, Segoe UI Symbol, Segoe UI Emoji, SimSun-ExtB, sans-serif, emoji"
+	uiTypeface += sysFallbackTail
+	npTypeface += sysFallbackTail
 
 	activeFontCache = nextCache
 	return coll, uiTypeface, npTypeface, true
@@ -694,18 +695,16 @@ func applyFontsToTheme(th *material.Theme, uiFamily string, uiWeight int, lyricF
 
 	fontCacheMu.Lock()
 	if ok {
-		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(coll))
+		th.Shaper = text.NewShaper(text.WithCollection(coll))
 		th.Face = uiTF
 	} else {
-		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+		th.Shaper = text.NewShaper(text.WithCollection(gofont.Collection()))
 		th.Face = "Go"
 		uiTF = "Go"
 		npTF = "Go"
 	}
 	fontCacheMu.Unlock()
 
-	runtime.GC()
-	debug.FreeOSMemory()
 	return uiTF, npTF
 }
 

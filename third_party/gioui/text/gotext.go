@@ -285,6 +285,12 @@ func (s *shaperImpl) addFace(f *font.Face, md giofont.Font) {
 	s.faceMeta = append(s.faceMeta, md)
 }
 
+// SetScript implements shaping.FontmapScript so s.segmenter.Split passes each
+// run's Unicode script to s.fontMap before ResolveFace selects fallback fonts.
+func (s *shaperImpl) SetScript(script language.Script) {
+	s.fontMap.SetScript(script)
+}
+
 // ResolveFace allows shaperImpl to implement shaping.FontMap, wrapping its fontMap
 // field and ensuring that any faces loaded as part of the search are registered with
 // ids so that they can be referred to by a GlyphID.

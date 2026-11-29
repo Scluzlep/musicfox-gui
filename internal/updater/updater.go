@@ -695,9 +695,86 @@ func withEnvVars(base []string, overrides map[string]string) []string {
 	return out
 }
 
-// ApplyUpdate invokes beforeExit, then launches the downloaded installer or extracts and applies
-// a portable zip, and terminates the process with exit code 0.
+func isElevationRequiredErr(err error) bool {
+	var errno syscall.Errno
+	return errors.As(err, &errno) && errno == windows.ERROR_ELEVATION_REQUIRED
+}
+
+func launchSetupReal(absAsset, exeDir string, elevate bool) error {
+	if !elevate {
+		cmd := exec.Command(absAsset, "/S", "--launch", "--dir="+exeDir)
+		cmd.Dir = filepath.Dir(absAsset)
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+		}
+		err := cmd.Start()
+		if err == nil {
+			if cmd.Process != nil {
+				_ = cmd.Process.Release()
+			}
+			return nil
+		}
+		if !isElevationRequiredErr(err) {
+			return fmt.Errorf("launch installer: %w", err)
+		}
+	}
+
+	verb, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	file, err := windows.UTF16PtrFromString(absAsset)
+	if err != nil {
+		return err
+	}
+	args, err := windows.UTF16PtrFromString(buildSetupApplyArgs(exeDir))
+	if err != nil {
+		return err
+	}
+	dir, err := windows.UTF16PtrFromString(filepath.Dir(absAsset))
+	if err != nil {
+		return err
+	}
+	if err := windows.ShellExecute(0, verb, file, args, dir, windows.SW_SHOWNORMAL); err != nil {
+		return fmt.Errorf("launch installer: %w", err)
+	}
+	return nil
+}
+
+func launchPortableReal(scriptPath, stagedDir, exeDir string) error {
+	cmd := exec.Command("cmd.exe", "/D", "/C", scriptPath)
+	cmd.Env = withEnvVars(os.Environ(), map[string]string{
+		"MF_STAGE": stagedDir,
+		"MF_DEST":  exeDir,
+	})
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("start portable updater: %w", err)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+// ApplyUpdate launches the downloaded installer or extracts and applies a portable zip
+// FIRST, then invokes beforeExit and terminates the process with exit code 0.
 func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit func()) error {
+	return applyUpdateWithLauncher(assetPath, isPortable, exeDir, beforeExit, launchSetupReal, launchPortableReal, os.Exit)
+}
+
+func applyUpdateWithLauncher(
+	assetPath string,
+	isPortable bool,
+	exeDir string,
+	beforeExit func(),
+	launchSetup func(absAsset, exeDir string, elevate bool) error,
+	launchPortable func(scriptPath, stagedDir, exeDir string) error,
+	exitFn func(int),
+) error {
 	if strings.TrimSpace(exeDir) == "" {
 		exePath, err := os.Executable()
 		if err != nil {
@@ -722,34 +799,16 @@ func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit fu
 			return errors.New("installer path is a directory")
 		}
 
-		verbName := "open"
-		if needsElevationForDir(exeDir) {
-			verbName = "runas"
-		}
-		verb, err := windows.UTF16PtrFromString(verbName)
-		if err != nil {
+		elevate := needsElevationForDir(exeDir)
+		if err := launchSetup(absAsset, exeDir, elevate); err != nil {
 			return err
 		}
-		file, err := windows.UTF16PtrFromString(absAsset)
-		if err != nil {
-			return err
-		}
-		args, err := windows.UTF16PtrFromString(buildSetupApplyArgs(exeDir))
-		if err != nil {
-			return err
-		}
-		dir, err := windows.UTF16PtrFromString(filepath.Dir(absAsset))
-		if err != nil {
-			return err
-		}
-
 		if beforeExit != nil {
 			beforeExit()
 		}
-		if err := windows.ShellExecute(0, verb, file, args, dir, windows.SW_SHOWNORMAL); err != nil {
-			return fmt.Errorf("launch installer: %w", err)
+		if exitFn != nil {
+			exitFn(0)
 		}
-		os.Exit(0)
 		return nil
 	}
 
@@ -768,23 +827,15 @@ func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit fu
 		return fmt.Errorf("write apply script: %w", err)
 	}
 
-	cmd := exec.Command("cmd.exe", "/D", "/C", scriptPath)
-	cmd.Env = withEnvVars(os.Environ(), map[string]string{
-		"MF_STAGE": stagedDir,
-		"MF_DEST":  exeDir,
-	})
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	if err := launchPortable(scriptPath, stagedDir, exeDir); err != nil {
+		return err
 	}
 	if beforeExit != nil {
 		beforeExit()
 	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start portable updater: %w", err)
+	if exitFn != nil {
+		exitFn(0)
 	}
-	_ = cmd.Process.Release()
-	os.Exit(0)
 	return nil
 }
 

@@ -681,6 +681,7 @@ type App struct {
 	// Updater state
 	updateChecking       bool
 	updateApplying       bool
+	applyingUpdate       atomic.Bool
 	updateStatus         string
 	updateErr            string
 	updateRelease        *updater.ReleaseInfo
@@ -2060,7 +2061,7 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 }
 
 func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
-	if s.Quitting {
+	if s.Quitting && !a.applyingUpdate.Load() {
 		os.Exit(0)
 	}
 	a.mu.Lock()
@@ -4335,6 +4336,8 @@ func (a *App) applyDownloadedUpdate() {
 
 	go func() {
 		isPortable := config.IsPortableMode()
+		a.applyingUpdate.Store(true)
+		win32.AllowForeground()
 		err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
 			if a.client != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -4342,6 +4345,9 @@ func (a *App) applyDownloadedUpdate() {
 				cancel()
 			}
 		})
+		if err != nil {
+			a.applyingUpdate.Store(false)
+		}
 		a.mu.Lock()
 		a.updateApplying = false
 		if err != nil {

@@ -27,7 +27,7 @@ type targetSpec struct {
 }
 
 func main() {
-	verFlag := flag.String("version", "2.0.5", "application version (major.minor.patch)")
+	verFlag := flag.String("version", "2.0.6", "application version (major.minor.patch)")
 	flag.Parse()
 
 	verNums, verStr, err := parsePEVersion(*verFlag)

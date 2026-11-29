@@ -7,12 +7,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -478,5 +480,103 @@ func TestBuildSetupApplyArgsAndWriteProbe(t *testing.T) {
 	}
 	if needsElevationForDir(t.TempDir()) {
 		t.Fatal("expected writable TempDir not to require elevation")
+	}
+}
+
+func TestApplyUpdateLaunchesBeforeExitAndAbortsOnLaunchError(t *testing.T) {
+	exeDir := t.TempDir()
+	setupPath := filepath.Join(t.TempDir(), "MusicFox-Setup.exe")
+	if err := os.WriteFile(setupPath, []byte("MZ\x90\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Non-portable Setup path: must launch installer BEFORE calling beforeExit and os.Exit(0).
+	var events []string
+	exitCode := -1
+	err := applyUpdateWithLauncher(
+		setupPath,
+		false,
+		exeDir,
+		func() { events = append(events, "beforeExit") },
+		func(absAsset, gotDir string, elevate bool) error {
+			events = append(events, "launchSetup")
+			if absAsset != setupPath || gotDir != exeDir || elevate {
+				t.Fatalf("unexpected launchSetup args: asset=%q dir=%q elevate=%v", absAsset, gotDir, elevate)
+			}
+			return nil
+		},
+		nil,
+		func(code int) {
+			exitCode = code
+			events = append(events, "exit")
+		},
+	)
+	if err != nil {
+		t.Fatalf("applyUpdateWithLauncher(setup) error: %v", err)
+	}
+	wantEvents := []string{"launchSetup", "beforeExit", "exit"}
+	if !reflect.DeepEqual(events, wantEvents) || exitCode != 0 {
+		t.Fatalf("setup events=%v exitCode=%d, want %v code=0", events, exitCode, wantEvents)
+	}
+
+	// 2. Launch error (e.g. UAC declined) must NOT invoke beforeExit or exitFn.
+	events = nil
+	exitCode = -1
+	uacErr := errors.New("canceled by user")
+	err = applyUpdateWithLauncher(
+		setupPath,
+		false,
+		exeDir,
+		func() { events = append(events, "beforeExit") },
+		func(_, _ string, _ bool) error {
+			events = append(events, "launchSetup")
+			return uacErr
+		},
+		nil,
+		func(code int) {
+			exitCode = code
+			events = append(events, "exit")
+		},
+	)
+	if !errors.Is(err, uacErr) {
+		t.Fatalf("expected uacErr, got %v", err)
+	}
+	if !reflect.DeepEqual(events, []string{"launchSetup"}) || exitCode != -1 {
+		t.Fatalf("aborted setup must skip beforeExit/exit: events=%v exitCode=%d", events, exitCode)
+	}
+
+	// 3. Portable zip path: extracts staged archive and launches cmd script BEFORE beforeExit and exit.
+	portableZip := makeTestZip(t, map[string][]byte{
+		"MusicFox.exe": []byte("MZ\x90\x00"),
+	})
+	events = nil
+	exitCode = -1
+	err = applyUpdateWithLauncher(
+		portableZip,
+		true,
+		exeDir,
+		func() { events = append(events, "beforeExit") },
+		nil,
+		func(scriptPath, stagedDir, gotDir string) error {
+			events = append(events, "launchPortable")
+			if filepath.Base(scriptPath) != "apply.cmd" || gotDir != exeDir {
+				t.Fatalf("unexpected portable args: script=%q dest=%q", scriptPath, gotDir)
+			}
+			if _, statErr := os.Stat(filepath.Join(stagedDir, "MusicFox.exe")); statErr != nil {
+				t.Fatalf("staged MusicFox.exe missing: %v", statErr)
+			}
+			return nil
+		},
+		func(code int) {
+			exitCode = code
+			events = append(events, "exit")
+		},
+	)
+	if err != nil {
+		t.Fatalf("applyUpdateWithLauncher(portable) error: %v", err)
+	}
+	wantPortable := []string{"launchPortable", "beforeExit", "exit"}
+	if !reflect.DeepEqual(events, wantPortable) || exitCode != 0 {
+		t.Fatalf("portable events=%v exitCode=%d, want %v code=0", events, exitCode, wantPortable)
 	}
 }
