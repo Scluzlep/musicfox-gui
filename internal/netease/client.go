@@ -21,6 +21,7 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/lyric"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 const (
@@ -75,6 +76,20 @@ func init() {
 	}
 }
 
+// InitialProxyURL returns the first non-empty proxy URL captured at process startup.
+func InitialProxyURL() string {
+	proxyMu.Lock()
+	defer proxyMu.Unlock()
+	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		if snap, ok := initialProxyEnv[k]; ok && snap.set {
+			if v := strings.TrimSpace(snap.val); v != "" {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
 // ApplyProxyMode toggles process proxy environment variables and http.DefaultTransport.Proxy.
 func ApplyProxyMode(mode string) {
 	proxyMu.Lock()
@@ -84,13 +99,22 @@ func ApplyProxyMode(mode string) {
 		for _, k := range proxyEnvKeys {
 			_ = os.Unsetenv(k)
 		}
+		hasEnv := false
 		for _, k := range proxyEnvKeys {
 			if snap, ok := initialProxyEnv[k]; ok && snap.set && strings.TrimSpace(snap.val) != "" {
 				_ = os.Setenv(k, snap.val)
+				hasEnv = true
 			}
 		}
 		if t, ok := http.DefaultTransport.(*http.Transport); ok {
 			t.Proxy = http.ProxyFromEnvironment
+			if !hasEnv {
+				if sysProxy := win32.ReadSystemProxy(); sysProxy != "" {
+					if u, err := url.Parse(sysProxy); err == nil {
+						t.Proxy = http.ProxyURL(u)
+					}
+				}
+			}
 			t.CloseIdleConnections()
 		}
 		return
@@ -455,8 +479,16 @@ func buildSongDetailParams(ids []int64) (string, string) {
 }
 
 func (c *Client) PlaylistTracks(pid int64) ([]protocol.Track, error) {
+	detail, err := c.PlaylistDetail(pid)
+	if err != nil {
+		return nil, err
+	}
+	return detail.Tracks, nil
+}
+
+func (c *Client) PlaylistDetail(pid int64) (protocol.PlaylistDetailResponse, error) {
 	if pid <= 0 {
-		return nil, fmt.Errorf("invalid playlist id %d", pid)
+		return protocol.PlaylistDetailResponse{}, fmt.Errorf("invalid playlist id %d", pid)
 	}
 	code, body, err := c.callWeapi("https://music.163.com/weapi/v6/playlist/detail", map[string]any{
 		"id": pid,
@@ -464,14 +496,15 @@ func (c *Client) PlaylistTracks(pid int64) ([]protocol.Track, error) {
 		"s":  0,
 	}, &http.Cookie{Name: "os", Value: "pc"})
 	if err != nil {
-		return nil, err
+		return protocol.PlaylistDetailResponse{}, err
 	}
 	if code != 200 {
-		return nil, apiError("playlist detail failed", code, body)
+		return protocol.PlaylistDetailResponse{}, apiError("playlist detail failed", code, body)
 	}
 
 	var detail struct {
 		Playlist struct {
+			rawPlaylist
 			Tracks   []rawTrack `json:"tracks"`
 			TrackIDs []struct {
 				ID int64 `json:"id"`
@@ -479,11 +512,19 @@ func (c *Client) PlaylistTracks(pid int64) ([]protocol.Track, error) {
 		} `json:"playlist"`
 	}
 	if err := json.Unmarshal(body, &detail); err != nil {
-		return nil, err
+		return protocol.PlaylistDetailResponse{}, err
+	}
+
+	plMeta := detail.Playlist.rawPlaylist.toDTO()
+	if plMeta.ID == 0 {
+		plMeta.ID = pid
 	}
 
 	if len(detail.Playlist.TrackIDs) == 0 {
-		return c.convertTracks(detail.Playlist.Tracks, false), nil
+		return protocol.PlaylistDetailResponse{
+			Playlist: plMeta,
+			Tracks:   c.convertTracks(detail.Playlist.Tracks, false),
+		}, nil
 	}
 
 	byID := make(map[int64]rawTrack, len(detail.Playlist.TrackIDs))
@@ -519,16 +560,16 @@ func (c *Client) PlaylistTracks(pid int64) ([]protocol.Track, error) {
 			"ids": idsParam,
 		}, &http.Cookie{Name: "os", Value: "pc"})
 		if dErr != nil {
-			return nil, dErr
+			return protocol.PlaylistDetailResponse{}, dErr
 		}
 		if dCode != 200 {
-			return nil, apiError("song detail failed", dCode, dBody)
+			return protocol.PlaylistDetailResponse{}, apiError("song detail failed", dCode, dBody)
 		}
 		var songsResp struct {
 			Songs []rawTrack `json:"songs"`
 		}
 		if err := json.Unmarshal(dBody, &songsResp); err != nil {
-			return nil, err
+			return protocol.PlaylistDetailResponse{}, err
 		}
 		for _, rt := range songsResp.Songs {
 			if rt.ID != 0 {
@@ -543,7 +584,10 @@ func (c *Client) PlaylistTracks(pid int64) ([]protocol.Track, error) {
 			out = append(out, rt.toDTO(c.IsLiked))
 		}
 	}
-	return out, nil
+	return protocol.PlaylistDetailResponse{
+		Playlist: plMeta,
+		Tracks:   out,
+	}, nil
 }
 
 func (c *Client) CloudTracks(limit, offset int) (protocol.CloudResponse, error) {
@@ -1460,10 +1504,13 @@ func (a rawArtist) toDTO() protocol.Artist {
 }
 
 type rawTrack struct {
-	ID   int64  `json:"id"`
-	Name string `json:"name"`
-	Dt   int64  `json:"dt"`
-	Ar   []struct {
+	ID    int64    `json:"id"`
+	Name  string   `json:"name"`
+	Alia  []string `json:"alia"`
+	Alias []string `json:"alias"`
+	Tns   []string `json:"tns"`
+	Dt    int64    `json:"dt"`
+	Ar    []struct {
 		ID   int64  `json:"id"`
 		Name string `json:"name"`
 	} `json:"ar"`
@@ -1483,6 +1530,25 @@ type rawTrack struct {
 		Name   string `json:"name"`
 		PicURL string `json:"picUrl"`
 	} `json:"album"`
+}
+
+func joinUniqueNonEmpty(lists ...[]string) string {
+	var out []string
+	seen := make(map[string]struct{})
+	for _, list := range lists {
+		for _, raw := range list {
+			s := strings.TrimSpace(raw)
+			if s == "" {
+				continue
+			}
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, " / ")
 }
 
 func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
@@ -1525,6 +1591,7 @@ func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
 	return protocol.Track{
 		ID:         t.ID,
 		Name:       t.Name,
+		Alias:      joinUniqueNonEmpty(t.Alia, t.Alias, t.Tns),
 		Artist:     strings.Join(artists, " / "),
 		Artists:    briefs,
 		Album:      alb,

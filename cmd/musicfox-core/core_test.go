@@ -40,6 +40,7 @@ func newTestCoreService(t *testing.T) *coreService {
 		quitCh:      make(chan struct{}),
 		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
 		qm:          playbackQueue{activeIdx: -1},
+		queueVer:    1,
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, nil)
@@ -503,5 +504,120 @@ func TestV201PlaySourceLyricUnlockAndAppearanceControls(t *testing.T) {
 	}
 	if st.NPLyricFontFamily != "Microsoft YaHei" || st.NPLyricFontWeight != 700 || st.NPLyricFontSize != 22 || st.LyricsBackground != "dynamic" {
 		t.Fatalf("unexpected NP lyric style: %q w=%d sz=%v bg=%q", st.NPLyricFontFamily, st.NPLyricFontWeight, st.NPLyricFontSize, st.LyricsBackground)
+	}
+}
+
+func TestQueueVerMutationsAndPlaylistDetailRoute(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	// Protocol TrackEqual compares Alias and PlaySource includes CoverURL.
+	t1 := protocol.Track{ID: 1, Name: "A", Alias: "One"}
+	t2 := protocol.Track{ID: 1, Name: "A", Alias: "Two"}
+	if protocol.TrackEqual(t1, t2) {
+		t.Fatal("TrackEqual must distinguish differing Alias")
+	}
+
+	s0, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s0.QueueVer != 1 {
+		t.Fatalf("initial QueueVer = %d, want 1", s0.QueueVer)
+	}
+
+	src := &protocol.PlaySource{Kind: "playlist", ID: 123, Name: "Mix", CoverURL: "https://example.com/c.jpg"}
+	tracks := []protocol.Track{
+		{ID: 101, Name: "One", Alias: "First"},
+		{ID: 102, Name: "Two", Alias: "Second"},
+	}
+	if err := client.PlayQueueWithSource(ctx, tracks, 0, false, src); err != nil {
+		t.Fatalf("PlayQueueWithSource: %v", err)
+	}
+	s1, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.QueueVer <= s0.QueueVer {
+		t.Fatalf("expected QueueVer to increment after play_queue: %d -> %d", s0.QueueVer, s1.QueueVer)
+	}
+	if s1.Source == nil || s1.Source.CoverURL != src.CoverURL {
+		t.Fatalf("expected Source.CoverURL %q, got %+v", src.CoverURL, s1.Source)
+	}
+
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action: "play_next",
+		Track:  &protocol.Track{ID: 103, Name: "Three"},
+	}); err != nil {
+		t.Fatalf("play_next: %v", err)
+	}
+	s2, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s2.QueueVer <= s1.QueueVer {
+		t.Fatalf("expected QueueVer to increment after play_next: %d -> %d", s1.QueueVer, s2.QueueVer)
+	}
+
+	// list -> single must not bump QueueVer, while single -> shuffle must.
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "mode", Mode: "single"}); err != nil {
+		t.Fatalf("mode single: %v", err)
+	}
+	s3, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s3.QueueVer != s2.QueueVer {
+		t.Fatalf("mode list->single should keep QueueVer=%d, got %d", s2.QueueVer, s3.QueueVer)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "mode", Mode: "shuffle"}); err != nil {
+		t.Fatalf("mode shuffle: %v", err)
+	}
+	s4, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s4.QueueVer <= s3.QueueVer {
+		t.Fatalf("expected QueueVer increment on shuffle switch: %d -> %d", s3.QueueVer, s4.QueueVer)
+	}
+
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "remove_queue_index", Index: 1}); err != nil {
+		t.Fatalf("remove_queue_index: %v", err)
+	}
+	s5, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s5.QueueVer <= s4.QueueVer {
+		t.Fatalf("expected QueueVer increment on remove_queue_index: %d -> %d", s4.QueueVer, s5.QueueVer)
+	}
+
+	svc.refreshQueueLikeFlags()
+	s6, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s6.QueueVer <= s5.QueueVer {
+		t.Fatalf("expected QueueVer increment on refreshQueueLikeFlags: %d -> %d", s5.QueueVer, s6.QueueVer)
+	}
+
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "clear_queue"}); err != nil {
+		t.Fatalf("clear_queue: %v", err)
+	}
+	s7, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s7.QueueVer <= s6.QueueVer {
+		t.Fatalf("expected QueueVer increment on clear_queue: %d -> %d", s6.QueueVer, s7.QueueVer)
+	}
+
+	// /api/playlist/detail rejects invalid ID with 400.
+	if _, err := client.PlaylistDetail(ctx, 0); err == nil {
+		t.Fatal("expected error for invalid playlist id 0")
 	}
 }

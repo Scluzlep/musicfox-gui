@@ -94,8 +94,9 @@ type fboSet struct {
 }
 
 type FBO struct {
-	size image.Point
-	tex  driver.Texture
+	size         image.Point
+	tex          driver.Texture
+	shrinkFrames int
 }
 
 type pathData struct {
@@ -258,22 +259,33 @@ func (s *fboSet) resize(ctx driver.Device, format driver.TextureFormat, sizes []
 	for i, sz := range sizes {
 		f := &s.fbos[i]
 		// Resizing or recreating FBOs can introduce rendering stalls.
-		// Avoid if the space waste is not too high.
-		resize := sz.X > f.size.X || sz.Y > f.size.Y
-		waste := float32(sz.X*sz.Y) / float32(f.size.X*f.size.Y)
-		resize = resize || waste > 1.2
-		if resize {
+		// Avoid if the space waste is not too high, and require sustained
+		// smaller demand before shrinking to prevent oscillation.
+		grow := sz.X > f.size.X || sz.Y > f.size.Y
+		shrink := false
+		curArea := f.size.X * f.size.Y
+		needArea := max(1, sz.X*sz.Y)
+		if !grow && curArea > 256*256 && float32(curArea)/float32(needArea) > 2.2 {
+			f.shrinkFrames++
+			if f.shrinkFrames >= 45 {
+				shrink = true
+			}
+		} else {
+			f.shrinkFrames = 0
+		}
+		if grow || shrink {
+			f.shrinkFrames = 0
 			if f.tex != nil {
 				f.tex.Release()
 			}
 			// Add 5% extra space in each dimension to minimize resizing.
 			sz = sz.Mul(105).Div(100)
-			max := ctx.Caps().MaxTextureSize
-			if sz.Y > max {
-				sz.Y = max
+			maxDim := ctx.Caps().MaxTextureSize
+			if sz.Y > maxDim {
+				sz.Y = maxDim
 			}
-			if sz.X > max {
-				sz.X = max
+			if sz.X > maxDim {
+				sz.X = maxDim
 			}
 			tex, err := ctx.NewTexture(format, sz.X, sz.Y, driver.FilterNearest, driver.FilterNearest,
 				driver.BufferBindingTexture|driver.BufferBindingFramebuffer)
@@ -291,7 +303,9 @@ func (s *fboSet) resize(ctx driver.Device, format driver.TextureFormat, sizes []
 func (s *fboSet) delete(ctx driver.Device, idx int) {
 	for i := idx; i < len(s.fbos); i++ {
 		f := s.fbos[i]
-		f.tex.Release()
+		if f.tex != nil {
+			f.tex.Release()
+		}
 	}
 	s.fbos = s.fbos[:idx]
 }

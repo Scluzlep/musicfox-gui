@@ -27,7 +27,7 @@ import (
 const (
 	AppUserModelID = "MusicFox"
 	AppDisplayName = "MusicFox"
-	appVersion     = "2.0.1"
+	appVersion     = "2.0.2"
 	appPublisher   = "Scluzlep"
 
 	uninstallRegPath = `Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicFox`
@@ -552,7 +552,7 @@ func extractZipFileEntry(f *zip.File, targetPath string) error {
 		mode |= 0o755
 	}
 
-	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := openFileForWriteWithRetry(targetPath, mode, writeOpenMaxAttempts, writeOpenRetryDelay)
 	if err != nil {
 		return fmt.Errorf("write %s: %w", targetPath, err)
 	}
@@ -600,7 +600,7 @@ func copySetupAsUninstaller(setupExePath, uninstallExe string) error {
 	}
 	defer src.Close()
 
-	dst, err := os.OpenFile(uninstallExe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	dst, err := openFileForWriteWithRetry(uninstallExe, 0o755, writeOpenMaxAttempts, writeOpenRetryDelay)
 	if err != nil {
 		return fmt.Errorf("create Uninstall.exe: %w", err)
 	}
@@ -613,6 +613,42 @@ func copySetupAsUninstaller(setupExePath, uninstallExe string) error {
 		return fmt.Errorf("close Uninstall.exe: %w", closeErr)
 	}
 	return nil
+}
+
+const (
+	writeOpenMaxAttempts = 25
+	writeOpenRetryDelay  = 150 * time.Millisecond
+)
+
+func isTransientWriteOpenError(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return errno == windows.ERROR_SHARING_VIOLATION ||
+		errno == windows.ERROR_LOCK_VIOLATION ||
+		errno == windows.ERROR_ACCESS_DENIED
+}
+
+func openFileForWriteWithRetry(path string, perm os.FileMode, maxAttempts int, delay time.Duration) (*os.File, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err == nil {
+			return f, nil
+		}
+		lastErr = err
+		if !isTransientWriteOpenError(err) || attempt == maxAttempts-1 {
+			break
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return nil, lastErr
 }
 
 func registerWindowsMetadata(installDir, targetExe, uninstallExe string) error {

@@ -36,6 +36,7 @@ var payloadZip []byte
 type cliConfig struct {
 	silent       bool
 	uninstall    bool
+	launch       bool
 	installDir   string
 	startMenuDir string
 	desktopDir   string
@@ -60,6 +61,8 @@ func parseCLIArgs(args []string, exePath string) cliConfig {
 			cfg.silent = true
 		case lower == "--uninstall" || lower == "-uninstall" || lower == "/uninstall":
 			cfg.uninstall = true
+		case lower == "--launch" || lower == "-launch":
+			cfg.launch = true
 		case lower == "--no-register" || lower == "-no-register":
 			cfg.noRegister = true
 		case lower == "--no-shortcuts" || lower == "-no-shortcuts":
@@ -117,6 +120,9 @@ func main() {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
 			os.Exit(1)
+		}
+		if cli.launch {
+			_ = installer.LaunchApp(filepath.Join(installDir, "MusicFox.exe"))
 		}
 		os.Exit(0)
 	}
@@ -406,7 +412,7 @@ func (w *wizardApp) layout(gtx layout.Context) layout.Dimensions {
 func (w *wizardApp) layoutHeader(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.1")
+			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.2")
 			lbl.Font.Weight = font.Bold
 			lbl.Color = w.pal.Text
 			return lbl.Layout(gtx)

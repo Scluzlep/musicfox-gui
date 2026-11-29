@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v2.0.1"
+    [string]$Version = "v2.0.2"
 )
 
 $ErrorActionPreference = "Stop"
@@ -71,6 +71,9 @@ try {
         Remove-Item -LiteralPath $portableDir -Recurse -Force
     }
     New-Item -ItemType Directory -Force -Path $appDir, $portableDir | Out-Null
+
+    Write-Host "Generating Windows resource files..."
+    Invoke-GoBuild -Arguments @("run", "./scripts/gen_rsrc.go")
 
     Write-Host "Building MusicFox application binaries..."
     Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui", "-o", (Join-Path $appDir "MusicFox.exe"), "./cmd/musicfox")

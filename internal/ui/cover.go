@@ -12,6 +12,9 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"runtime"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +27,7 @@ import (
 
 type coverEntry struct {
 	key       string
+	bucket    int
 	elem      *list.Element
 	op        paint.ImageOp
 	blurOp    paint.ImageOp
@@ -31,8 +35,21 @@ type coverEntry struct {
 	palette   [4]color.NRGBA
 	accent    color.NRGBA
 	hasAccent bool
+	bytes     int
 	ready     bool
 	loading   bool
+}
+
+func (e *coverEntry) isHero() bool {
+	if e.bucket >= 400 {
+		return true
+	}
+	if idx := strings.IndexByte(e.key, '|'); idx > 0 {
+		if b, err := strconv.Atoi(e.key[:idx]); err == nil && b >= 400 {
+			return true
+		}
+	}
+	return false
 }
 
 type CoverHero struct {
@@ -46,21 +63,26 @@ type CoverHero struct {
 }
 
 type CoverManager struct {
-	mu           sync.Mutex
-	cache        map[string]*coverEntry
-	order        *list.List
-	maxEntries   int
-	onInvalidate func()
-	proxyMode    string
-	httpClient   *http.Client
-	fetchSem     chan struct{}
+	mu             sync.Mutex
+	cache          map[string]*coverEntry
+	order          *list.List
+	maxEntries     int
+	totalBytes     int
+	maxBytes       int
+	maxHeroEntries int
+	onInvalidate   func()
+	proxyMode      string
+	httpClient     *http.Client
+	fetchSem       chan struct{}
 
 	ambientCache map[[4]color.NRGBA]paint.ImageOp
 	dailyHeroOp  paint.ImageOp
 	hasDailyHero bool
 
-	pinnedKey string
-	lastHero  CoverHero
+	pinnedKey    string
+	lastHero     CoverHero
+	lastTrimTime time.Time
+	trimPending  bool
 }
 
 var defaultFluidPalette = [4]color.NRGBA{
@@ -73,15 +95,17 @@ var defaultFluidPalette = [4]color.NRGBA{
 func NewCoverManager(onInvalidate func()) *CoverManager {
 	mode := normalizeProxyMode(os.Getenv("MUSICFOX_PROXY_MODE"))
 	m := &CoverManager{
-		cache:        make(map[string]*coverEntry),
-		order:        list.New(),
-		maxEntries:   96,
-		onInvalidate: onInvalidate,
-		proxyMode:    mode,
-		httpClient:   buildCoverHTTPClient(mode),
-		fetchSem:     make(chan struct{}, 4),
-		ambientCache: make(map[[4]color.NRGBA]paint.ImageOp),
-		lastHero:     CoverHero{Palette: defaultFluidPalette},
+		cache:          make(map[string]*coverEntry),
+		order:          list.New(),
+		maxEntries:     64,
+		maxBytes:       12 << 20, // 12 MiB
+		maxHeroEntries: 2,
+		onInvalidate:   onInvalidate,
+		proxyMode:      mode,
+		httpClient:     buildCoverHTTPClient(mode),
+		fetchSem:       make(chan struct{}, 4),
+		ambientCache:   make(map[[4]color.NRGBA]paint.ImageOp),
+		lastHero:       CoverHero{Palette: defaultFluidPalette},
 	}
 	m.ambientCache[defaultFluidPalette] = buildAmbientOp(defaultFluidPalette)
 	return m
@@ -116,38 +140,138 @@ func (m *CoverManager) SetProxyMode(mode string) {
 }
 
 func coverBucketSize(sizeParam int) int {
-	if sizeParam > 0 && sizeParam <= 96 {
-		return 72
+	if sizeParam > 0 && sizeParam <= 64 {
+		return 56
+	}
+	if sizeParam > 0 && sizeParam <= 110 {
+		return 88
 	}
 	if sizeParam > 0 && sizeParam <= 240 {
-		return 160
+		return 192
 	}
-	if sizeParam > 0 && sizeParam <= 320 {
-		return 280
+	if sizeParam > 0 && sizeParam <= 380 {
+		return 260
 	}
-	return 560
+	return 480
+}
+
+func (m *CoverManager) removeEntryLocked(evict *coverEntry) {
+	if evict == nil {
+		return
+	}
+	if evict.elem != nil {
+		m.order.Remove(evict.elem)
+		evict.elem = nil
+	}
+	if cur, exists := m.cache[evict.key]; exists && cur == evict {
+		delete(m.cache, evict.key)
+	}
+	m.totalBytes -= evict.bytes
+	if m.totalBytes < 0 {
+		m.totalBytes = 0
+	}
+	evict.bytes = 0
+	evict.op = paint.ImageOp{}
+	evict.blurOp = paint.ImageOp{}
+	evict.hasBlur = false
 }
 
 func (m *CoverManager) evictLocked() {
-	for m.order.Len() > m.maxEntries {
-		var victim *list.Element
+	if m.maxHeroEntries > 0 {
+		heroCount := 0
+		for el := m.order.Front(); el != nil; el = el.Next() {
+			if el.Value.(*coverEntry).isHero() {
+				heroCount++
+			}
+		}
+		for heroCount > m.maxHeroEntries {
+			var victim *coverEntry
+			for el := m.order.Front(); el != nil; el = el.Next() {
+				e := el.Value.(*coverEntry)
+				if !e.isHero() || (e.key != "" && e.key == m.pinnedKey) {
+					continue
+				}
+				victim = e
+				break
+			}
+			if victim == nil {
+				break
+			}
+			m.removeEntryLocked(victim)
+			heroCount--
+		}
+	}
+
+	for m.order.Len() > m.maxEntries || (m.maxBytes > 0 && m.totalBytes > m.maxBytes) {
+		var victim *coverEntry
 		for el := m.order.Front(); el != nil; el = el.Next() {
 			evict := el.Value.(*coverEntry)
 			if evict.key != "" && evict.key == m.pinnedKey {
 				continue
 			}
-			victim = el
+			victim = evict
 			break
 		}
 		if victim == nil {
 			break
 		}
-		evict := victim.Value.(*coverEntry)
-		m.order.Remove(victim)
-		evict.elem = nil
-		if cur, exists := m.cache[evict.key]; exists && cur == evict {
-			delete(m.cache, evict.key)
+		m.removeEntryLocked(victim)
+	}
+}
+
+// TrimToPinned evicts all ready/non-loading cover entries except the currently pinned hero,
+// resets ambientCache to only the default and pinned palettes, and schedules a throttled GC/FreeOSMemory.
+func (m *CoverManager) TrimToPinned() {
+	m.mu.Lock()
+	for el := m.order.Front(); el != nil; {
+		next := el.Next()
+		e := el.Value.(*coverEntry)
+		if e.key != m.pinnedKey && !e.loading {
+			m.removeEntryLocked(e)
 		}
+		el = next
+	}
+
+	pinnedPal := m.lastHero.Palette
+	if m.pinnedKey != "" {
+		if pinnedEntry, ok := m.cache[m.pinnedKey]; ok && pinnedEntry.ready {
+			pinnedPal = pinnedEntry.palette
+		}
+	}
+	var pinnedOp paint.ImageOp
+	hasPinnedPal := false
+	if pinnedPal != ([4]color.NRGBA{}) && pinnedPal != defaultFluidPalette {
+		if op, ok := m.ambientCache[pinnedPal]; ok {
+			pinnedOp = op
+			hasPinnedPal = true
+		}
+	}
+	defOp, hasDef := m.ambientCache[defaultFluidPalette]
+	clear(m.ambientCache)
+	if hasDef {
+		m.ambientCache[defaultFluidPalette] = defOp
+	} else {
+		m.ambientCache[defaultFluidPalette] = buildAmbientOp(defaultFluidPalette)
+	}
+	if hasPinnedPal {
+		m.ambientCache[pinnedPal] = pinnedOp
+	}
+
+	shouldFree := !m.trimPending && time.Since(m.lastTrimTime) >= 15*time.Second
+	if shouldFree {
+		m.trimPending = true
+	}
+	m.mu.Unlock()
+
+	if shouldFree {
+		go func() {
+			runtime.GC()
+			debug.FreeOSMemory()
+			m.mu.Lock()
+			m.lastTrimTime = time.Now()
+			m.trimPending = false
+			m.mu.Unlock()
+		}()
 	}
 }
 
@@ -158,7 +282,7 @@ func (m *CoverManager) GetHero(rawURL string) CoverHero {
 		m.mu.Unlock()
 		return CoverHero{Palette: defaultFluidPalette}
 	}
-	bucket := 560
+	bucket := coverBucketSize(0)
 	url := normalizeCoverURL(rawURL, bucket)
 	key := fmt.Sprintf("%d|%s", bucket, url)
 
@@ -196,7 +320,7 @@ func (m *CoverManager) GetHero(rawURL string) CoverHero {
 		m.mu.Unlock()
 		return res
 	}
-	entry := &coverEntry{key: key, loading: true, palette: defaultFluidPalette}
+	entry := &coverEntry{key: key, bucket: bucket, loading: true, palette: defaultFluidPalette}
 	entry.elem = m.order.PushBack(entry)
 	m.cache[key] = entry
 	m.evictLocked()
@@ -237,7 +361,7 @@ func (m *CoverManager) Get(rawURL string, sizeParam int) (paint.ImageOp, [4]colo
 		m.mu.Unlock()
 		return op, pal, ready
 	}
-	entry = &coverEntry{key: key, loading: true, palette: defaultFluidPalette}
+	entry = &coverEntry{key: key, bucket: bucket, loading: true, palette: defaultFluidPalette}
 	entry.elem = m.order.PushBack(entry)
 	m.cache[key] = entry
 	m.evictLocked()
@@ -266,9 +390,8 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 		if !ok {
 			m.mu.Lock()
 			if cur, exists := m.cache[key]; exists && cur == entry {
-				delete(m.cache, key)
-			}
-			if entry.elem != nil {
+				m.removeEntryLocked(entry)
+			} else if entry.elem != nil {
 				m.order.Remove(entry.elem)
 				entry.elem = nil
 			}
@@ -329,22 +452,29 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 		ambOp     paint.ImageOp
 		hasAmb    bool
 		blurOp    paint.ImageOp
+		blurBytes int
 		hasBlur   bool
 		accent    color.NRGBA
 		hasAccent bool
 	)
-	if bucket >= 280 {
+	if bucket >= 400 {
 		pal = extractQuadrantPalette(dst)
 		ambOp = buildAmbientOp(pal)
 		hasAmb = true
 		accent, hasAccent = extractDominantAccent(dst)
-		if bucket >= 400 {
-			blurOp = buildBlurredCoverOp(dst)
-			hasBlur = true
-		}
+		blurOp, blurBytes = buildBlurredCoverOp(dst)
+		hasBlur = true
 	}
+	entryBytes := dst.Bounds().Dx()*dst.Bounds().Dy()*4 + blurBytes
 
 	m.mu.Lock()
+	if m.cache[key] != entry {
+		m.mu.Unlock()
+		return
+	}
+	m.totalBytes -= entry.bytes
+	entry.bytes = entryBytes
+	m.totalBytes += entryBytes
 	entry.op = imgOp
 	entry.blurOp = blurOp
 	entry.hasBlur = hasBlur
@@ -370,6 +500,7 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 			HasAccent: hasAccent,
 		}
 	}
+	m.evictLocked()
 	ok = true
 	m.mu.Unlock()
 
@@ -621,7 +752,7 @@ func extractDominantAccent(img *image.RGBA) (color.NRGBA, bool) {
 	return color.NRGBA{}, false
 }
 
-func buildBlurredCoverOp(src *image.RGBA) paint.ImageOp {
+func buildBlurredCoverOp(src *image.RGBA) (paint.ImageOp, int) {
 	const w, h = 64, 64
 	small := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.BiLinear.Scale(small, small.Bounds(), src, src.Bounds(), draw.Over, nil)
@@ -708,7 +839,7 @@ func buildBlurredCoverOp(src *image.RGBA) paint.ImageOp {
 			small.Pix[off+3] = 255
 		}
 	}
-	return paint.NewImageOp(small)
+	return paint.NewImageOp(small), small.Bounds().Dx() * small.Bounds().Dy() * 4
 }
 
 func drawCoverShadow(ops *op.Ops, coverSz image.Point, radius int) {

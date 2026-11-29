@@ -308,26 +308,26 @@ func lerpPalette(a, b ThemePalette, t float32) ThemePalette {
 }
 
 type singleFontFace struct {
-	ft *fontapi.Font
+	ft   *fontapi.Font
+	face *fontapi.Face
 }
 
 func (s singleFontFace) Face() *fontapi.Face {
-	return fontapi.NewFace(s.ft)
+	return s.face
+}
+
+type fontCandidate struct {
+	path string
+	idx  int
 }
 
 var (
-	defaultFontsOnce sync.Once
-	defaultRegFace   font.Face
-	defaultBoldFace  font.Face
-	defaultLightFace font.Face
-	defaultFontFiles []*os.File
+	barlowOnce  sync.Once
+	barlowFaces [4]font.Face // [Normal, Medium, SemiBold, Bold]
+	barlowReady bool
 
-	barlowOnce     sync.Once
-	barlowFaces    [4]font.Face // [Normal, Medium, SemiBold, Bold]
-	barlowReady    bool
-
-	customFontMu    sync.Mutex
-	customFontFiles []*os.File
+	fontCacheMu     sync.Mutex
+	activeFontCache = make(map[string]font.Face)
 )
 
 func parseEmbeddedFont(data []byte) (font.Face, bool) {
@@ -342,7 +342,7 @@ func parseEmbeddedFont(data []byte) (font.Face, bool) {
 	if err != nil || ft == nil {
 		return nil, false
 	}
-	return singleFontFace{ft: ft}, true
+	return singleFontFace{ft: ft, face: fontapi.NewFace(ft)}, true
 }
 
 func ensureBarlowFaces() ([4]font.Face, bool) {
@@ -365,18 +365,23 @@ func ensureBarlowFaces() ([4]font.Face, bool) {
 	return barlowFaces, barlowReady
 }
 
-func loadSingleFontFace(path string, faceIdx int) (font.Face, *os.File, bool) {
+func fontCacheKey(path string, faceIdx int) string {
+	norm := strings.ToLower(filepath.Clean(strings.TrimSpace(path)))
+	return fmt.Sprintf("%s#%d", norm, faceIdx)
+}
+
+func loadSingleFontFace(path string, faceIdx int) (font.Face, bool) {
 	if strings.TrimSpace(path) == "" {
-		return nil, nil, false
+		return nil, false
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, nil, false
+		return nil, false
 	}
+	defer f.Close()
 	lds, err := ot.NewLoaders(f)
 	if err != nil || len(lds) == 0 {
-		_ = f.Close()
-		return nil, nil, false
+		return nil, false
 	}
 	idx := faceIdx
 	if idx < 0 || idx >= len(lds) {
@@ -385,71 +390,83 @@ func loadSingleFontFace(path string, faceIdx int) (font.Face, *os.File, bool) {
 	ft, err := fontapi.NewFont(lds[idx])
 	lds = nil
 	if err != nil || ft == nil {
-		_ = f.Close()
-		return nil, nil, false
+		return nil, false
 	}
-	// Keep f open while singleFontFace / text.Shaper may lazily ReadAt glyph tables.
-	return singleFontFace{ft: ft}, f, true
+	return singleFontFace{ft: ft, face: fontapi.NewFace(ft)}, true
 }
 
-func ensureDefaultFonts() (regFace, boldFace, lightFace font.Face) {
-	defaultFontsOnce.Do(func() {
-		winDir := os.Getenv("WINDIR")
-		if winDir == "" {
-			winDir = `C:\Windows`
+func loadCachedFontFaceLocked(path string, faceIdx int, nextCache map[string]font.Face) (font.Face, bool) {
+	key := fontCacheKey(path, faceIdx)
+	if f, ok := nextCache[key]; ok && f != nil {
+		return f, true
+	}
+	if f, ok := activeFontCache[key]; ok && f != nil {
+		nextCache[key] = f
+		return f, true
+	}
+	if f, ok := loadSingleFontFace(path, faceIdx); ok {
+		nextCache[key] = f
+		return f, true
+	}
+	return nil, false
+}
+
+func loadFirstCachedCandidateLocked(candidates []fontCandidate, nextCache map[string]font.Face) font.Face {
+	for _, c := range candidates {
+		if f, ok := loadCachedFontFaceLocked(c.path, c.idx, nextCache); ok {
+			return f
 		}
-		regCandidates := []struct {
-			path string
-			idx  int
-		}{
-			{filepath.Join(winDir, "Fonts", "msyh.ttc"), 1},
-			{filepath.Join(winDir, "Fonts", "msyh.ttc"), 0},
-			{filepath.Join(winDir, "Fonts", "simhei.ttf"), 0},
-			{filepath.Join(winDir, "Fonts", "simsun.ttc"), 0},
-		}
-		for _, c := range regCandidates {
-			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
-				defaultRegFace = face
-				defaultFontFiles = append(defaultFontFiles, f)
-				break
+	}
+	return nil
+}
+
+func defaultFontDir() string {
+	winDir := os.Getenv("WINDIR")
+	if winDir == "" {
+		winDir = `C:\Windows`
+	}
+	return filepath.Join(winDir, "Fonts")
+}
+
+func ensureNeededDefaultFontsLocked(needLight, needReg, needBold bool, nextCache map[string]font.Face) (regFace, boldFace, lightFace font.Face) {
+	fontsDir := defaultFontDir()
+	regCandidates := []fontCandidate{
+		{filepath.Join(fontsDir, "msyh.ttc"), 1},
+		{filepath.Join(fontsDir, "msyh.ttc"), 0},
+		{filepath.Join(fontsDir, "simhei.ttf"), 0},
+		{filepath.Join(fontsDir, "simsun.ttc"), 0},
+	}
+	boldCandidates := []fontCandidate{
+		{filepath.Join(fontsDir, "msyhbd.ttc"), 1},
+		{filepath.Join(fontsDir, "msyhbd.ttc"), 0},
+	}
+	lightCandidates := []fontCandidate{
+		{filepath.Join(fontsDir, "msyhl.ttc"), 1},
+		{filepath.Join(fontsDir, "msyhl.ttc"), 0},
+	}
+
+	if needReg {
+		regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
+	}
+	if needBold {
+		boldFace = loadFirstCachedCandidateLocked(boldCandidates, nextCache)
+		if boldFace == nil {
+			if regFace == nil {
+				regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
 			}
+			boldFace = regFace
 		}
-		boldCandidates := []struct {
-			path string
-			idx  int
-		}{
-			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 1},
-			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 0},
-		}
-		for _, c := range boldCandidates {
-			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
-				defaultBoldFace = face
-				defaultFontFiles = append(defaultFontFiles, f)
-				break
+	}
+	if needLight {
+		lightFace = loadFirstCachedCandidateLocked(lightCandidates, nextCache)
+		if lightFace == nil {
+			if regFace == nil {
+				regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
 			}
+			lightFace = regFace
 		}
-		lightCandidates := []struct {
-			path string
-			idx  int
-		}{
-			{filepath.Join(winDir, "Fonts", "msyhl.ttc"), 1},
-			{filepath.Join(winDir, "Fonts", "msyhl.ttc"), 0},
-		}
-		for _, c := range lightCandidates {
-			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
-				defaultLightFace = face
-				defaultFontFiles = append(defaultFontFiles, f)
-				break
-			}
-		}
-		if defaultBoldFace == nil {
-			defaultBoldFace = defaultRegFace
-		}
-		if defaultLightFace == nil {
-			defaultLightFace = defaultRegFace
-		}
-	})
-	return defaultRegFace, defaultBoldFace, defaultLightFace
+	}
+	return regFace, boldFace, lightFace
 }
 
 func pickBarlowByWeight(bf [4]font.Face, w int) font.Face {
@@ -465,66 +482,88 @@ func pickBarlowByWeight(bf [4]font.Face, w int) font.Face {
 	}
 }
 
-func appendFamilyWeights(coll []font.FontFace, tf font.Typeface, lightF, regF, boldF font.Face, baseWeight int, isBarlow bool, bf [4]font.Face) []font.FontFace {
-	pickCJK := func(targetW int) font.Face {
-		switch {
-		case targetW < 360 && lightF != nil:
-			return lightF
-		case targetW >= 600 && boldF != nil:
-			return boldF
-		default:
-			return regF
-		}
-	}
-	slots := []struct {
-		w      font.Weight
-		offset int
-	}{
-		{font.Normal, 0},
-		{font.Medium, 100},
-		{font.SemiBold, 200},
-		{font.Bold, 300},
-	}
-	for _, s := range slots {
+var weightSlots = [4]struct {
+	w      font.Weight
+	offset int
+}{
+	{font.Normal, 0},
+	{font.Medium, 100},
+	{font.SemiBold, 200},
+	{font.Bold, 300},
+}
+
+func resolveCJKWeightFaces(lightF, regF, boldF font.Face, baseWeight int) [4]font.Face {
+	var out [4]font.Face
+	for i, s := range weightSlots {
 		targetW := baseWeight + s.offset
 		if targetW > 700 {
 			targetW = 700
 		}
-		var face font.Face
-		if isBarlow {
-			face = pickBarlowByWeight(bf, targetW)
-		} else {
-			face = pickCJK(targetW)
+		switch {
+		case targetW < 360 && lightF != nil:
+			out[i] = lightF
+		case targetW >= 600 && boldF != nil:
+			out[i] = boldF
+		case regF != nil:
+			out[i] = regF
+		case boldF != nil:
+			out[i] = boldF
+		default:
+			out[i] = lightF
 		}
-		if face != nil {
+	}
+	return out
+}
+
+func appendCJKSlotFaces(coll []font.FontFace, tf font.Typeface, faces [4]font.Face) []font.FontFace {
+	for i, s := range weightSlots {
+		if faces[i] != nil {
+			coll = append(coll, font.FontFace{Font: font.Font{Typeface: tf, Weight: s.w}, Face: faces[i]})
+		}
+	}
+	return coll
+}
+
+func appendFamilyWeights(coll []font.FontFace, tf font.Typeface, lightF, regF, boldF font.Face, baseWeight int, isBarlow bool, bf [4]font.Face) []font.FontFace {
+	if !isBarlow {
+		return appendCJKSlotFaces(coll, tf, resolveCJKWeightFaces(lightF, regF, boldF, baseWeight))
+	}
+	for _, s := range weightSlots {
+		targetW := baseWeight + s.offset
+		if targetW > 700 {
+			targetW = 700
+		}
+		if face := pickBarlowByWeight(bf, targetW); face != nil {
 			coll = append(coll, font.FontFace{Font: font.Font{Typeface: tf, Weight: s.w}, Face: face})
 		}
 	}
 	return coll
 }
 
-func resolveFamilySlotFaces(fam string, baseWeight int, defLight, defReg, defBold font.Face, openFiles *[]*os.File) (lightF, regF, boldF font.Face, isCustom bool) {
+func isDefaultFamilyName(fam string) bool {
 	fam = strings.TrimSpace(fam)
-	if fam == "" || strings.EqualFold(fam, "Microsoft YaHei UI") || strings.EqualFold(fam, "默认") || strings.EqualFold(fam, "Barlow") {
-		return defLight, defReg, defBold, false
+	return fam == "" || strings.EqualFold(fam, "Microsoft YaHei UI") || strings.EqualFold(fam, "默认") || strings.EqualFold(fam, "Barlow")
+}
+
+func resolveCustomSlotFacesLocked(fam string, baseWeight int, nextCache map[string]font.Face) (lightF, regF, boldF font.Face, isCustom bool) {
+	if isDefaultFamilyName(fam) {
+		return nil, nil, nil, false
 	}
 	regPath, regIdx, boldPath, boldIdx, ok := win32.ResolveFontFilesForWeight(fam, baseWeight)
 	if !ok {
-		return defLight, defReg, defBold, false
+		return nil, nil, nil, false
 	}
-	if f, fp, loaded := loadSingleFontFace(regPath, regIdx); loaded {
+	if f, loaded := loadCachedFontFaceLocked(regPath, regIdx, nextCache); loaded {
 		regF = f
-		*openFiles = append(*openFiles, fp)
 		isCustom = true
 	}
 	if boldPath != "" && (boldPath != regPath || boldIdx != regIdx) {
-		if f, fp, loaded := loadSingleFontFace(boldPath, boldIdx); loaded {
+		if f, loaded := loadCachedFontFaceLocked(boldPath, boldIdx, nextCache); loaded {
 			boldF = f
-			*openFiles = append(*openFiles, fp)
 		}
 	}
 	if regF == nil {
-		return defLight, defReg, defBold, false
+		return nil, nil, nil, false
 	}
 	if boldF == nil {
 		boldF = regF
@@ -532,65 +571,134 @@ func resolveFamilySlotFaces(fam string, baseWeight int, defLight, defReg, defBol
 	return regF, regF, boldF, isCustom
 }
 
-func buildDualFontCollection(uiFamily string, uiWeight int, lyricFamily string, lyricWeight int) ([]font.FontFace, []*os.File, font.Typeface, font.Typeface, bool) {
-	defReg, defBold, defLight := ensureDefaultFonts()
-	if defReg == nil {
-		return nil, nil, "", "", false
+func accumulateDefaultWeightNeeds(baseWeight int, needLight, needReg, needBold *bool) {
+	if baseWeight < 360 {
+		*needLight = true
 	}
-	bf, hasBarlow := ensureBarlowFaces()
+	if baseWeight < 600 {
+		*needReg = true
+	}
+	*needBold = true
+}
+
+func buildDualFontCollection(uiFamily string, uiWeight int, lyricFamily string, lyricWeight int) ([]font.FontFace, font.Typeface, font.Typeface, bool) {
 	uiW := config.NormalizeUIFontWeight(uiWeight)
 	npW := config.NormalizeNPLyricFontWeight(lyricWeight)
 
-	var newCustomFiles []*os.File
-	uiLight, uiReg, uiBold, uiCustom := resolveFamilySlotFaces(uiFamily, uiW, defLight, defReg, defBold, &newCustomFiles)
-	npLight, npReg, npBold, npCustom := resolveFamilySlotFaces(lyricFamily, npW, defLight, defReg, defBold, &newCustomFiles)
+	fontCacheMu.Lock()
+	defer fontCacheMu.Unlock()
 
+	nextCache := make(map[string]font.Face, 4)
+	uiLight, uiReg, uiBold, uiCustom := resolveCustomSlotFacesLocked(uiFamily, uiW, nextCache)
+	npLight, npReg, npBold, npCustom := resolveCustomSlotFacesLocked(lyricFamily, npW, nextCache)
+
+	var needLight, needReg, needBold bool
+	if !uiCustom {
+		accumulateDefaultWeightNeeds(uiW, &needLight, &needReg, &needBold)
+	}
+	if !npCustom {
+		accumulateDefaultWeightNeeds(npW, &needLight, &needReg, &needBold)
+	}
+	// Only keep default CJK faces when at least one slot uses default fonts (or fallback for a single custom slot).
+	// When both UI and NP use custom fonts, default msyh.ttc/msyhbd.ttc/msyhl.ttc are evicted.
+	if uiCustom != npCustom {
+		accumulateDefaultWeightNeeds(400, &needLight, &needReg, &needBold)
+	}
+
+	var defReg, defBold, defLight font.Face
+	if needLight || needReg || needBold {
+		defReg, defBold, defLight = ensureNeededDefaultFontsLocked(needLight, needReg, needBold, nextCache)
+		if defReg == nil && defBold == nil && defLight == nil {
+			return nil, "", "", false
+		}
+	}
+
+	if !uiCustom {
+		uiLight, uiReg, uiBold = defLight, defReg, defBold
+	}
+	if !npCustom {
+		npLight, npReg, npBold = defLight, defReg, defBold
+	}
+
+	bf, hasBarlow := ensureBarlowFaces()
 	var coll []font.FontFace
 	if hasBarlow {
-		coll = appendFamilyWeights(coll, "MusicFoxBarlowUI", nil, nil, nil, uiW, true, bf)
-		coll = appendFamilyWeights(coll, "MusicFoxBarlowLyric", nil, nil, nil, npW, true, bf)
+		if !uiCustom {
+			coll = appendFamilyWeights(coll, "MusicFoxBarlowUI", nil, nil, nil, uiW, true, bf)
+		}
+		if !npCustom {
+			coll = appendFamilyWeights(coll, "MusicFoxBarlowLyric", nil, nil, nil, npW, true, bf)
+		}
 	}
-	coll = appendFamilyWeights(coll, "MusicFoxUI", uiLight, uiReg, uiBold, uiW, false, bf)
-	coll = appendFamilyWeights(coll, "MusicFoxLyric", npLight, npReg, npBold, npW, false, bf)
-	coll = appendFamilyWeights(coll, "MusicFoxFallback", defLight, defReg, defBold, 400, false, bf)
 
-	uiTypeface := font.Typeface("MusicFoxUI, MusicFoxFallback")
-	if !uiCustom && hasBarlow {
-		uiTypeface = "MusicFoxBarlowUI, MusicFoxUI, MusicFoxFallback"
+	uiFaces := resolveCJKWeightFaces(uiLight, uiReg, uiBold, uiW)
+	npFaces := resolveCJKWeightFaces(npLight, npReg, npBold, npW)
+
+	var uiTypeface, npTypeface font.Typeface
+	if uiFaces == npFaces {
+		// Deduplicate: share a single CJK family when UI and NP resolve to identical faces.
+		coll = appendCJKSlotFaces(coll, "MusicFoxCJK", uiFaces)
+		if !uiCustom && hasBarlow {
+			uiTypeface = "MusicFoxBarlowUI, MusicFoxCJK"
+		} else {
+			uiTypeface = "MusicFoxCJK"
+		}
+		if !npCustom && hasBarlow {
+			npTypeface = "MusicFoxBarlowLyric, MusicFoxCJK"
+		} else {
+			npTypeface = "MusicFoxCJK"
+		}
+		if uiCustom != npCustom {
+			coll = appendFamilyWeights(coll, "MusicFoxFallback", defLight, defReg, defBold, 400, false, bf)
+			uiTypeface += ", MusicFoxFallback"
+			npTypeface += ", MusicFoxFallback"
+		}
+	} else {
+		coll = appendCJKSlotFaces(coll, "MusicFoxUI", uiFaces)
+		coll = appendCJKSlotFaces(coll, "MusicFoxLyric", npFaces)
+		if uiCustom || npCustom {
+			if uiCustom != npCustom {
+				coll = appendFamilyWeights(coll, "MusicFoxFallback", defLight, defReg, defBold, 400, false, bf)
+				uiTypeface = "MusicFoxUI, MusicFoxFallback"
+				npTypeface = "MusicFoxLyric, MusicFoxFallback"
+			} else {
+				uiTypeface = "MusicFoxUI, MusicFoxLyric"
+				npTypeface = "MusicFoxLyric, MusicFoxUI"
+			}
+		} else {
+			uiTypeface = "MusicFoxUI"
+			npTypeface = "MusicFoxLyric"
+		}
+		if !uiCustom && hasBarlow {
+			uiTypeface = "MusicFoxBarlowUI, " + uiTypeface
+		}
+		if !npCustom && hasBarlow {
+			npTypeface = "MusicFoxBarlowLyric, " + npTypeface
+		}
 	}
-	npTypeface := font.Typeface("MusicFoxLyric, MusicFoxFallback")
-	if !npCustom && hasBarlow {
-		npTypeface = "MusicFoxBarlowLyric, MusicFoxLyric, MusicFoxFallback"
-	}
-	return coll, newCustomFiles, uiTypeface, npTypeface, true
+
+	activeFontCache = nextCache
+	return coll, uiTypeface, npTypeface, true
 }
 
 func applyFontsToTheme(th *material.Theme, uiFamily string, uiWeight int, lyricFamily string, lyricWeight int) (uiFace, lyricFace font.Typeface) {
 	if th == nil {
 		return "Go", "Go"
 	}
-	coll, newCustomFiles, uiTF, npTF, ok := buildDualFontCollection(uiFamily, uiWeight, lyricFamily, lyricWeight)
-	var oldCustomFiles []*os.File
+	coll, uiTF, npTF, ok := buildDualFontCollection(uiFamily, uiWeight, lyricFamily, lyricWeight)
 
-	customFontMu.Lock()
+	fontCacheMu.Lock()
 	if ok {
-		oldCustomFiles = customFontFiles
-		customFontFiles = newCustomFiles
 		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(coll))
 		th.Face = uiTF
 	} else {
-		oldCustomFiles = customFontFiles
-		customFontFiles = nil
 		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 		th.Face = "Go"
 		uiTF = "Go"
 		npTF = "Go"
 	}
-	customFontMu.Unlock()
+	fontCacheMu.Unlock()
 
-	for _, f := range oldCustomFiles {
-		_ = f.Close()
-	}
 	runtime.GC()
 	debug.FreeOSMemory()
 	return uiTF, npTF

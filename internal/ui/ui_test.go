@@ -21,6 +21,7 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
+	"gioui.org/widget"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
@@ -161,12 +162,12 @@ func TestTrackTableRightClickContextMenu(t *testing.T) {
 	t0 := time.Now()
 	renderTestFrame(a, &r, t0)
 
-	// Right-click on the first/second track row region (below 54px topbar + 148px detail header + 16px gap ~ y=250).
+	// Right-click on the first/second track row region (below 54px topbar + 148px detail header + search toolbar ~ y=285).
 	r.Queue(pointer.Event{
 		Kind:      pointer.Press,
 		Source:    pointer.Mouse,
 		Buttons:   pointer.ButtonSecondary,
-		Position:  f32.Pt(260, 260),
+		Position:  f32.Pt(260, 285),
 		PointerID: 1,
 		Time:      10 * time.Millisecond,
 	})
@@ -1111,5 +1112,427 @@ func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
 	hexPal := paletteForThemeWithAccent("dark", "#ff5577", color.NRGBA{}, false, color.NRGBA{}, false)
 	if hexPal.Accent != (color.NRGBA{R: 0xFF, G: 0x55, B: 0x77, A: 0xFF}) {
 		t.Fatalf("expected custom hex #FF5577, got %+v", hexPal.Accent)
+	}
+}
+
+func probeButtonBox(a *App, r *input.Router, now *time.Time, w, h int, clk *widget.Clickable) image.Rectangle {
+	// Scan horizontal span at y=27 and vertical span at center X using pointer.Move hit-testing.
+	var minX, maxX int
+	foundX := false
+	for x := w - 180; x < w; x++ {
+		*now = now.Add(time.Millisecond)
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(float32(x)+0.5, 27.5), PointerID: 1})
+		renderTestFrameSize(a, r, *now, w, h)
+		if clk.Hovered() {
+			if !foundX {
+				minX = x
+				foundX = true
+			}
+			maxX = x + 1
+		}
+	}
+	if !foundX {
+		return image.Rectangle{}
+	}
+	cx := float32((minX + maxX) / 2)
+	var minY, maxY int
+	foundY := false
+	for y := 0; y < 56; y++ {
+		*now = now.Add(time.Millisecond)
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(cx, float32(y)+0.5), PointerID: 1})
+		renderTestFrameSize(a, r, *now, w, h)
+		if clk.Hovered() {
+			if !foundY {
+				minY = y
+				foundY = true
+			}
+			maxY = y + 1
+		}
+	}
+	return image.Rect(minX, minY, maxX, maxY)
+}
+
+func TestWindowControlsLockedAcrossRoutesAndNowPlaying(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.snap.User = &protocol.UserProfile{UserID: 7, Nickname: "Tester"}
+	pl := protocol.Playlist{ID: 12, Name: "PL", Creator: "Tester"}
+	a.selectedPlaylist = &pl
+	a.playlistTracks = []protocol.Track{{ID: 1, Name: "Song", Artist: "Artist", DurationMs: 120000}}
+
+	for _, sz := range [][2]int{{1120, 740}, {1600, 900}} {
+		w, h := sz[0], sz[1]
+		var r input.Router
+		now := time.Now()
+
+		collect := func(setup func()) [4]image.Rectangle {
+			setup()
+			now = now.Add(20 * time.Millisecond)
+			renderTestFrameSize(a, &r, now, w, h)
+			var clks [4]*widget.Clickable
+			if a.showNowPlaying {
+				clks = [4]*widget.Clickable{&a.btnNpFullscreen, &a.btnNpWinMin, &a.btnNpWinMax, &a.btnNpWinClose}
+			} else {
+				clks = [4]*widget.Clickable{&a.btnTopFullscreen, &a.btnWinMin, &a.btnWinMax, &a.btnWinClose}
+			}
+			var boxes [4]image.Rectangle
+			for i, clk := range clks {
+				boxes[i] = probeButtonBox(a, &r, &now, w, h, clk)
+				if boxes[i].Empty() {
+					t.Fatalf("width=%d: control button %d had empty bounding box", w, i)
+				}
+			}
+			return boxes
+		}
+
+		homeBoxes := collect(func() {
+			a.showNowPlaying = false
+			a.npAnim = 0
+			a.navHistory = []navEntry{{kind: routeHome}}
+			a.navIdx = 0
+		})
+		settingsBoxes := collect(func() {
+			a.navHistory = []navEntry{{kind: routeSettings}}
+			a.navIdx = 0
+		})
+		playlistBoxes := collect(func() {
+			a.navHistory = []navEntry{{kind: routePlaylist, playlist: &pl}}
+			a.navIdx = 0
+		})
+		npBoxes := collect(func() {
+			a.showNowPlaying = true
+			a.npAnim = 1
+		})
+
+		if settingsBoxes != homeBoxes {
+			t.Fatalf("width=%d: routeSettings window controls %v != routeHome %v", w, settingsBoxes, homeBoxes)
+		}
+		if playlistBoxes != homeBoxes {
+			t.Fatalf("width=%d: routePlaylist window controls %v != routeHome %v", w, playlistBoxes, homeBoxes)
+		}
+		if npBoxes != homeBoxes {
+			t.Fatalf("width=%d: NowPlaying window controls %v != routeHome %v", w, npBoxes, homeBoxes)
+		}
+	}
+}
+
+func TestVolumePopoverPercentCentered(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.npVolHovered = true
+	a.npVolPopoverAnim = 1
+
+	var r input.Router
+	now := time.Now()
+	for _, vol := range []float64{0.40, 0.0, 1.0} {
+		a.snap.Volume = vol
+		a.volFloat.Value = float32(vol)
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+
+		if a.lastVolPopWidth < 46 {
+			t.Fatalf("expected volume popover width >= 46, got %d", a.lastVolPopWidth)
+		}
+		expectedCenter := float32(a.lastVolPopWidth) * 0.5
+		if math.Abs(float64(a.lastVolPopLabelCenterX-expectedCenter)) > 0.5 {
+			t.Fatalf("vol=%.2f: expected label center X %.2f == popover center %.2f", vol, a.lastVolPopLabelCenterX, expectedCenter)
+		}
+		innerW := a.lastVolPopWidth - 12
+		if a.lastVolPopLabelW > innerW {
+			t.Fatalf("vol=%.2f: label width %d exceeds inner width %d (would clip/truncate)", vol, a.lastVolPopLabelW, innerW)
+		}
+	}
+}
+
+func TestLargeFontFourDigitTrackIndexAndAlbumColumnHidden(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.snap.UIFontSize = 18
+	tracks := make([]protocol.Track, 1500)
+	for i := range tracks {
+		tracks[i] = protocol.Track{
+			ID:         int64(i + 1),
+			Name:       fmt.Sprintf("Track %d", i+1),
+			Artist:     "Artist",
+			Album:      "Album Name",
+			DurationMs: 215000,
+		}
+	}
+	al := protocol.Album{ID: 55, Name: "Album Name", Artist: "Artist"}
+	a.selectedAlbum = &al
+	a.albumTracks = tracks
+	a.navHistory = []navEntry{{kind: routeAlbum, album: &al}}
+	a.navIdx = 0
+
+	var r input.Router
+	now := time.Now()
+
+	// Measure single-digit index row height at First=0.
+	a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+	renderTestFrame(a, &r, now)
+	if a.detailRowState[0].albumBtn.Hovered() {
+		t.Fatalf("unexpected albumBtn hover")
+	}
+	// Verify album column is NOT rendered in routeAlbum (even when hovering the album column X~860).
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(860, 290), PointerID: 1})
+	renderTestFrame(a, &r, now)
+	for i := 0; i < 4 && i < len(a.detailRowState); i++ {
+		if a.detailRowState[i].albumBtn.Hovered() {
+			t.Fatalf("expected Album column to be hidden in routeAlbum")
+		}
+	}
+
+	// Render around 4-digit index 1000..1500 and verify MaxLines=1 keeps index height compact (equal to single-line row height).
+	var rowOps1, rowOps1000 op.Ops
+	renderRowHeight := func(ops *op.Ops, idx int) int {
+		gtx := layout.Context{
+			Ops:         ops,
+			Source:      r.Source(),
+			Now:         now,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1120, 400)),
+		}
+		var l widget.List
+		l.List.Axis = layout.Vertical
+		var rows []trackRowWidgets
+		subset := tracks[idx : idx+1]
+		orig := []int{idx}
+		v := a.snapshotView()
+		a.layoutTrackTableWithContext(gtx, v, subset, tracks, orig, &l, &rows, false, 0)
+		// Row height is reflected by the list's OffsetLast on a 1-item viewport height.
+		return l.List.Position.OffsetLast
+	}
+	off1 := renderRowHeight(&rowOps1, 0)
+	off1000 := renderRowHeight(&rowOps1000, 1000)
+	if off1 != off1000 {
+		t.Fatalf("expected 4-digit index 1001 with UIFontSize=18 to stay single-line (OffsetLast %d == %d)", off1000, off1)
+	}
+}
+
+func TestPlaylistPinyinSearchIncrementalAndFullQueuePlay(t *testing.T) {
+	reqCh := make(chan protocol.ControlRequest, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil {
+			reqCh <- cr
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	tracks := []protocol.Track{
+		{ID: 101, Name: "安静", Artist: "蔡健雅", Album: "记念", DurationMs: 269000},
+		{ID: 102, Name: "基诺山", Alias: "黑色香水", Artist: "曹方", Album: "浅彩虹", DurationMs: 245000},
+		{ID: 103, Name: "倒带", Artist: "蔡依林", Album: "笔记", DurationMs: 223000},
+	}
+	indices := buildPlaylistTrackIndices(tracks)
+
+	for _, q := range []string{"h", "hs", "hsxs", "cf", "jns", "hsxs cf jns"} {
+		got, orig := filterPlaylistTracks(tracks, indices, q)
+		if len(got) != 1 || got[0].ID != 102 || len(orig) != 1 || orig[0] != 1 {
+			t.Fatalf("query %q: got (%+v, %v), want track 102 at origIdx 1", q, got, orig)
+		}
+	}
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	pl := protocol.Playlist{ID: 77, Name: "Test PL", Creator: "Tester"}
+	a.selectedPlaylist = &pl
+	a.playlistTracks = tracks
+	a.playlistTrackIdx = indices
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &pl}}
+	a.navIdx = 0
+
+	var r input.Router
+	now := time.Now()
+	a.playlistSearchEditor.SetText("hsxs cf jns")
+	renderTestFrame(a, &r, now)
+	if len(a.detailRowState) != 1 {
+		t.Fatalf("expected 1 filtered row rendered, got %d", len(a.detailRowState))
+	}
+
+	// Click the filtered row -> must send FULL 3-track queue with real origIdx=1!
+	a.detailRowState[0].playBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+
+	select {
+	case cr := <-reqCh:
+		if cr.Action != "play_queue" || len(cr.Queue) != 3 || cr.Index != 1 {
+			t.Fatalf("expected play_queue with full 3-track queue and Index=1, got action=%s len=%d idx=%d", cr.Action, len(cr.Queue), cr.Index)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for play_queue request")
+	}
+}
+
+func TestPendingSourceLocateAndManualLocateButton(t *testing.T) {
+	a := newHeadlessTestApp()
+	tracks := make([]protocol.Track, 80)
+	for i := range tracks {
+		tracks[i] = protocol.Track{ID: int64(1000 + i), Name: fmt.Sprintf("Song %d", i), Artist: "A", DurationMs: 180000}
+	}
+	pl := protocol.Playlist{ID: 500, Name: "Big PL", CoverURL: "https://example.com/pl.jpg", Creator: "Tester"}
+	a.playlists = []protocol.Playlist{pl}
+	a.selectedPlaylist = &pl
+	a.playlistTracks = tracks
+	a.playlistTrackIdx = buildPlaylistTrackIndices(tracks)
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &pl}}
+	a.navIdx = 0
+
+	// 1. Matching track at index 50 -> jumps to First = 46 and sets locateFlashID.
+	a.snap.Current = &tracks[50]
+	a.pendingSourceLocate = true
+	a.pendingSourceTrackID = tracks[50].ID
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if a.detailList.List.Position.First != 46 {
+		t.Fatalf("expected auto-locate to jump to First=46 (50-4), got %d", a.detailList.List.Position.First)
+	}
+	if a.locateFlashID != tracks[50].ID || a.locateFlashAnim <= 0 {
+		t.Fatalf("expected locate flash on track %d, got id=%d anim=%v", tracks[50].ID, a.locateFlashID, a.locateFlashAnim)
+	}
+
+	// 2. Absent track ID -> strictly resets to First=0, Offset=0.
+	a.detailList.List.Position = layout.Position{First: 30, Offset: 12}
+	a.pendingSourceLocate = true
+	a.pendingSourceTrackID = 999999
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.detailList.List.Position.First != 0 || a.detailList.List.Position.Offset != 0 {
+		t.Fatalf("expected absent track auto-locate to reset to First=0 Offset=0, got %+v", a.detailList.List.Position)
+	}
+
+	// 3. Manual "定位当前" click clears active search filter and jumps to current track.
+	a.playlistSearchEditor.SetText("Song 1")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	a.btnDetailLocate.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.playlistSearchQuery != "" || a.playlistSearchEditor.Text() != "" {
+		t.Fatalf("expected manual locate to clear active search query, got %q", a.playlistSearchQuery)
+	}
+	if a.detailList.List.Position.First != 46 {
+		t.Fatalf("expected manual locate to jump to First=46, got %d", a.detailList.List.Position.First)
+	}
+}
+
+func TestFullscreenIdleCursorAutoHideAndRestore(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.winMode = app.Fullscreen
+	a.snap.Current = &protocol.Track{ID: 1, Name: "Song", Artist: "Artist", DurationMs: 200000}
+
+	var r input.Router
+	t0 := time.Now()
+	a.lastPtrActivity = t0
+	// Frame 0 registers areas; frame 1 delivers initial Move to (560, 560) and settles lastFsPtrPos.
+	renderTestFrame(a, &r, t0)
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(560, 560), PointerID: 1})
+	t1 := t0.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, t1)
+	if r.Cursor() == pointer.CursorNone {
+		t.Fatalf("expected cursor to be visible immediately after pointer movement")
+	}
+
+	// Stationary Move (<1px jitter) after 1.5s and after 2.3s must NOT reset idle timer; cursor must hide!
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(560.4, 560.2), PointerID: 1})
+	renderTestFrame(a, &r, t1.Add(1500*time.Millisecond))
+	if r.Cursor() == pointer.CursorNone {
+		t.Fatalf("expected cursor to stay visible before 2.2s idle threshold")
+	}
+
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(560.4, 560.2), PointerID: 1})
+	renderTestFrame(a, &r, t1.Add(2300*time.Millisecond))
+	if r.Cursor() != pointer.CursorNone {
+		t.Fatalf("expected stationary jitter not to reset idle timer and cursor to hide after 2.2s, got %v", r.Cursor())
+	}
+
+	// Real mouse move (>=1px) immediately restores cursor!
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(565, 562), PointerID: 1})
+	renderTestFrame(a, &r, t1.Add(2400*time.Millisecond))
+	if r.Cursor() == pointer.CursorNone {
+		t.Fatalf("expected real mouse move (>=1px) to restore cursor immediately")
+	}
+}
+
+func TestAutoHideScrollbarInvisibleWhenIdle(t *testing.T) {
+	a := newHeadlessTestApp()
+	tracks := make([]protocol.Track, 60)
+	for i := range tracks {
+		tracks[i] = protocol.Track{ID: int64(i + 1), Name: fmt.Sprintf("T%d", i), Artist: "A", DurationMs: 180000}
+	}
+	pl := protocol.Playlist{ID: 10, Name: "PL", Creator: "Tester"}
+	a.selectedPlaylist = &pl
+	a.playlistTracks = tracks
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &pl}}
+	a.navIdx = 0
+
+	var r input.Router
+	t0 := time.Now()
+	renderTestFrame(a, &r, t0)
+	st := a.listScrollAnims[&a.detailList]
+	if st == nil || st.alpha != 0 {
+		t.Fatalf("expected idle scrollbar alpha == 0 on initial render, got %+v", st)
+	}
+}
+
+func TestSettingsStickyQuickJumpBottomAnchors(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.navHistory = []navEntry{{kind: routeSettings}}
+	a.navIdx = 0
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+
+	// 1. Click bottom-most anchor "版本与更新" (index 6) and hold across 5 idle frames.
+	a.settingsAnchorClicks[6].Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.settingsActiveAnchor != 6 {
+		t.Fatalf("expected settingsActiveAnchor=6 right after clicking 版本与更新, got %d", a.settingsActiveAnchor)
+	}
+	for f := 1; f <= 5; f++ {
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+		if a.settingsActiveAnchor != 6 {
+			t.Fatalf("idle frame %d: expected settingsActiveAnchor to stay 6 (版本与更新), got %d (pos=%+v)", f, a.settingsActiveAnchor, a.settingsList.List.Position)
+		}
+	}
+
+	// 2. Click "快捷键" (index 5) and hold across 5 idle frames.
+	a.settingsAnchorClicks[5].Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.settingsActiveAnchor != 5 {
+		t.Fatalf("expected settingsActiveAnchor=5 right after clicking 快捷键, got %d", a.settingsActiveAnchor)
+	}
+	for f := 1; f <= 5; f++ {
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+		if a.settingsActiveAnchor != 5 {
+			t.Fatalf("idle frame %d: expected settingsActiveAnchor to stay 5 (快捷键), got %d (pos=%+v)", f, a.settingsActiveAnchor, a.settingsList.List.Position)
+		}
+	}
+
+	// 3. Scroll back up (wheel up over the list area) -> active anchor updates cleanly.
+	r.Queue(pointer.Event{
+		Kind:      pointer.Scroll,
+		Source:    pointer.Mouse,
+		Position:  f32.Pt(560, 400),
+		Scroll:    f32.Pt(0, -1200),
+		PointerID: 1,
+	})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.settingsActiveAnchor >= 5 {
+		t.Fatalf("expected scrolling back up to update settingsActiveAnchor < 5, got %d (pos=%+v)", a.settingsActiveAnchor, a.settingsList.List.Position)
 	}
 }

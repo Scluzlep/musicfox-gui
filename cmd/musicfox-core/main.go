@@ -39,6 +39,7 @@ type coreService struct {
 
 	user       *protocol.UserProfile
 	qm         playbackQueue
+	queueVer   uint64
 	current    *protocol.Track
 	playSource *protocol.PlaySource
 	lyrics     []protocol.LyricLine
@@ -124,6 +125,7 @@ func main() {
 		quitCh:      make(chan struct{}),
 		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
 		qm:          playbackQueue{activeIdx: -1},
+		queueVer:    1,
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
@@ -273,11 +275,14 @@ func (s *coreService) loadSavedQueue() {
 	if len(saved.Queue) == 0 && len(saved.OrigQueue) == 0 {
 		return
 	}
+	s.mu.Lock()
 	s.qm.LoadPersisted(saved.OrigQueue, saved.Queue, saved.Index, s.cfg.PlayMode)
 	s.playSource = clonePlaySource(saved.Source)
 	if cur, _ := s.qm.Current(s.cfg.PlayMode); cur != nil {
 		s.current = cur
 	}
+	s.queueVer++
+	s.mu.Unlock()
 }
 
 func clonePlaySource(src *protocol.PlaySource) *protocol.PlaySource {
@@ -316,6 +321,7 @@ func (s *coreService) refreshQueueLikeFlags() {
 	if s.current != nil {
 		s.current.Liked = s.ncm.IsLiked(s.current.ID)
 	}
+	s.queueVer++
 	s.mu.Unlock()
 	s.broadcastFullSnapshot()
 }
@@ -540,6 +546,7 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		Current:             curCopy,
 		QueueIndex:          actIdx,
 		OrigQueueIndex:      origIdx,
+		QueueVer:            s.queueVer,
 		LyricsVer:           s.lyricsVer,
 		ActiveLine:          activeLine,
 		WordProgress:        sweep,
@@ -840,7 +847,7 @@ func (s *coreService) openUI() {
 	}
 	uiPath := filepath.Join(filepath.Dir(exe), "musicfox-ui.exe")
 	win32.AllowForeground()
-	proc, err := win32.StartDetached(uiPath)
+	proc, err := win32.StartGUIProcess(uiPath)
 	if err != nil {
 		return
 	}
@@ -1024,6 +1031,20 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		writeJSON(w, http.StatusOK, tracks)
+	}))
+
+	mux.HandleFunc("/api/playlist/detail", auth(func(w http.ResponseWriter, r *http.Request) {
+		pid, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || pid <= 0 {
+			http.Error(w, "invalid playlist id", http.StatusBadRequest)
+			return
+		}
+		detail, err := s.ncm.PlaylistDetail(pid)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, detail)
 	}))
 
 	mux.HandleFunc("/api/cloud", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -1311,6 +1332,9 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			oldMode := s.cfg.PlayMode
 			s.cfg.PlayMode = req.Mode
 			s.qm.SwitchMode(oldMode, req.Mode)
+			if oldMode != req.Mode && (oldMode == "shuffle" || req.Mode == "shuffle") {
+				s.queueVer++
+			}
 			cfg := s.cfg
 			s.mu.Unlock()
 			_ = config.SaveConfig(cfg)
@@ -1331,6 +1355,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Lock()
 			s.playSource = clonePlaySource(req.Source)
 			startIdx := s.qm.Set(req.Queue, req.Index, req.RandomStart || req.Index < 0, s.cfg.PlayMode)
+			s.queueVer++
 			s.mu.Unlock()
 			if startIdx >= 0 {
 				s.playAtIndex(startIdx)
@@ -1351,6 +1376,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			tr.Liked = s.ncm.IsLiked(tr.ID)
 			s.mu.Lock()
 			needPlay, idx := s.qm.PlayNext(tr, s.cfg.PlayMode)
+			s.queueVer++
 			s.mu.Unlock()
 			if needPlay {
 				s.playAtIndex(idx)
@@ -1737,7 +1763,11 @@ func (s *coreService) removeQueueIndex(idx int) {
 
 	s.mu.Lock()
 	mode := s.cfg.PlayMode
+	actLen := len(s.qm.Active(mode))
 	wasCurrent, nextIdx, empty := s.qm.RemoveActiveIndex(idx, mode)
+	if idx >= 0 && idx < actLen {
+		s.queueVer++
+	}
 	if empty {
 		s.current = nil
 		s.lyrics = nil
@@ -1785,6 +1815,7 @@ func (s *coreService) clearQueue() {
 	s.playSource = nil
 	s.lyrics = nil
 	s.lyricsVer++
+	s.queueVer++
 	s.statusNote = ""
 	s.mu.Unlock()
 	s.player.Stop()

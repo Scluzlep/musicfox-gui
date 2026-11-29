@@ -33,7 +33,10 @@ import (
 	"gioui.org/widget/material"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
+	"github.com/Scluzlep/musicfox-gui/internal/netease"
+	"github.com/Scluzlep/musicfox-gui/internal/pinyin"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/updater"
 	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
@@ -93,7 +96,10 @@ type frameView struct {
 	playlists            []protocol.Playlist
 	selectedPlaylist     *protocol.Playlist
 	playlistTracks       []protocol.Track
+	playlistTrackIdx     []pinyin.TrackIndex
 	playlistTrackLoading bool
+	locateFlashID        int64
+	locateFlashAnim      float32
 
 	selectedAlbum       *protocol.Album
 	albumTracks         []protocol.Track
@@ -153,6 +159,25 @@ type frameView struct {
 	qualityMenuAnim         float32
 	ctxMenuAnim             float32
 	modalAnim               float32
+	userMenuOpen            bool
+	userMenuAnim            float32
+	updateChecking          bool
+	updateStatus            string
+	updateErr               string
+	updateRelease           *updater.ReleaseInfo
+	updateAvailable         bool
+	updateDownloading       bool
+	updateProgress          updater.DownloadProgress
+	updateDownloadedPath    string
+}
+
+type listScrollState struct {
+	initialized bool
+	lastFirst   int
+	lastOffset  int
+	lastCount   int
+	showUntil   time.Time
+	alpha       float32
 }
 
 type widgetAnim struct {
@@ -188,6 +213,7 @@ type trackMenuTarget struct {
 
 type App struct {
 	win    *app.Window
+	hwnd   uintptr
 	th     *material.Theme
 	icons  *Icons
 	client *protocol.Client
@@ -241,7 +267,10 @@ type App struct {
 	searchEditor              widget.Editor
 	btnSearchIcon             widget.Clickable
 	btnUserBadge              widget.Clickable
-	btnLogout                 widget.Clickable
+	userMenuOpen              bool
+	userMenuAnim              float32
+	btnUserMenuBg             widget.Clickable
+	userMenuClicks            [2]widget.Clickable
 	btnTopSettings            widget.Clickable
 	btnTopFullscreen          widget.Clickable
 	btnWinMin                 widget.Clickable
@@ -306,10 +335,19 @@ type App struct {
 	subArtists       []protocol.Artist
 
 	// Detail views state
-	selectedPlaylist     *protocol.Playlist
-	playlistTracks       []protocol.Track
-	playlistTrackLoading bool
-	selectedAlbum        *protocol.Album
+	selectedPlaylist       *protocol.Playlist
+	playlistTracks         []protocol.Track
+	playlistTrackIdx       []pinyin.TrackIndex
+	playlistTrackLoading   bool
+	playlistSearchEditor   widget.Editor
+	playlistSearchQuery    string
+	btnPlaylistSearchClear widget.Clickable
+	pendingSourceLocate    bool
+	pendingSourceTrackID   int64
+	locateFlashID          int64
+	locateFlashAnim        float32
+	btnDetailLocate        widget.Clickable
+	selectedAlbum          *protocol.Album
 	albumTracks          []protocol.Track
 	albumLoading         bool
 	btnAlbumSub          widget.Clickable
@@ -354,6 +392,7 @@ type App struct {
 	btnCloudPlayAll widget.Clickable
 	btnRefreshCloud widget.Clickable
 	btnCloudMore    widget.Clickable
+	btnCloudLocate  widget.Clickable
 
 	// Queue drawer state
 	queueList          widget.List
@@ -369,6 +408,10 @@ type App struct {
 	// Context menu, quality popup & transition animations
 	rootPtrTag         byte
 	lastPtrPos         image.Point
+	fsCursorTag        byte
+	fsScrollTag        byte
+	lastFsPtrPos       f32.Point
+	lastPtrActivity    time.Time
 	ctxMenu            *trackMenuTarget
 	ctxMenuPos         image.Point
 	btnCtxMenuBg       widget.Clickable
@@ -381,6 +424,7 @@ type App struct {
 	qualityMenuClicks  [8]widget.Clickable
 	btnQualityMenuBg   widget.Clickable
 	widgetAnims        map[*widget.Clickable]*widgetAnim
+	listScrollAnims    map[*widget.List]*listScrollState
 	frameDt            float64
 	widgetAnimating    bool
 	heartPop           float32
@@ -570,9 +614,12 @@ type App struct {
 	accentPresetClicks  [10]widget.Clickable
 
 	// Settings section jump & controls
-	settingsSectionY        [6]int
-	settingsAnchorClicks    [6]widget.Clickable
-	uiWeightClicks          [5]widget.Clickable
+	settingsAnchorClicks  [7]widget.Clickable
+	settingsActiveAnchor  int
+	settingsLastFirst     int
+	settingsLastOffset    int
+	settingsJumpFrames    int
+	uiWeightClicks        [5]widget.Clickable
 	uiSizeClicks            [7]widget.Clickable
 	npLyricWeightClicks     [5]widget.Clickable
 	npLyricSizeClicks       [10]widget.Clickable
@@ -590,7 +637,6 @@ type App struct {
 	// NowPlaying chrome, seek, and vertical volume popover state
 	npChromeAlpha     float32
 	npChromeLastMove  time.Time
-	npChromePtrTag    byte
 	npStartTime       time.Time
 	npSeekHoverTag    byte
 	npSeekHover       bool
@@ -612,6 +658,7 @@ type App struct {
 	lyricList           widget.List
 	lyricClicks         []widget.Clickable
 	lyricRowHeights     []int
+	lyricEstRowY        []int
 	lastLyricLine       int
 	lastLyricCount      int
 	manualScrollAt      time.Time
@@ -620,10 +667,29 @@ type App struct {
 	lyricScrollOffsetPx float32
 	lyricActiveFlash    float32
 
-	coverScale          float32
-	lastAnimTime        time.Time
-	lastNpClockRendered bool
-	lastNpCoverPx       int
+	// Updater state
+	updateChecking       bool
+	updateStatus         string
+	updateErr            string
+	updateRelease        *updater.ReleaseInfo
+	updateAvailable      bool
+	updateDownloading    bool
+	updateProgress       updater.DownloadProgress
+	updateDownloadedPath string
+	updateCancel         context.CancelFunc
+	btnUpdateCheck       widget.Clickable
+	btnUpdateReleases    widget.Clickable
+	btnUpdateDownload    widget.Clickable
+	btnUpdateCancel      widget.Clickable
+	btnUpdateApply       widget.Clickable
+
+	coverScale             float32
+	lastAnimTime           time.Time
+	lastNpClockRendered    bool
+	lastNpCoverPx          int
+	lastVolPopWidth        int
+	lastVolPopLabelW       int
+	lastVolPopLabelCenterX float32
 }
 
 func Run(client *protocol.Client) {
@@ -711,10 +777,12 @@ func Run(client *protocol.Client) {
 			themeMix:            initThemeMix,
 			themeMixReady:       true,
 			widgetAnims:         make(map[*widget.Clickable]*widgetAnim),
+			listScrollAnims:     make(map[*widget.List]*listScrollState),
 			preMuteVol:          preMuteVol,
 			fontPickerTarget:    "lyric",
 			lastAnimTime:        time.Now(),
 			uiAnimTime:          time.Now(),
+			lastPtrActivity:     time.Now(),
 			routeAnim:           1,
 			lyricActiveFlash:    1,
 			lastLyricLine:       -1,
@@ -723,6 +791,7 @@ func Run(client *protocol.Client) {
 		applyThemePalette(a.th, lerpPalette(lightPalette(), darkPalette(), a.themeMix))
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
+		a.playlistSearchEditor.SingleLine = true
 		a.createPlEditor.SingleLine = true
 		a.createPlEditor.Submit = true
 		a.cacheDirEditor.SingleLine = true
@@ -802,6 +871,16 @@ func Run(client *protocol.Client) {
 				a.setRecordingAction("")
 				a.restoreFullscreenLyricIfNeeded(true)
 				os.Exit(0)
+			case app.Win32ViewEvent:
+				if e.HWND != 0 {
+					a.mu.Lock()
+					first := a.hwnd == 0
+					a.hwnd = e.HWND
+					a.mu.Unlock()
+					if first {
+						win32.EnsureWindowVisibleAndForeground(e.HWND)
+					}
+				}
 			case app.ConfigEvent:
 				if !e.Config.Focused && a.recordingAction != "" {
 					a.setRecordingAction("")
@@ -823,6 +902,12 @@ func Run(client *protocol.Client) {
 					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
 				}
 				a.mu.Unlock()
+				if modeChanged && e.Config.Mode == app.Minimized && a.covers != nil {
+					a.covers.TrimToPinned()
+				}
+				if modeChanged {
+					a.lastPtrActivity = time.Now()
+				}
 				if modeChanged || sizeChanged || darkChanged {
 					w.Invalidate()
 				}
@@ -882,6 +967,7 @@ func (a *App) navigateTo(entry navEntry) {
 	a.showNowPlaying = false
 	a.queueOpen = false
 	a.qualityMenuOpen = false
+	a.userMenuOpen = false
 	a.ctxMenu = nil
 	a.setRecordingAction("")
 	cur := a.currentEntry()
@@ -920,6 +1006,7 @@ func (a *App) goBack() {
 	a.navIdx--
 	a.showNowPlaying = false
 	a.qualityMenuOpen = false
+	a.userMenuOpen = false
 	a.ctxMenu = nil
 	a.setRecordingAction("")
 	a.triggerRouteAnim(-1)
@@ -933,6 +1020,7 @@ func (a *App) goForward() {
 	a.navIdx++
 	a.showNowPlaying = false
 	a.qualityMenuOpen = false
+	a.userMenuOpen = false
 	a.ctxMenu = nil
 	a.setRecordingAction("")
 	a.triggerRouteAnim(1)
@@ -1092,7 +1180,10 @@ func (a *App) snapshotView() frameView {
 		playlists:               a.playlists,
 		selectedPlaylist:        a.selectedPlaylist,
 		playlistTracks:          a.playlistTracks,
+		playlistTrackIdx:        a.playlistTrackIdx,
 		playlistTrackLoading:    a.playlistTrackLoading,
+		locateFlashID:           a.locateFlashID,
+		locateFlashAnim:         a.locateFlashAnim,
 		selectedAlbum:           a.selectedAlbum,
 		albumTracks:             a.albumTracks,
 		albumLoading:            a.albumLoading,
@@ -1148,11 +1239,22 @@ func (a *App) snapshotView() frameView {
 		qualityMenuAnim:         a.qualityMenuAnim,
 		ctxMenuAnim:             a.ctxMenuAnim,
 		modalAnim:               a.modalAnim,
+		userMenuOpen:            a.userMenuOpen,
+		userMenuAnim:            a.userMenuAnim,
+		updateChecking:          a.updateChecking,
+		updateStatus:            a.updateStatus,
+		updateErr:               a.updateErr,
+		updateRelease:           a.updateRelease,
+		updateAvailable:         a.updateAvailable,
+		updateDownloading:       a.updateDownloading,
+		updateProgress:          a.updateProgress,
+		updateDownloadedPath:    a.updateDownloadedPath,
 	}
 }
 
 func (a *App) isAnyEditorFocused(gtx layout.Context) bool {
 	return gtx.Focused(&a.searchEditor) ||
+		gtx.Focused(&a.playlistSearchEditor) ||
 		gtx.Focused(&a.cacheDirEditor) ||
 		gtx.Focused(&a.cacheMaxEditor) ||
 		gtx.Focused(&a.lyricColorEditor) ||
@@ -1220,6 +1322,9 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			key.Filter{Name: key.NamePageUp},
 		)
 	}
+	if a.currentEntry().kind == routePlaylist && !a.showNowPlaying && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !a.qrVisible {
+		filters = append(filters, key.Filter{Name: "F", Required: key.ModCtrl})
+	}
 	for {
 		ev, ok := gtx.Event(filters...)
 		if !ok {
@@ -1230,6 +1335,10 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			continue
 		}
 		switch ke.Name {
+		case "F":
+			if ke.Modifiers.Contain(key.ModCtrl) && a.currentEntry().kind == routePlaylist && !a.showNowPlaying {
+				gtx.Execute(key.FocusCmd{Tag: &a.playlistSearchEditor})
+			}
 		case key.NameSpace:
 			if !a.isAnyEditorFocused(gtx) {
 				// Clear Clickable focus so Space toggles playback instead of re-clicking focused buttons.
@@ -1244,6 +1353,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			switch {
 			case a.qualityMenuOpen:
 				a.qualityMenuOpen = false
+			case a.userMenuOpen:
+				a.userMenuOpen = false
 			case a.ctxMenu != nil:
 				a.ctxMenu = nil
 			case qrOpen:
@@ -1254,6 +1365,11 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.addTargetTrack = nil
 			case a.createPlVisible:
 				a.createPlVisible = false
+			case gtx.Focused(&a.playlistSearchEditor):
+				a.playlistSearchEditor.SetText("")
+				a.playlistSearchQuery = ""
+				a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+				gtx.Execute(key.FocusCmd{Tag: nil})
 			case a.queueOpen:
 				a.queueOpen = false
 			case isFullscreen:
@@ -1277,16 +1393,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			a.showNowPlaying = !a.showNowPlaying
 		case key.NameF7:
 			if a.showNowPlaying {
-				pxPerDp := gtx.Metric.PxPerDp
-				if pxPerDp <= 0 {
-					pxPerDp = 1
-				}
-				winWidthDp := float32(gtx.Constraints.Max.X) / pxPerDp
-				padX := unit.Dp(32)
-				if winWidthDp >= 1400 {
-					padX = unit.Dp(48)
-				}
-				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(padX)-gtx.Dp(unit.Dp(198)))
+				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(208)))
 			} else {
 				a.toggleQualityMenu(false, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(248)))
 			}
@@ -1299,11 +1406,13 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			a.toggleFullscreen()
 		case key.NamePageDown:
 			if a.currentEntry().kind == routeSettings {
+				a.settingsJumpFrames = 0
 				a.settingsList.List.Position.First = 6
 				a.settingsList.List.Position.Offset = 0
 			}
 		case key.NamePageUp:
 			if a.currentEntry().kind == routeSettings {
+				a.settingsJumpFrames = 0
 				a.settingsList.List.Position.First = 0
 				a.settingsList.List.Position.Offset = 0
 			}
@@ -1518,6 +1627,47 @@ func (a *App) renderFrame(gtx layout.Context) {
 	}
 
 	now := gtx.Now
+	if a.lastPtrActivity.IsZero() {
+		a.lastPtrActivity = now
+	}
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &a.fsCursorTag,
+			Kinds:  pointer.Move | pointer.Press | pointer.Release | pointer.Drag,
+		})
+		if !ok {
+			break
+		}
+		pe, isPtr := ev.(pointer.Event)
+		if !isPtr {
+			continue
+		}
+		switch pe.Kind {
+		case pointer.Move:
+			dist := math.Hypot(float64(pe.Position.X-a.lastFsPtrPos.X), float64(pe.Position.Y-a.lastFsPtrPos.Y))
+			a.lastFsPtrPos = pe.Position
+			if dist >= 1.0 {
+				a.lastPtrActivity = now
+			}
+		case pointer.Press, pointer.Release, pointer.Drag:
+			a.lastFsPtrPos = pe.Position
+			a.lastPtrActivity = now
+		}
+	}
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target:  &a.fsScrollTag,
+			Kinds:   pointer.Scroll,
+			ScrollY: pointer.ScrollRange{Min: -120, Max: 120},
+		})
+		if !ok {
+			break
+		}
+		if _, isPtr := ev.(pointer.Event); isPtr {
+			a.lastPtrActivity = now
+		}
+	}
+
 	dt := now.Sub(a.uiAnimTime).Seconds()
 	if a.uiAnimTime.IsZero() || dt <= 0 {
 		dt = 1.0 / 120.0
@@ -1597,6 +1747,11 @@ func (a *App) renderFrame(gtx layout.Context) {
 	} else if a.qualityMenuAnim > 0 {
 		animating = stepAnim(&a.qualityMenuAnim, 0, dt, 0.09) || animating
 	}
+	if a.userMenuOpen {
+		animating = expApproach(&a.userMenuAnim, 1, dt, 28.0, 0.003) || animating
+	} else if a.userMenuAnim > 0 {
+		animating = stepAnim(&a.userMenuAnim, 0, dt, 0.09) || animating
+	}
 	if a.ctxMenu != nil {
 		animating = expApproach(&a.ctxMenuAnim, 1, dt, 28.0, 0.003) || animating
 	} else if a.ctxMenuAnim > 0 {
@@ -1607,6 +1762,9 @@ func (a *App) renderFrame(gtx layout.Context) {
 	} else if a.npBgDropdownAnim > 0 {
 		animating = stepAnim(&a.npBgDropdownAnim, 0, dt, 0.08) || animating
 	}
+	if a.locateFlashAnim > 0 {
+		animating = stepAnim(&a.locateFlashAnim, 0, dt, 1.1) || animating
+	}
 	modalTarget := float32(0)
 	if qrVisibleNow || a.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil {
 		modalTarget = 1
@@ -1616,6 +1774,10 @@ func (a *App) renderFrame(gtx layout.Context) {
 	animating = expApproach(&a.lyricActiveFlash, 1.0, dt, 14.0, 0.004) || animating
 
 	v := a.snapshotView()
+	if v.winMode != app.Fullscreen {
+		a.lastPtrActivity = now
+	}
+	a.npChromeLastMove = a.lastPtrActivity
 	a.mu.Lock()
 	a.lastDrawPosMs = v.snap.PositionMs
 	a.lastDrawSweep = v.snap.WordProgress
@@ -1632,6 +1794,14 @@ func (a *App) renderFrame(gtx layout.Context) {
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			sz := gtx.Constraints.Max
+			if sz.X > 0 && sz.Y > 0 {
+				defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+				event.Op(gtx.Ops, &a.fsScrollTag)
+			}
+			return layout.Dimensions{Size: sz}
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			if v.npAnim >= 0.999 {
 				return layout.Dimensions{Size: gtx.Constraints.Max}
 			}
@@ -1647,13 +1817,8 @@ func (a *App) renderFrame(gtx layout.Context) {
 			sz := gtx.Constraints.Max
 			e := easeOutQuint(v.npAnim)
 			paint.FillShape(gtx.Ops, color.NRGBA{R: 6, G: 7, B: 10, A: uint8(165 * e)}, clip.Rect{Max: sz}.Op())
-			scale := 0.97 + 0.03*e
-			yOff := float32(sz.Y) * (1 - e)
-			center := f32.Pt(float32(sz.X)*0.5, float32(sz.Y)*0.5)
-			tr := f32.AffineId().
-				Scale(center, f32.Pt(scale, scale)).
-				Offset(f32.Pt(0, yOff))
-			tStack := op.Affine(tr).Push(gtx.Ops)
+			yOff := int(math.Round(float64(sz.Y) * float64(1-e)))
+			tStack := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
 			dims := a.layoutNowPlaying(gtx, v)
 			tStack.Pop()
 			return dims
@@ -1671,6 +1836,12 @@ func (a *App) renderFrame(gtx layout.Context) {
 			return a.layoutQualityMenu(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if v.userMenuAnim <= 0.001 {
+				return layout.Dimensions{}
+			}
+			return a.layoutUserMenu(gtx, v)
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			modalOpen := v.qrVisible || v.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil
 			if !modalOpen {
 				return layout.Dimensions{}
@@ -1684,13 +1855,8 @@ func (a *App) renderFrame(gtx layout.Context) {
 			scrim.A = uint8(float32(scrim.A) * e)
 			paint.FillShape(gtx.Ops, scrim, clip.Rect{Max: sz}.Op())
 			if e < 0.999 {
-				scale := 0.93 + 0.07*e
-				yOff := (1 - e) * float32(gtx.Dp(unit.Dp(10)))
-				center := f32.Pt(float32(sz.X)*0.5, float32(sz.Y)*0.5)
-				tr := f32.AffineId().
-					Scale(center, f32.Pt(scale, scale)).
-					Offset(f32.Pt(0, yOff))
-				defer op.Affine(tr).Push(gtx.Ops).Pop()
+				yOff := int(math.Round(float64(1-e) * float64(gtx.Dp(unit.Dp(12)))))
+				defer op.Offset(image.Pt(0, yOff)).Push(gtx.Ops).Pop()
 			}
 			if v.qrVisible {
 				return a.layoutQRModal(gtx, v)
@@ -1740,6 +1906,17 @@ func (a *App) renderFrame(gtx layout.Context) {
 			defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
 			defer pointer.PassOp{}.Push(gtx.Ops).Pop()
 			event.Op(gtx.Ops, &a.rootPtrTag)
+			event.Op(gtx.Ops, &a.fsCursorTag)
+			if v.winMode == app.Fullscreen && !v.qualityMenuOpen && !a.npVolOpen && !a.volDragging && !a.seeking && a.ctxMenu == nil && !a.userMenuOpen && !a.isAnyEditorFocused(gtx) {
+				if now.Sub(a.lastPtrActivity) > 2200*time.Millisecond {
+					pointer.CursorNone.Add(gtx.Ops)
+				} else {
+					hideAt := a.lastPtrActivity.Add(2250 * time.Millisecond)
+					if hideAt.After(now) {
+						gtx.Execute(op.InvalidateCmd{At: hideAt})
+					}
+				}
+			}
 			return layout.Dimensions{Size: sz}
 		}),
 	)
@@ -1816,6 +1993,7 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		a.Quality != b.Quality ||
 		a.QueueIndex != b.QueueIndex ||
 		a.OrigQueueIndex != b.OrigQueueIndex ||
+		a.QueueVer != b.QueueVer ||
 		len(a.Queue) != len(b.Queue) ||
 		len(a.OrigQueue) != len(b.OrigQueue) ||
 		a.ActiveLine != b.ActiveLine ||
@@ -1877,16 +2055,6 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 	}
 	if a.User != nil && *a.User != *b.User {
 		return true
-	}
-	for i := range a.Queue {
-		if !protocol.TrackEqual(a.Queue[i], b.Queue[i]) {
-			return true
-		}
-	}
-	for i := range a.OrigQueue {
-		if !protocol.TrackEqual(a.OrigQueue[i], b.OrigQueue[i]) {
-			return true
-		}
 	}
 	return false
 }
@@ -2166,6 +2334,7 @@ func (a *App) toggleMute() {
 	a.volHoldUntil = now.Add(450 * time.Millisecond)
 	a.volLastSentAt = now
 	a.volLastSentVal = float32(next)
+	a.lastPtrActivity = now
 	a.sendVolume(next)
 }
 
@@ -2187,6 +2356,7 @@ func (a *App) adjustVolumeStep(delta float64) {
 	a.volHoldUntil = now.Add(450 * time.Millisecond)
 	a.volLastSentAt = now
 	a.volLastSentVal = float32(next)
+	a.lastPtrActivity = now
 	a.sendVolume(next)
 }
 
@@ -2203,24 +2373,36 @@ func (a *App) inferCurrentPlaySource() *protocol.PlaySource {
 	switch cur.kind {
 	case routePlaylist:
 		if cur.playlist != nil {
-			return &protocol.PlaySource{Kind: "playlist", ID: cur.playlist.ID, Name: cur.playlist.Name}
+			cov := cur.playlist.CoverURL
+			if cov == "" && pl != nil {
+				cov = pl.CoverURL
+			}
+			return &protocol.PlaySource{Kind: "playlist", ID: cur.playlist.ID, Name: cur.playlist.Name, CoverURL: cov}
 		}
 		if pl != nil {
-			return &protocol.PlaySource{Kind: "playlist", ID: pl.ID, Name: pl.Name}
+			return &protocol.PlaySource{Kind: "playlist", ID: pl.ID, Name: pl.Name, CoverURL: pl.CoverURL}
 		}
 	case routeAlbum:
 		if cur.album != nil {
-			return &protocol.PlaySource{Kind: "album", ID: cur.album.ID, Name: cur.album.Name}
+			cov := cur.album.PicURL
+			if cov == "" && al != nil {
+				cov = al.PicURL
+			}
+			return &protocol.PlaySource{Kind: "album", ID: cur.album.ID, Name: cur.album.Name, CoverURL: cov}
 		}
 		if al != nil {
-			return &protocol.PlaySource{Kind: "album", ID: al.ID, Name: al.Name}
+			return &protocol.PlaySource{Kind: "album", ID: al.ID, Name: al.Name, CoverURL: al.PicURL}
 		}
 	case routeArtist:
 		if cur.artist != nil {
-			return &protocol.PlaySource{Kind: "artist", ID: cur.artist.ID, Name: cur.artist.Name}
+			cov := cur.artist.PicURL
+			if cov == "" && ar != nil {
+				cov = ar.PicURL
+			}
+			return &protocol.PlaySource{Kind: "artist", ID: cur.artist.ID, Name: cur.artist.Name, CoverURL: cov}
 		}
 		if ar != nil {
-			return &protocol.PlaySource{Kind: "artist", ID: ar.ID, Name: ar.Name}
+			return &protocol.PlaySource{Kind: "artist", ID: ar.ID, Name: ar.Name, CoverURL: ar.PicURL}
 		}
 	case routeSearch:
 		q := cur.query
@@ -2431,6 +2613,7 @@ func (a *App) toggleFullscreen() {
 		a.winMode = preMode
 	}
 	a.mu.Unlock()
+	a.lastPtrActivity = time.Now()
 
 	if curMode != app.Fullscreen {
 		if disableLyricNow {
@@ -2802,7 +2985,23 @@ func (a *App) loadLikedTracks(force bool) {
 	}()
 }
 
+func (a *App) resetDetailSearchAndScroll() {
+	a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+	a.playlistSearchEditor.SetText("")
+	a.playlistSearchQuery = ""
+}
+
 func (a *App) openPlaylistDetail(pl protocol.Playlist) {
+	a.pendingSourceLocate = false
+	a.pendingSourceTrackID = 0
+	a.resetDetailSearchAndScroll()
+	cp := pl
+	a.loadPlaylistDetail(cp)
+	a.navigateTo(navEntry{kind: routePlaylist, playlist: &cp})
+}
+
+func (a *App) openPlaylistDetailFromSource(pl protocol.Playlist) {
+	a.resetDetailSearchAndScroll()
 	cp := pl
 	a.loadPlaylistDetail(cp)
 	a.navigateTo(navEntry{kind: routePlaylist, playlist: &cp})
@@ -2814,19 +3013,47 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 	a.selectedPlaylist = &p
 	a.playlistTrackLoading = true
 	a.playlistTracks = nil
+	a.playlistTrackIdx = nil
 	a.mu.Unlock()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		tracks, err := a.client.PlaylistTracks(ctx, pl.ID)
+		res, err := a.client.PlaylistDetail(ctx, pl.ID)
 		if err != nil {
 			a.setError("加载歌单详情失败: " + err.Error())
+		}
+		var indices []pinyin.TrackIndex
+		if err == nil {
+			indices = buildPlaylistTrackIndices(res.Tracks)
 		}
 		a.mu.Lock()
 		if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pl.ID {
 			if err == nil {
-				a.playlistTracks = tracks
+				merged := *a.selectedPlaylist
+				if strings.TrimSpace(res.Playlist.Name) != "" {
+					merged.Name = res.Playlist.Name
+				}
+				if strings.TrimSpace(res.Playlist.CoverURL) != "" {
+					merged.CoverURL = res.Playlist.CoverURL
+				}
+				if strings.TrimSpace(res.Playlist.Creator) != "" {
+					merged.Creator = res.Playlist.Creator
+				}
+				if res.Playlist.TrackCount > 0 {
+					merged.TrackCount = res.Playlist.TrackCount
+				} else if len(res.Tracks) > 0 && merged.TrackCount == 0 {
+					merged.TrackCount = len(res.Tracks)
+				}
+				a.selectedPlaylist = &merged
+				for i := range a.navHistory {
+					if a.navHistory[i].kind == routePlaylist && a.navHistory[i].playlist != nil && a.navHistory[i].playlist.ID == pl.ID {
+						cp := merged
+						a.navHistory[i].playlist = &cp
+					}
+				}
+				a.playlistTracks = res.Tracks
+				a.playlistTrackIdx = indices
 			}
 			a.playlistTrackLoading = false
 		}
@@ -2836,6 +3063,16 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 }
 
 func (a *App) openAlbumDetail(al protocol.Album) {
+	a.pendingSourceLocate = false
+	a.pendingSourceTrackID = 0
+	a.resetDetailSearchAndScroll()
+	cp := al
+	a.loadAlbumDetail(cp)
+	a.navigateTo(navEntry{kind: routeAlbum, album: &cp})
+}
+
+func (a *App) openAlbumDetailFromSource(al protocol.Album) {
+	a.resetDetailSearchAndScroll()
 	cp := al
 	a.loadAlbumDetail(cp)
 	a.navigateTo(navEntry{kind: routeAlbum, album: &cp})
@@ -2872,6 +3109,16 @@ func (a *App) loadAlbumDetail(al protocol.Album) {
 }
 
 func (a *App) openArtistDetail(ar protocol.Artist) {
+	a.pendingSourceLocate = false
+	a.pendingSourceTrackID = 0
+	a.resetDetailSearchAndScroll()
+	cp := ar
+	a.loadArtistDetail(cp)
+	a.navigateTo(navEntry{kind: routeArtist, artist: &cp})
+}
+
+func (a *App) openArtistDetailFromSource(ar protocol.Artist) {
+	a.resetDetailSearchAndScroll()
 	cp := ar
 	a.loadArtistDetail(cp)
 	a.navigateTo(navEntry{kind: routeArtist, artist: &cp})
@@ -2956,22 +3203,62 @@ func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
 	if src == nil || strings.TrimSpace(src.Kind) == "" {
 		return
 	}
+	a.mu.Lock()
+	var curID int64
+	if a.snap.Current != nil {
+		curID = a.snap.Current.ID
+	}
+	a.mu.Unlock()
+
 	switch strings.ToLower(strings.TrimSpace(src.Kind)) {
 	case "playlist":
 		if src.ID > 0 {
-			a.openPlaylistDetail(protocol.Playlist{ID: src.ID, Name: src.Name})
+			pl := protocol.Playlist{ID: src.ID, Name: src.Name, CoverURL: src.CoverURL}
+			a.mu.Lock()
+			enrichFrom := func(list []protocol.Playlist) {
+				for _, p := range list {
+					if p.ID != src.ID {
+						continue
+					}
+					if pl.CoverURL == "" {
+						pl.CoverURL = p.CoverURL
+					}
+					if pl.Name == "" {
+						pl.Name = p.Name
+					}
+					if pl.Creator == "" {
+						pl.Creator = p.Creator
+					}
+					if pl.TrackCount == 0 {
+						pl.TrackCount = p.TrackCount
+					}
+				}
+			}
+			enrichFrom(a.playlists)
+			enrichFrom(a.recommendPlaylists)
+			enrichFrom(a.toplists)
+			enrichFrom(a.explorePlaylists)
+			enrichFrom(a.searchPlaylists)
+			a.mu.Unlock()
+			a.pendingSourceLocate = true
+			a.pendingSourceTrackID = curID
+			a.openPlaylistDetailFromSource(pl)
 		} else {
 			a.navigateTo(navEntry{kind: routeLibrary})
 		}
 	case "album":
+		a.pendingSourceLocate = true
+		a.pendingSourceTrackID = curID
 		if src.ID > 0 {
-			a.openAlbumDetail(protocol.Album{ID: src.ID, Name: src.Name})
+			a.openAlbumDetailFromSource(protocol.Album{ID: src.ID, Name: src.Name, PicURL: src.CoverURL})
 		} else if src.Name != "" {
 			a.openAlbumByName(src.Name)
 		}
 	case "artist":
+		a.pendingSourceLocate = true
+		a.pendingSourceTrackID = curID
 		if src.ID > 0 {
-			a.openArtistDetail(protocol.Artist{ID: src.ID, Name: src.Name})
+			a.openArtistDetailFromSource(protocol.Artist{ID: src.ID, Name: src.Name, PicURL: src.CoverURL})
 		} else if src.Name != "" {
 			a.openArtistByName(src.Name)
 		}
@@ -2982,8 +3269,12 @@ func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
 			a.navigateTo(navEntry{kind: routeSearch})
 		}
 	case "cloud":
+		a.pendingSourceLocate = true
+		a.pendingSourceTrackID = curID
 		a.navigateTo(navEntry{kind: routeCloud})
 	case "daily":
+		a.pendingSourceLocate = true
+		a.pendingSourceTrackID = curID
 		a.navigateTo(navEntry{kind: routeDaily})
 	case "toplist":
 		a.exploreCategory = "排行榜"
@@ -3377,6 +3668,7 @@ func (a *App) deletePlaylist(pid int64, goBackAfter bool) {
 			if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pid {
 				a.selectedPlaylist = nil
 				a.playlistTracks = nil
+				a.playlistTrackIdx = nil
 				a.pendingBack = true
 			}
 			a.mu.Unlock()
@@ -3393,7 +3685,7 @@ func (a *App) relaunchUI() {
 		a.setError(err.Error())
 		return
 	}
-	proc, err := win32.StartDetached(exe)
+	proc, err := win32.StartGUIProcess(exe)
 	if err != nil {
 		a.setError(err.Error())
 		return
@@ -3414,6 +3706,7 @@ func (a *App) doLogout() {
 		a.playlistsLoaded = false
 		a.selectedPlaylist = nil
 		a.playlistTracks = nil
+		a.playlistTrackIdx = nil
 		a.cloudTracks = nil
 		a.cloudLoaded = false
 		a.dailySongs = nil
@@ -3658,4 +3951,178 @@ func (a *App) applyCacheMaxText(raw string) {
 		Action:     "set_cache_config",
 		CacheMaxMB: &mb,
 	})
+}
+
+func buildPlaylistTrackIndices(tracks []protocol.Track) []pinyin.TrackIndex {
+	if len(tracks) == 0 {
+		return nil
+	}
+	indices := make([]pinyin.TrackIndex, len(tracks))
+	for i, tr := range tracks {
+		indices[i] = pinyin.BuildTrackIndex(tr.Name, tr.Alias, tr.Artist, tr.Album)
+	}
+	return indices
+}
+
+func filterPlaylistTracks(tracks []protocol.Track, indices []pinyin.TrackIndex, query string) ([]protocol.Track, []int) {
+	tokens := pinyin.ParseQueryTokens(query)
+	if len(tokens) == 0 {
+		return tracks, nil
+	}
+	if len(indices) != len(tracks) {
+		indices = buildPlaylistTrackIndices(tracks)
+	}
+	filtered := make([]protocol.Track, 0, len(tracks))
+	origIndices := make([]int, 0, len(tracks))
+	for i, tr := range tracks {
+		if pinyin.MatchTokens(indices[i], tokens) {
+			filtered = append(filtered, tr)
+			origIndices = append(origIndices, i)
+		}
+	}
+	return filtered, origIndices
+}
+
+func (a *App) applyPendingSourceLocate(list *widget.List, tracks []protocol.Track) {
+	if !a.pendingSourceLocate || list == nil {
+		return
+	}
+	targetID := a.pendingSourceTrackID
+	a.pendingSourceLocate = false
+	a.pendingSourceTrackID = 0
+	if targetID > 0 && len(tracks) > 0 {
+		if idx := findTrackByID(tracks, targetID); idx >= 0 {
+			list.List.Position = layout.Position{First: maxInt(0, idx-4), Offset: 0}
+			a.locateFlashID = targetID
+			a.locateFlashAnim = 1.0
+			a.widgetAnimating = true
+			a.invalidate()
+			return
+		}
+	}
+	list.List.Position = layout.Position{First: 0, Offset: 0}
+	a.invalidate()
+}
+
+func (a *App) checkForUpdates() {
+	a.mu.Lock()
+	if a.updateChecking {
+		a.mu.Unlock()
+		return
+	}
+	a.updateChecking = true
+	a.updateErr = ""
+	a.updateStatus = "正在检查 GitHub 最新版本..."
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		isPortable := config.IsPortableMode()
+		info, hasUpdate, err := updater.CheckLatest(ctx, config.AppVersion, isPortable, netease.InitialProxyURL())
+		a.mu.Lock()
+		a.updateChecking = false
+		if err != nil {
+			a.updateErr = "检查更新失败: " + err.Error()
+			a.updateStatus = ""
+		} else {
+			prevTag := ""
+			if a.updateRelease != nil {
+				prevTag = a.updateRelease.TagName
+			}
+			a.updateRelease = info
+			a.updateAvailable = hasUpdate
+			if info.TagName != prevTag {
+				a.updateDownloadedPath = ""
+			}
+			if hasUpdate {
+				via := info.ViaProxy
+				if via == "" {
+					via = "直连"
+				}
+				a.updateStatus = fmt.Sprintf("发现新版本 %s (%s)", info.TagName, via)
+			} else {
+				a.updateStatus = fmt.Sprintf("已是最新版本 (v%s)", config.AppVersion)
+			}
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) startUpdateDownload() {
+	a.mu.Lock()
+	if a.updateDownloading || a.updateRelease == nil || strings.TrimSpace(a.updateRelease.AssetURL) == "" {
+		a.mu.Unlock()
+		return
+	}
+	rel := *a.updateRelease
+	ctx, cancel := context.WithCancel(context.Background())
+	a.updateCancel = cancel
+	a.updateDownloading = true
+	a.updateErr = ""
+	a.updateDownloadedPath = ""
+	a.updateProgress = updater.DownloadProgress{Total: rel.AssetSize}
+	a.updateStatus = "正在下载更新..."
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		defer cancel()
+		path, err := updater.DownloadAsset(ctx, rel, netease.InitialProxyURL(), func(p updater.DownloadProgress) {
+			a.mu.Lock()
+			a.updateProgress = p
+			a.mu.Unlock()
+			a.invalidate()
+		})
+		a.mu.Lock()
+		a.updateDownloading = false
+		a.updateCancel = nil
+		if err != nil {
+			if ctx.Err() == context.Canceled {
+				a.updateStatus = "已取消下载"
+			} else {
+				a.updateErr = "下载更新失败: " + err.Error()
+				a.updateStatus = ""
+			}
+		} else {
+			a.updateDownloadedPath = path
+			if a.updateProgress.Total > 0 {
+				a.updateProgress.Downloaded = a.updateProgress.Total
+			}
+			a.updateProgress.Percent = 100
+			a.updateStatus = "下载完成，可立即更新"
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) cancelUpdateDownload() {
+	a.mu.Lock()
+	c := a.updateCancel
+	a.mu.Unlock()
+	if c != nil {
+		c()
+	}
+}
+
+func (a *App) applyDownloadedUpdate() {
+	a.mu.Lock()
+	path := a.updateDownloadedPath
+	a.mu.Unlock()
+	if path == "" {
+		return
+	}
+	isPortable := config.IsPortableMode()
+	if err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
+		if a.client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			_ = a.client.Control(ctx, protocol.ControlRequest{Action: "quit"})
+			cancel()
+		}
+	}); err != nil {
+		a.setError("启动更新失败: " + err.Error())
+	}
 }

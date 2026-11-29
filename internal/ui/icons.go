@@ -50,6 +50,7 @@ type Icons struct {
 	Album          *widget.Icon
 	Person         *widget.Icon
 	Check          *widget.Icon
+	Locate         *widget.Icon
 }
 
 func mustNewIcon(data []byte) *widget.Icon {
@@ -96,6 +97,7 @@ func NewIcons() *Icons {
 		Album:          mustNewIcon(icons.AVAlbum),
 		Person:         mustNewIcon(icons.SocialPerson),
 		Check:          mustNewIcon(icons.NavigationCheck),
+		Locate:         mustNewIcon(icons.MapsMyLocation),
 	}
 }
 

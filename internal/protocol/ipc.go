@@ -24,9 +24,10 @@ type ArtistBrief struct {
 }
 
 type PlaySource struct {
-	Kind string `json:"kind,omitempty"` // playlist, artist, album, search, fm, cloud, toplist, daily, explore
-	ID   int64  `json:"id,omitempty"`
-	Name string `json:"name,omitempty"`
+	Kind     string `json:"kind,omitempty"` // playlist, artist, album, search, fm, cloud, toplist, daily, explore
+	ID       int64  `json:"id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	CoverURL string `json:"cover_url,omitempty"`
 }
 
 // PlaySourceEqual reports whether two optional PlaySource values match.
@@ -43,6 +44,7 @@ func PlaySourceEqual(a, b *PlaySource) bool {
 type Track struct {
 	ID         int64         `json:"id"`
 	Name       string        `json:"name"`
+	Alias      string        `json:"alias,omitempty"`
 	Artist     string        `json:"artist"`
 	Artists    []ArtistBrief `json:"artists,omitempty"`
 	Album      string        `json:"album"`
@@ -57,6 +59,7 @@ type Track struct {
 func TrackEqual(a, b Track) bool {
 	if a.ID != b.ID ||
 		a.Name != b.Name ||
+		a.Alias != b.Alias ||
 		a.Artist != b.Artist ||
 		a.Album != b.Album ||
 		a.AlbumID != b.AlbumID ||
@@ -81,6 +84,11 @@ type Playlist struct {
 	CoverURL   string `json:"cover_url"`
 	TrackCount int    `json:"track_count"`
 	Creator    string `json:"creator"`
+}
+
+type PlaylistDetailResponse struct {
+	Playlist Playlist `json:"playlist"`
+	Tracks   []Track  `json:"tracks"`
 }
 
 type Album struct {
@@ -163,6 +171,7 @@ type PlayerSnapshot struct {
 	QueueIndex          int                  `json:"queue_index"`
 	OrigQueue           []Track              `json:"orig_queue,omitempty"`
 	OrigQueueIndex      int                  `json:"orig_queue_index"`
+	QueueVer            uint64               `json:"queue_ver,omitempty"`
 	Lyrics              []LyricLine          `json:"lyrics,omitempty"`
 	LyricsVer           uint64               `json:"lyrics_ver,omitempty"`
 	ActiveLine          int                  `json:"active_line"`
@@ -412,6 +421,12 @@ func (c *Client) Playlists(ctx context.Context) ([]Playlist, error) {
 func (c *Client) PlaylistTracks(ctx context.Context, pid int64) ([]Track, error) {
 	var res []Track
 	err := c.do(ctx, http.MethodGet, "/api/playlist/tracks?id="+strconv.FormatInt(pid, 10), nil, &res)
+	return res, err
+}
+
+func (c *Client) PlaylistDetail(ctx context.Context, pid int64) (PlaylistDetailResponse, error) {
+	var res PlaylistDetailResponse
+	err := c.do(ctx, http.MethodGet, "/api/playlist/detail?id="+strconv.FormatInt(pid, 10), nil, &res)
 	return res, err
 }
 

@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 var (
@@ -205,6 +206,37 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
+// StartGUIProcess launches a GUI child process without HideWindow or DETACHED_PROCESS
+// so its initial ShowWindow(SW_SHOWNORMAL) renders visibly.
+func StartGUIProcess(exePath string, args ...string) (*os.Process, error) {
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = filepath.Dir(exePath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return cmd.Process, nil
+}
+
+// EnsureWindowVisibleAndForeground restores or shows hwnd and brings it to the foreground.
+func EnsureWindowVisibleAndForeground(hwnd uintptr) {
+	if hwnd == 0 {
+		return
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		_, _, _ = procShowWindow.Call(hwnd, 9) // SW_RESTORE
+	} else {
+		_, _, _ = procShowWindow.Call(hwnd, 1) // SW_SHOWNORMAL
+		_, _, _ = procShowWindow.Call(hwnd, 5) // SW_SHOW
+	}
+	if procBringWindowToTop.Find() == nil {
+		_, _, _ = procBringWindowToTop.Call(hwnd)
+	}
+	_, _, _ = procSetForegroundWindow.Call(hwnd)
+}
+
 // AllowForeground grants child processes permission to activate foreground windows.
 func AllowForeground() {
 	if procAllowSetForegroundWindow.Find() == nil {
@@ -278,15 +310,7 @@ func FocusWindowByTitle(title string) bool {
 	if pid != 0 && procAllowSetForegroundWindow.Find() == nil {
 		_, _, _ = procAllowSetForegroundWindow.Call(uintptr(pid))
 	}
-	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
-		_, _, _ = procShowWindow.Call(hwnd, 9) // SW_RESTORE
-	} else {
-		_, _, _ = procShowWindow.Call(hwnd, 5) // SW_SHOW
-	}
-	if procBringWindowToTop.Find() == nil {
-		_, _, _ = procBringWindowToTop.Call(hwnd)
-	}
-	_, _, _ = procSetForegroundWindow.Call(hwnd)
+	EnsureWindowVisibleAndForeground(hwnd)
 	return true
 }
 
@@ -414,6 +438,104 @@ func ListSystemFonts() []string {
 		out = append(out, "Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "KaiTi", "SimSun")
 	}
 	return out
+}
+
+// OpenURL opens an http:// or https:// URL in the default browser.
+func OpenURL(rawURL string) error {
+	u := strings.TrimSpace(rawURL)
+	lower := strings.ToLower(u)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return os.ErrInvalid
+	}
+	openPtr, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	urlPtr, err := windows.UTF16PtrFromString(u)
+	if err != nil {
+		return err
+	}
+	return windows.ShellExecute(0, openPtr, urlPtr, nil, nil, windows.SW_SHOWNORMAL)
+}
+
+// ReadSystemProxy reads the Windows Internet Settings user proxy when ProxyEnable == 1.
+func ReadSystemProxy() string {
+	k, err := registry.OpenKey(registry.CURRENT_USER, `Software\Microsoft\Windows\CurrentVersion\Internet Settings`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer k.Close()
+
+	enabled, _, err := k.GetIntegerValue("ProxyEnable")
+	if err != nil || enabled != 1 {
+		return ""
+	}
+	server, _, err := k.GetStringValue("ProxyServer")
+	if err != nil {
+		return ""
+	}
+	return ParseWindowsProxyServer(server)
+}
+
+func hasProxyScheme(s string) bool {
+	lower := strings.ToLower(s)
+	return strings.HasPrefix(lower, "http://") ||
+		strings.HasPrefix(lower, "https://") ||
+		strings.HasPrefix(lower, "socks5://") ||
+		strings.HasPrefix(lower, "socks4://")
+}
+
+// ParseWindowsProxyServer normalizes Windows ProxyServer registry values into a proxy URL.
+func ParseWindowsProxyServer(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, "=") && !strings.Contains(s, ";") {
+		if hasProxyScheme(s) {
+			return s
+		}
+		return "http://" + s
+	}
+
+	byProto := make(map[string]string)
+	for _, entry := range strings.Split(s, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			if hasProxyScheme(entry) {
+				return entry
+			}
+			return "http://" + entry
+		}
+		proto := strings.ToLower(strings.TrimSpace(k))
+		val := strings.TrimSpace(v)
+		if val != "" {
+			byProto[proto] = val
+		}
+	}
+
+	for _, key := range []string{"https", "http", "socks", "socks5", "socks4"} {
+		v := byProto[key]
+		if v == "" {
+			continue
+		}
+		if hasProxyScheme(v) {
+			return v
+		}
+		switch key {
+		case "socks", "socks5":
+			return "socks5://" + v
+		case "socks4":
+			return "socks4://" + v
+		default:
+			return "http://" + v
+		}
+	}
+	return ""
 }
 
 // OpenFolder ensures dir exists and opens it in Windows Explorer.

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -424,5 +425,64 @@ func TestDetectPreviousInstallDir(t *testing.T) {
 		uninstallRegPath + "|UninstallString": `"` + filepath.Join(dirC, "Uninstall.exe") + `" --uninstall`,
 	})); got != filepath.Clean(dirC) {
 		t.Fatalf("UninstallString got %q, want %q", got, dirC)
+	}
+}
+
+func TestOpenFileForWriteWithRetryHandlesTransientSharingLock(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "musicfox-core.exe")
+	targetPtr, err := windows.UTF16PtrFromString(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold an exclusive Windows handle (shareMode=0) so os.OpenFile fails with ERROR_SHARING_VIOLATION.
+	h, err := windows.CreateFile(
+		targetPtr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.CREATE_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("CreateFile exclusive: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = windows.CloseHandle(h)
+		}
+	}()
+
+	// With too few attempts while still locked, it must return the transient sharing error.
+	if f, err := openFileForWriteWithRetry(target, 0o755, 2, 10*time.Millisecond); err == nil {
+		_ = f.Close()
+		t.Fatal("expected sharing violation while exclusive handle is held")
+	} else if !isTransientWriteOpenError(err) {
+		t.Fatalf("expected transient write open error, got %v", err)
+	}
+
+	// Release the exclusive handle asynchronously and verify bounded retry succeeds.
+	go func() {
+		time.Sleep(180 * time.Millisecond)
+		_ = windows.CloseHandle(h)
+		closed = true
+	}()
+
+	f, err := openFileForWriteWithRetry(target, 0o755, 25, 30*time.Millisecond)
+	if err != nil {
+		t.Fatalf("openFileForWriteWithRetry failed after lock release: %v", err)
+	}
+	if _, err := f.WriteString("updated-exe"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "updated-exe" {
+		t.Fatalf("expected updated-exe, got %q (err=%v)", string(got), err)
 	}
 }

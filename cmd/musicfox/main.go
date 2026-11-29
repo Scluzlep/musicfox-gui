@@ -87,9 +87,16 @@ func focusOrStartUI(uiPath string) {
 		return
 	}
 	win32.AllowForeground()
-	proc, err := win32.StartDetached(uiPath)
+	proc, err := win32.StartGUIProcess(uiPath)
 	if err != nil {
 		os.Exit(1)
 	}
 	_ = proc.Release()
+	deadline := time.Now().Add(2500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		time.Sleep(80 * time.Millisecond)
+		if win32.FocusWindowByTitle("MusicFox") {
+			return
+		}
+	}
 }
