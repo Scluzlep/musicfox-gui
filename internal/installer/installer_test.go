@@ -265,8 +265,10 @@ func TestInstallExtractsZipCreatesCacheRemovesPortableAndCreatesShortcuts(t *tes
 			t.Fatalf("shortcut missing at %s: %v", lnk, err)
 		}
 		gotTarget, gotAUMID := readShortcutTargetAndAUMID(t, lnk)
-		if !strings.EqualFold(gotTarget, expectedTarget) {
-			t.Fatalf("shortcut %s target=%q want=%q", lnk, gotTarget, expectedTarget)
+		gotInfo, gotErr := os.Stat(gotTarget)
+		wantInfo, wantErr := os.Stat(expectedTarget)
+		if gotErr != nil || wantErr != nil || !os.SameFile(gotInfo, wantInfo) {
+			t.Fatalf("shortcut %s target=%q (err=%v) want=%q (err=%v)", lnk, gotTarget, gotErr, expectedTarget, wantErr)
 		}
 		if gotAUMID != AppUserModelID {
 			t.Fatalf("shortcut %s AUMID=%q want=%q", lnk, gotAUMID, AppUserModelID)
