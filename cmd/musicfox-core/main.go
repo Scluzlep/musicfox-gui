@@ -184,6 +184,7 @@ func main() {
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
 	svc.player.SetOnStreamError(svc.onStreamError)
+	svc.player.SetOnDownloadComplete(svc.triggerPrefetchNext)
 	svc.player.SetProxyMode(cfg.ProxyMode)
 	_ = svc.player.SetOutputConfig(cfg.AudioDeviceID, cfg.AudioEnhancements)
 
@@ -821,6 +822,32 @@ func (s *coreService) onStreamError(err error) {
 	s.broadcastSnapshot()
 }
 
+func (s *coreService) triggerPrefetchNext() {
+	s.mu.RLock()
+	if s.current == nil || s.endedAtQueueTail {
+		s.mu.RUnlock()
+		return
+	}
+	nextTrack, ok := s.qm.PeekNext(s.cfg.PlayMode)
+	qual := s.cfg.Quality
+	s.mu.RUnlock()
+	if !ok {
+		s.player.CancelPrefetch()
+		return
+	}
+	s.player.PrefetchTrack(nextTrack.ID, qual, nextTrack.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
+		return s.ncm.ResolveSongStream(ctx, nextTrack.ID, qual)
+	})
+}
+
+func (s *coreService) hasLoadedTrackForPrefetch() bool {
+	if s.player.IsPending() {
+		return true
+	}
+	_, durMs, playing := s.player.PositionMs()
+	return playing || durMs > 0
+}
+
 func (s *coreService) playOrResume() {
 	s.mu.RLock()
 	cur := s.current
@@ -1165,6 +1192,7 @@ func (s *coreService) routes() http.Handler {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		s.player.CancelPrefetch()
 		s.ncm.Logout()
 		s.mu.Lock()
 		s.user = nil
@@ -1522,6 +1550,9 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			_ = config.SaveConfig(cfg)
 			s.saveQueueAsync()
 			s.broadcastFullSnapshot()
+			if s.hasLoadedTrackForPrefetch() {
+				s.triggerPrefetchNext()
+			}
 		}
 	case "quality":
 		if req.Quality != "" {
@@ -1531,6 +1562,9 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Unlock()
 			_ = config.SaveConfig(cfg)
 			s.broadcastSnapshot()
+			if s.hasLoadedTrackForPrefetch() {
+				s.triggerPrefetchNext()
+			}
 		}
 	case "play_queue":
 		if len(req.Queue) > 0 {
@@ -1566,6 +1600,9 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			} else {
 				s.saveQueueAsync()
 				s.broadcastFullSnapshot()
+				if s.hasLoadedTrackForPrefetch() {
+					s.triggerPrefetchNext()
+				}
 			}
 		}
 	case "remove_queue_index":
@@ -1989,6 +2026,9 @@ func (s *coreService) removeQueueIndex(idx int) {
 	s.mu.Unlock()
 	s.saveQueueAsync()
 	s.broadcastFullSnapshot()
+	if s.hasLoadedTrackForPrefetch() {
+		s.triggerPrefetchNext()
+	}
 }
 
 func (s *coreService) clearQueue() {

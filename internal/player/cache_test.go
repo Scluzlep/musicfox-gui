@@ -184,3 +184,57 @@ func TestAudioCacheActiveSetCaseNormalizationAndCommitTempProtection(t *testing.
 		t.Fatalf("expected released target file to be cleared, err=%v", err)
 	}
 }
+
+func TestAudioCacheRememberAndLookupResolvedTier(t *testing.T) {
+	dir := t.TempDir()
+	c := NewAudioCache(dir, 32, nil)
+	if !c.Enabled() {
+		t.Fatal("expected Enabled() == true for non-zero cache")
+	}
+
+	f, d, stem, err := c.PrepareTemp(5003, "exhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte("a"), 8192)); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	target := filepath.Join(d, stem+".flac")
+	c.CommitTemp(f.Name(), d, target)
+
+	c.RememberTier(5003, "jymaster", "exhigh")
+
+	// Exact Lookup must remain strict for requested quality.
+	if _, ok := c.Lookup(5003, "jymaster"); ok {
+		t.Fatal("expected exact Lookup(5003, jymaster) to remain false")
+	}
+	// LookupResolved resolves the downgraded tier to cached file without API round-trip.
+	got, ok := c.LookupResolved(5003, "jymaster")
+	if !ok || got != target {
+		t.Fatalf("LookupResolved(5003, jymaster) = (%q, %v), want (%q, true)", got, ok, target)
+	}
+
+	// Invalidating target must clear matching fallback tier entry.
+	c.Invalidate(target)
+	if _, ok := c.LookupResolved(5003, "jymaster"); ok {
+		t.Fatal("expected LookupResolved to return false after Invalidate")
+	}
+
+	// Re-add and verify Clear clears resolvedTiers too.
+	c.RememberTier(5003, "jymaster", "exhigh")
+	f2, d2, stem2, err := c.PrepareTemp(5003, "exhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f2.Write(bytes.Repeat([]byte("b"), 8192))
+	_ = f2.Close()
+	target2 := filepath.Join(d2, stem2+".flac")
+	c.CommitTemp(f2.Name(), d2, target2)
+	if err := c.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := c.LookupResolved(5003, "jymaster"); ok {
+		t.Fatal("expected Clear to reset resolvedTiers")
+	}
+}

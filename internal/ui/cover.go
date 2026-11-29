@@ -12,8 +12,6 @@ import (
 	"math"
 	"net/http"
 	"os"
-	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,18 +25,19 @@ import (
 )
 
 type coverEntry struct {
-	key       string
-	bucket    int
-	elem      *list.Element
-	op        paint.ImageOp
-	blurOp    paint.ImageOp
-	hasBlur   bool
-	palette   [4]color.NRGBA
-	accent    color.NRGBA
-	hasAccent bool
-	bytes     int
-	ready     bool
-	loading   bool
+	key        string
+	bucket     int
+	elem       *list.Element
+	op         paint.ImageOp
+	blurOp     paint.ImageOp
+	blurSoftOp paint.ImageOp
+	hasBlur    bool
+	palette    [4]color.NRGBA
+	accent     color.NRGBA
+	hasAccent  bool
+	bytes      int
+	ready      bool
+	loading    bool
 }
 
 func (e *coverEntry) isHero() bool {
@@ -54,13 +53,14 @@ func (e *coverEntry) isHero() bool {
 }
 
 type CoverHero struct {
-	Op        paint.ImageOp
-	Ready     bool
-	BgBlurOp  paint.ImageOp
-	HasBlur   bool
-	Palette   [4]color.NRGBA
-	Accent    color.NRGBA
-	HasAccent bool
+	Op           paint.ImageOp
+	Ready        bool
+	BgBlurOp     paint.ImageOp
+	BgBlurSoftOp paint.ImageOp
+	HasBlur      bool
+	Palette      [4]color.NRGBA
+	Accent       color.NRGBA
+	HasAccent    bool
 }
 
 type CoverManager struct {
@@ -80,10 +80,8 @@ type CoverManager struct {
 	dailyHeroOp  paint.ImageOp
 	hasDailyHero bool
 
-	pinnedKey    string
-	lastHero     CoverHero
-	lastTrimTime time.Time
-	trimPending  bool
+	pinnedKey string
+	lastHero  CoverHero
 }
 
 var defaultFluidPalette = [4]color.NRGBA{
@@ -182,6 +180,7 @@ func (m *CoverManager) removeEntryLocked(evict *coverEntry) {
 	evict.bytes = 0
 	evict.op = paint.ImageOp{}
 	evict.blurOp = paint.ImageOp{}
+	evict.blurSoftOp = paint.ImageOp{}
 	evict.hasBlur = false
 }
 
@@ -228,8 +227,8 @@ func (m *CoverManager) evictLocked() {
 	}
 }
 
-// TrimToPinned evicts all ready/non-loading cover entries except the currently pinned hero,
-// resets ambientCache to only the default and pinned palettes, and schedules a throttled GC/FreeOSMemory.
+// TrimToPinned evicts all ready/non-loading cover entries except the currently pinned hero
+// and resets ambientCache to only the default and pinned palettes.
 func (m *CoverManager) TrimToPinned() {
 	m.mu.Lock()
 	for el := m.order.Front(); el != nil; {
@@ -265,23 +264,7 @@ func (m *CoverManager) TrimToPinned() {
 	if hasPinnedPal {
 		m.ambientCache[pinnedPal] = pinnedOp
 	}
-
-	shouldFree := !m.trimPending && time.Since(m.lastTrimTime) >= 15*time.Second
-	if shouldFree {
-		m.trimPending = true
-	}
 	m.mu.Unlock()
-
-	if shouldFree {
-		go func() {
-			runtime.GC()
-			debug.FreeOSMemory()
-			m.mu.Lock()
-			m.lastTrimTime = time.Now()
-			m.trimPending = false
-			m.mu.Unlock()
-		}()
-	}
 }
 
 func (m *CoverManager) GetHero(rawURL string) CoverHero {
@@ -303,13 +286,14 @@ func (m *CoverManager) GetHero(rawURL string) CoverHero {
 		}
 		if entry.ready {
 			m.lastHero = CoverHero{
-				Op:        entry.op,
-				Ready:     true,
-				BgBlurOp:  entry.blurOp,
-				HasBlur:   entry.hasBlur,
-				Palette:   entry.palette,
-				Accent:    entry.accent,
-				HasAccent: entry.hasAccent,
+				Op:           entry.op,
+				Ready:        true,
+				BgBlurOp:     entry.blurOp,
+				BgBlurSoftOp: entry.blurSoftOp,
+				HasBlur:      entry.hasBlur,
+				Palette:      entry.palette,
+				Accent:       entry.accent,
+				HasAccent:    entry.hasAccent,
 			}
 			res := m.lastHero
 			m.mu.Unlock()
@@ -317,11 +301,12 @@ func (m *CoverManager) GetHero(rawURL string) CoverHero {
 		}
 		// Still loading: keep last ready hero background & accent to avoid blue/blank flicker.
 		res := CoverHero{
-			BgBlurOp:  m.lastHero.BgBlurOp,
-			HasBlur:   m.lastHero.HasBlur,
-			Palette:   m.lastHero.Palette,
-			Accent:    m.lastHero.Accent,
-			HasAccent: m.lastHero.HasAccent,
+			BgBlurOp:     m.lastHero.BgBlurOp,
+			BgBlurSoftOp: m.lastHero.BgBlurSoftOp,
+			HasBlur:      m.lastHero.HasBlur,
+			Palette:      m.lastHero.Palette,
+			Accent:       m.lastHero.Accent,
+			HasAccent:    m.lastHero.HasAccent,
 		}
 		if res.Palette == ([4]color.NRGBA{}) {
 			res.Palette = defaultFluidPalette
@@ -335,11 +320,12 @@ func (m *CoverManager) GetHero(rawURL string) CoverHero {
 	m.evictLocked()
 	client := m.httpClient
 	res := CoverHero{
-		BgBlurOp:  m.lastHero.BgBlurOp,
-		HasBlur:   m.lastHero.HasBlur,
-		Palette:   m.lastHero.Palette,
-		Accent:    m.lastHero.Accent,
-		HasAccent: m.lastHero.HasAccent,
+		BgBlurOp:     m.lastHero.BgBlurOp,
+		BgBlurSoftOp: m.lastHero.BgBlurSoftOp,
+		HasBlur:      m.lastHero.HasBlur,
+		Palette:      m.lastHero.Palette,
+		Accent:       m.lastHero.Accent,
+		HasAccent:    m.lastHero.HasAccent,
 	}
 	if res.Palette == ([4]color.NRGBA{}) {
 		res.Palette = defaultFluidPalette
@@ -458,20 +444,21 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 	imgOp := paint.NewImageOp(dst)
 	pal := defaultFluidPalette
 	var (
-		ambOp     paint.ImageOp
-		hasAmb    bool
-		blurOp    paint.ImageOp
-		blurBytes int
-		hasBlur   bool
-		accent    color.NRGBA
-		hasAccent bool
+		ambOp      paint.ImageOp
+		hasAmb     bool
+		blurOp     paint.ImageOp
+		blurSoftOp paint.ImageOp
+		blurBytes  int
+		hasBlur    bool
+		accent     color.NRGBA
+		hasAccent  bool
 	)
 	if bucket >= 400 {
 		pal = extractQuadrantPalette(dst)
 		ambOp = buildAmbientOp(pal)
 		hasAmb = true
 		accent, hasAccent = extractDominantAccent(dst)
-		blurOp, blurBytes = buildBlurredCoverOp(dst)
+		blurOp, blurSoftOp, blurBytes = buildBlurredCoverOp(dst)
 		hasBlur = true
 	}
 	entryBytes := dst.Bounds().Dx()*dst.Bounds().Dy()*4 + blurBytes
@@ -486,6 +473,7 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 	m.totalBytes += entryBytes
 	entry.op = imgOp
 	entry.blurOp = blurOp
+	entry.blurSoftOp = blurSoftOp
 	entry.hasBlur = hasBlur
 	entry.palette = pal
 	entry.accent = accent
@@ -500,13 +488,14 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 	}
 	if key == m.pinnedKey {
 		m.lastHero = CoverHero{
-			Op:        imgOp,
-			Ready:     true,
-			BgBlurOp:  blurOp,
-			HasBlur:   hasBlur,
-			Palette:   pal,
-			Accent:    accent,
-			HasAccent: hasAccent,
+			Op:           imgOp,
+			Ready:        true,
+			BgBlurOp:     blurOp,
+			BgBlurSoftOp: blurSoftOp,
+			HasBlur:      hasBlur,
+			Palette:      pal,
+			Accent:       accent,
+			HasAccent:    hasAccent,
 		}
 	}
 	m.evictLocked()
@@ -646,7 +635,7 @@ func (m *CoverManager) DailyHeroGradientOp() paint.ImageOp {
 }
 
 func buildAmbientOp(pal [4]color.NRGBA) paint.ImageOp {
-	const w, h = 48, 32
+	const w, h = 64, 32
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	cx := [4]float64{0.22, 0.78, 0.28, 0.74}
 	cy := [4]float64{0.26, 0.30, 0.76, 0.74}
@@ -761,7 +750,7 @@ func extractDominantAccent(img *image.RGBA) (color.NRGBA, bool) {
 	return color.NRGBA{}, false
 }
 
-func buildBlurredCoverOp(src *image.RGBA) (paint.ImageOp, int) {
+func buildBlurredCoverOp(src *image.RGBA) (paint.ImageOp, paint.ImageOp, int) {
 	const w, h = 64, 64
 	small := image.NewRGBA(image.Rect(0, 0, w, h))
 	draw.BiLinear.Scale(small, small.Bounds(), src, src.Bounds(), draw.Over, nil)
@@ -827,6 +816,8 @@ func buildBlurredCoverOp(src *image.RGBA) (paint.ImageOp, int) {
 		}
 	}
 
+	soft := image.NewRGBA(image.Rect(0, 0, w, h))
+	const softAlpha = 110
 	for y := 0; y < h; y++ {
 		ny := float64(y)/float64(h-1) - 0.5
 		row := y * small.Stride
@@ -841,14 +832,22 @@ func buildBlurredCoverOp(src *image.RGBA) (paint.ImageOp, int) {
 			if r < 14 && g < 14 && b < 14 {
 				r, g, b = math.Max(r, 14), math.Max(g, 15), math.Max(b, 18)
 			}
+			sr := clampByte(r)
+			sg := clampByte(g)
+			sb := clampByte(b)
 			off := row + x*4
-			small.Pix[off+0] = clampByte(r)
-			small.Pix[off+1] = clampByte(g)
-			small.Pix[off+2] = clampByte(b)
+			small.Pix[off+0] = sr
+			small.Pix[off+1] = sg
+			small.Pix[off+2] = sb
 			small.Pix[off+3] = 255
+
+			soft.Pix[off+0] = uint8((uint32(sr)*softAlpha + 127) / 255)
+			soft.Pix[off+1] = uint8((uint32(sg)*softAlpha + 127) / 255)
+			soft.Pix[off+2] = uint8((uint32(sb)*softAlpha + 127) / 255)
+			soft.Pix[off+3] = softAlpha
 		}
 	}
-	return paint.NewImageOp(small), small.Bounds().Dx() * small.Bounds().Dy() * 4
+	return paint.NewImageOp(small), paint.NewImageOp(soft), small.Bounds().Dx() * small.Bounds().Dy() * 4 * 2
 }
 
 func drawCoverShadow(ops *op.Ops, coverSz image.Point, radius int) {

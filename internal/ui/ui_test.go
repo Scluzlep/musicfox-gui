@@ -2176,3 +2176,80 @@ func TestTextTabButtonIntrinsicWidthWhenActive(t *testing.T) {
 		}
 	}
 }
+
+func TestDynamicBackgroundBlurSoftOpAndVSyncInvalidate(t *testing.T) {
+	a := newHeadlessTestApp()
+
+	// Build synthetic cover RGBA and verify dual pre-multiplied blur ops are produced.
+	src := image.NewRGBA(image.Rect(0, 0, 128, 128))
+	for y := 0; y < 128; y++ {
+		for x := 0; x < 128; x++ {
+			src.SetRGBA(x, y, color.RGBA{R: uint8(40 + x), G: uint8(60 + y/2), B: 180, A: 255})
+		}
+	}
+	blurOp, blurSoftOp, blurBytes := buildBlurredCoverOp(src)
+	if blurOp.Size() != image.Pt(64, 64) || blurSoftOp.Size() != image.Pt(64, 64) {
+		t.Fatalf("unexpected blur sizes: blur=%v soft=%v", blurOp.Size(), blurSoftOp.Size())
+	}
+	if blurBytes != 64*64*4*2 {
+		t.Fatalf("blurBytes = %d, want %d", blurBytes, 64*64*4*2)
+	}
+
+	rawURL := "https://example.com/dynamic-cover.jpg"
+	bucket := coverBucketSize(0)
+	normURL := normalizeCoverURL(rawURL, bucket)
+	key := fmt.Sprintf("%d|%s", bucket, normURL)
+
+	a.covers.mu.Lock()
+	entry := &coverEntry{
+		key:        key,
+		bucket:     bucket,
+		op:         blurOp,
+		blurOp:     blurOp,
+		blurSoftOp: blurSoftOp,
+		hasBlur:    true,
+		palette:    defaultFluidPalette,
+		ready:      true,
+	}
+	entry.elem = a.covers.order.PushBack(entry)
+	a.covers.cache[key] = entry
+	a.covers.pinnedKey = key
+	a.covers.mu.Unlock()
+
+	hero := a.covers.GetHero(rawURL)
+	if !hero.HasBlur || hero.BgBlurOp.Size() != image.Pt(64, 64) || hero.BgBlurSoftOp.Size() != image.Pt(64, 64) {
+		t.Fatalf("GetHero missing dual blur ops: %+v", hero)
+	}
+
+	// TrimToPinned must retain pinned entry cleanly without error.
+	a.covers.TrimToPinned()
+	if hero2 := a.covers.GetHero(rawURL); !hero2.HasBlur {
+		t.Fatal("expected TrimToPinned to retain pinned hero entry")
+	}
+
+	// Render NowPlaying with dynamic background active & playing at multiple DPIs -> must keep immediate VSync (>= 60 FPS).
+	a.showNowPlaying = true
+	a.snap.LyricsBackground = "dynamic"
+	a.snap.Playing = true
+	a.snap.Current = &protocol.Track{ID: 42, Name: "Concession", Artist: "Tizzy Bac", PicURL: rawURL}
+
+	var r input.Router
+	now := time.Now()
+	for _, scale := range []float32{1.0, 1.25, 1.5} {
+		var ops op.Ops
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         now,
+			Metric:      unit.Metric{PxPerDp: scale, PxPerSp: scale},
+			Constraints: layout.Exact(image.Pt(1120, 740)),
+		}
+		a.renderFrame(gtx)
+		r.Frame(&ops)
+		wakeup, ok := r.WakeupTime()
+		if !ok || wakeup.After(now) {
+			t.Fatalf("expected immediate VSync invalidation (>=60fps) in dynamic Playing mode at DPI %.2f, got wakeup=(%v, %v)", scale, wakeup, ok)
+		}
+		now = now.Add(16 * time.Millisecond)
+	}
+}

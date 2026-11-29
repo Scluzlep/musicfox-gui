@@ -263,3 +263,53 @@ func TestQueueListStopsAtTailWhileLoopWrapsAndPlayNextDedupsWrapped(t *testing.T
 		t.Fatalf("active track shifted unexpectedly: cur=%v active=%d", cur, active)
 	}
 }
+
+func TestQueuePeekNextModes(t *testing.T) {
+	tracks := makeTracks("a", "b", "c", "d")
+	var q playbackQueue
+
+	// Empty queue returns false.
+	if _, ok := q.PeekNext("loop"); ok {
+		t.Fatal("expected PeekNext on empty queue to be false")
+	}
+
+	// Single track queue returns false in all modes.
+	q.Set(tracks[:1], 0, false, "loop")
+	for _, m := range []string{"loop", "list", "single", "shuffle"} {
+		if _, ok := q.PeekNext(m); ok {
+			t.Fatalf("expected PeekNext on single-track queue (%s) to be false", m)
+		}
+	}
+
+	// "loop": wraps around cleanly without mutating activeIdx.
+	q.Set(tracks, 3, false, "loop")
+	if next, ok := q.PeekNext("loop"); !ok || next.ID != tracks[0].ID {
+		t.Fatalf("PeekNext(loop at tail) = (%+v, %v), want %q", next, ok, tracks[0].Name)
+	}
+	if q.ActiveIndex("loop") != 3 {
+		t.Fatalf("PeekNext must not mutate activeIdx: got %d, want 3", q.ActiveIndex("loop"))
+	}
+
+	// "list": returns next before tail, false at tail.
+	q.Set(tracks, 2, false, "list")
+	if next, ok := q.PeekNext("list"); !ok || next.ID != tracks[3].ID {
+		t.Fatalf("PeekNext(list at 2) = (%+v, %v), want %q", next, ok, tracks[3].Name)
+	}
+	q.Set(tracks, 3, false, "list")
+	if _, ok := q.PeekNext("list"); ok {
+		t.Fatal("expected PeekNext(list at tail) to be false")
+	}
+
+	// "single": always false (replays current track, already cached/playing).
+	q.Set(tracks, 1, false, "single")
+	if _, ok := q.PeekNext("single"); ok {
+		t.Fatal("expected PeekNext(single) to be false")
+	}
+
+	// "shuffle": returns next entry in shuffled slice.
+	q.Set(tracks, 0, false, "shuffle")
+	shuf := q.Active("shuffle")
+	if next, ok := q.PeekNext("shuffle"); !ok || next.ID != shuf[1].ID {
+		t.Fatalf("PeekNext(shuffle at 0) = (%+v, %v), want %+v", next, ok, shuf[1])
+	}
+}

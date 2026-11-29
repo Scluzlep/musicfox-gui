@@ -80,6 +80,7 @@ type Engine struct {
 
 	ctrl            *beep.Ctrl
 	vol             *effects.Volume
+	pcmBuf          *asyncPCMBuffer
 	streamer        beep.StreamSeekCloser
 	format          beep.Format
 	streamCloser    io.Closer
@@ -92,15 +93,23 @@ type Engine struct {
 	pendingCancel context.CancelFunc
 	pendingFile   *progressiveFile
 
-	cache           *AudioCache
-	volumeLevel     float64
-	durationMs      int64
-	seekWaitTimeout time.Duration
-	onEnded         func()
-	onStreamError   func(err error)
-	systemProxy     atomic.Bool
-	httpTrans       *http.Transport
-	httpClient      *http.Client
+	cache              *AudioCache
+	volumeLevel        float64
+	durationMs         int64
+	seekWaitTimeout    time.Duration
+	onEnded            func()
+	onStreamError      func(err error)
+	onDownloadComplete func()
+	systemProxy        atomic.Bool
+	httpTrans          *http.Transport
+	httpClient         *http.Client
+
+	prefetchMu     sync.Mutex
+	prefetchID     uint64
+	prefetchTrack  int64
+	prefetchQual   string
+	prefetchCancel context.CancelFunc
+	prefetchDone   chan struct{}
 }
 
 type detachedState struct {
@@ -110,6 +119,7 @@ type detachedState struct {
 	streamCloser    io.Closer
 	streamCachePath string
 	pendingFile     *progressiveFile
+	pcmBuf          *asyncPCMBuffer
 	streamer        beep.StreamSeekCloser
 }
 
@@ -155,6 +165,25 @@ func (e *Engine) SetOnStreamError(fn func(err error)) {
 	e.mu.Unlock()
 }
 
+// SetOnDownloadComplete registers a callback invoked once the active track is cached or finishes downloading.
+func (e *Engine) SetOnDownloadComplete(fn func()) {
+	e.mu.Lock()
+	e.onDownloadComplete = fn
+	e.mu.Unlock()
+}
+
+func (e *Engine) notifyDownloadComplete(expectedGen uint64) {
+	if expectedGen != 0 && e.gen.Load() != expectedGen {
+		return
+	}
+	e.mu.Lock()
+	cb := e.onDownloadComplete
+	e.mu.Unlock()
+	if cb != nil {
+		go cb()
+	}
+}
+
 // ConfigureCache updates the audio disk cache directory, size limit, and change hook.
 func (e *Engine) ConfigureCache(dir string, maxMB int64, onChanged func()) error {
 	e.mu.Lock()
@@ -170,6 +199,7 @@ func (e *Engine) ConfigureCache(dir string, maxMB int64, onChanged func()) error
 
 // ClearCache removes persisted audio cache files except active open handles.
 func (e *Engine) ClearCache() error {
+	e.cancelPrefetch(true)
 	return e.cache.Clear()
 }
 
@@ -300,6 +330,7 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 // PreparePlay increments the playback generation, stops any previous track, and marks
 // the engine as pending so Pause/Resume calls during buffering are preserved.
 func (e *Engine) PreparePlay(fallbackDurationMs int64) uint64 {
+	e.CancelPrefetch()
 	e.mu.Lock()
 	myGen := e.gen.Add(1)
 	prev := e.detachLocked()
@@ -380,6 +411,17 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 
 	if cachedPath, ok := e.cache.Lookup(trackID, quality); ok {
 		if handled, err := tryCached(cachedPath); handled {
+			if err == nil {
+				e.notifyDownloadComplete(myGen)
+			}
+			return err
+		}
+	}
+	if cachedPath, ok := e.cache.LookupResolved(trackID, quality); ok {
+		if handled, err := tryCached(cachedPath); handled {
+			if err == nil {
+				e.notifyDownloadComplete(myGen)
+			}
 			return err
 		}
 	}
@@ -409,9 +451,15 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	if cacheQuality == "" {
 		cacheQuality = quality
 	}
+	if !stream.IsTrial {
+		e.cache.RememberTier(trackID, quality, cacheQuality)
+	}
 	if !stream.IsTrial && cacheQuality != quality {
 		if cachedPath, ok := e.cache.Lookup(trackID, cacheQuality); ok {
 			if handled, err := tryCached(cachedPath); handled {
+				if err == nil {
+					e.notifyDownloadComplete(myGen)
+				}
 				return err
 			}
 		}
@@ -452,6 +500,9 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	if stem != "" {
 		pf.onAbort = e.cache.ReleaseActive
 	}
+	pf.onComplete = func() {
+		e.notifyDownloadComplete(myGen)
+	}
 
 	e.mu.Lock()
 	if e.gen.Load() != myGen {
@@ -484,6 +535,24 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 		cancel()
 		_ = pf.Close()
 		return nil
+	}
+
+	// Give high-bitrate lossless/Hi-Res streams up to 1.5s to accumulate a 512 KB initial cushion.
+	if isHighBitrateQuality(cacheQuality) && !pf.isEOF() {
+		if err := pf.waitForBytesTimeout(ctx, 512*1024, 1500*time.Millisecond); err != nil && ctx.Err() != nil {
+			cancel()
+			_ = pf.Close()
+			e.clearPendingIfGen(myGen)
+			if e.gen.Load() != myGen {
+				return nil
+			}
+			return err
+		}
+		if e.gen.Load() != myGen {
+			cancel()
+			_ = pf.Close()
+			return nil
+		}
 	}
 
 	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
@@ -555,6 +624,15 @@ func (e *Engine) startDecoded(cancel context.CancelFunc, myGen uint64, closer io
 	return e.startDecodedWithMeta(cancel, myGen, closer, pf, cachePath, decoded, format, volLevel, 0)
 }
 
+func isHighBitrateQuality(q string) bool {
+	switch strings.ToLower(strings.TrimSpace(q)) {
+	case "lossless", "hires", "jymaster", "sky", "jyeffect", "dolby":
+		return true
+	default:
+		return false
+	}
+}
+
 func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, closer io.Closer, pf *progressiveFile, cachePath string, decoded beep.StreamSeekCloser, format beep.Format, volLevel float64, fallbackDurationMs int64) error {
 	if pf != nil && fallbackDurationMs >= 60_000 && format.SampleRate > 0 && decoded.Len() > 0 {
 		if w, isWrapper := decoded.(*progressiveStreamWrapper); !isWrapper || w.isUpgraded() {
@@ -565,13 +643,10 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 		}
 	}
 
-	var root beep.Streamer = decoded
-	if format.SampleRate != outputSampleRate && format.SampleRate > 0 {
-		root = beep.Resample(4, format.SampleRate, outputSampleRate, decoded)
-	}
+	pcmBuf := newAsyncPCMBuffer(decoded, format, pf)
 	gain, silent := volumeToGain(volLevel)
 	vol := &effects.Volume{
-		Streamer: root,
+		Streamer: pcmBuf,
 		Base:     2,
 		Volume:   gain,
 		Silent:   silent,
@@ -587,11 +662,16 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	e.mu.Lock()
 	if e.gen.Load() != myGen || e.sink == nil {
 		e.mu.Unlock()
+		pcmBuf.SignalStop()
 		if cancel != nil {
 			cancel()
 		}
+		if pf != nil && closer != nil {
+			_ = closer.Close()
+		}
+		pcmBuf.WaitDone()
 		_ = decoded.Close()
-		if closer != nil && io.Closer(decoded) != closer {
+		if closer != nil && !pfClosedByCloser(pf, closer) && io.Closer(decoded) != closer {
 			_ = closer.Close()
 		}
 		if cachePath != "" {
@@ -610,6 +690,7 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	e.streamCloser = closer
 	e.streamFile = pf
 	e.streamCachePath = cachePath
+	e.pcmBuf = pcmBuf
 	e.streamer = decoded
 	e.format = format
 	e.vol = vol
@@ -659,6 +740,10 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	})))
 
 	return nil
+}
+
+func pfClosedByCloser(pf *progressiveFile, closer io.Closer) bool {
+	return pf != nil && closer != nil
 }
 
 func (e *Engine) clearPendingIfGen(gen uint64) {
@@ -755,7 +840,6 @@ func (e *Engine) SeekMs(ms int64) error {
 	sink := e.sink
 	fmtInfo := e.format
 	pf := e.streamFile
-	vol := e.vol
 	durMs := e.durationMs
 	waitDur := e.seekWaitTimeout
 	curGen := e.gen.Load()
@@ -789,6 +873,35 @@ func (e *Engine) SeekMs(ms int64) error {
 		}
 	}
 
+	e.speakerOpMu.Lock()
+	defer e.speakerOpMu.Unlock()
+
+	e.mu.Lock()
+	if e.gen.Load() != curGen {
+		e.mu.Unlock()
+		return nil
+	}
+	st = e.streamer
+	sink = e.sink
+	fmtInfo = e.format
+	pf = e.streamFile
+	vol := e.vol
+	oldBuf := e.pcmBuf
+	e.mu.Unlock()
+	if st == nil || sink == nil || fmtInfo.SampleRate <= 0 {
+		return nil
+	}
+
+	if pf != nil && !pf.isEOF() {
+		if w, isWrapper := st.(*progressiveStreamWrapper); isWrapper && !w.isUpgraded() && pf.streamErr() == nil {
+			return errStreamBuffering
+		}
+	}
+
+	if oldBuf != nil {
+		oldBuf.StopLoop()
+	}
+
 	target := fmtInfo.SampleRate.N(time.Duration(ms) * time.Millisecond)
 	sink.Lock()
 	if e.gen.Load() != curGen {
@@ -806,13 +919,29 @@ func (e *Engine) SeekMs(ms int64) error {
 		target = 0
 	}
 	err := st.Seek(target)
-	if err == nil && fmtInfo.SampleRate != outputSampleRate && fmtInfo.SampleRate > 0 && vol != nil {
-		vol.Streamer = beep.Resample(4, fmtInfo.SampleRate, outputSampleRate, st)
-	}
 	if pf != nil {
 		pf.nonBlocking.Store(false)
 	}
+	var newBuf *asyncPCMBuffer
+	if vol != nil {
+		newBuf = newAsyncPCMBuffer(st, fmtInfo, pf)
+		vol.Streamer = newBuf
+	}
 	sink.Unlock()
+
+	if newBuf != nil {
+		e.mu.Lock()
+		if e.gen.Load() == curGen {
+			e.pcmBuf = newBuf
+			if fmtInfo.SampleRate > 0 && st.Len() > 0 {
+				e.durationMs = fmtInfo.SampleRate.D(st.Len()).Milliseconds()
+			}
+			e.mu.Unlock()
+		} else {
+			e.mu.Unlock()
+			newBuf.StopLoop()
+		}
+	}
 	return err
 }
 
@@ -821,10 +950,14 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 	st := e.streamer
 	sink := e.sink
 	fmtInfo := e.format
+	pcmBuf := e.pcmBuf
 	playing = e.playing.Load()
 	durMs = e.durationMs
 	curGen := e.gen.Load()
 	e.mu.Unlock()
+	if pcmBuf != nil {
+		return pcmBuf.PlayedMs(), pcmBuf.DurationMs(durMs), playing
+	}
 	if st == nil || sink == nil || fmtInfo.SampleRate <= 0 {
 		return 0, durMs, playing
 	}
@@ -844,6 +977,7 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 }
 
 func (e *Engine) Stop() {
+	e.CancelPrefetch()
 	e.mu.Lock()
 	e.gen.Add(1)
 	d := e.detachLocked()
@@ -853,6 +987,7 @@ func (e *Engine) Stop() {
 
 func (e *Engine) Close() {
 	e.Stop()
+	e.cancelPrefetch(true)
 	e.speakerOpMu.Lock()
 	e.mu.Lock()
 	sink := e.sink
@@ -875,6 +1010,7 @@ func (e *Engine) detachLocked() detachedState {
 		streamCloser:    e.streamCloser,
 		streamCachePath: e.streamCachePath,
 		pendingFile:     e.pendingFile,
+		pcmBuf:          e.pcmBuf,
 		streamer:        e.streamer,
 	}
 	e.cancelDL = nil
@@ -883,6 +1019,7 @@ func (e *Engine) detachLocked() detachedState {
 	e.streamFile = nil
 	e.streamCachePath = ""
 	e.pendingFile = nil
+	e.pcmBuf = nil
 	e.streamer = nil
 	e.ctrl = nil
 	e.vol = nil
@@ -890,16 +1027,24 @@ func (e *Engine) detachLocked() detachedState {
 }
 
 func (e *Engine) cleanupDetached(d detachedState) {
-	// Cancel downloads and close stream resources BEFORE sink.Clear() so any
-	// audio/seek goroutine holding sink lock unblocks from p.cond.Wait() immediately.
 	if d.cancelDL != nil {
 		d.cancelDL()
 	}
 	if d.pendingCancel != nil {
 		d.pendingCancel()
 	}
+	if d.pcmBuf != nil {
+		d.pcmBuf.SignalStop()
+		if d.pcmBuf.pf == nil {
+			// Cached file handles must not close concurrently with fillLoop reads.
+			d.pcmBuf.WaitDone()
+		}
+	}
 	if d.streamCloser != nil {
 		_ = d.streamCloser.Close()
+	}
+	if d.pcmBuf != nil && d.pcmBuf.pf != nil {
+		d.pcmBuf.WaitDone()
 	}
 	if d.streamCachePath != "" {
 		e.cache.ReleaseActive(d.streamCachePath)
@@ -1143,7 +1288,11 @@ func (b *boundedPFReader) Read(dst []byte) (int, error) {
 		return 0, io.EOF
 	}
 	b.pf.mu.Lock()
-	if b.pf.closed || b.pf.file == nil {
+	rf := b.pf.readFile
+	if rf == nil {
+		rf = b.pf.file
+	}
+	if b.pf.closed || rf == nil {
 		b.pf.mu.Unlock()
 		return 0, os.ErrClosed
 	}
@@ -1152,8 +1301,18 @@ func (b *boundedPFReader) Read(dst []byte) (int, error) {
 	if int64(toRead) > avail {
 		toRead = int(avail)
 	}
-	n, err := b.pf.file.ReadAt(dst[:toRead], b.off)
+	b.pf.activeIO++
 	b.pf.mu.Unlock()
+
+	n, err := rf.ReadAt(dst[:toRead], b.off)
+
+	b.pf.mu.Lock()
+	b.pf.activeIO--
+	if b.pf.closed && b.pf.activeIO == 0 {
+		b.pf.cond.Broadcast()
+	}
+	b.pf.mu.Unlock()
+
 	b.off += int64(n)
 	if b.off >= b.size && (err == nil || err == io.EOF) {
 		if n > 0 {
@@ -1191,9 +1350,12 @@ type progressiveFile struct {
 	mu                 sync.Mutex
 	cond               *sync.Cond
 	file               *os.File
+	readFile           *os.File
 	path               string
 	pos                int64
 	written            int64
+	maxReadOff         int64
+	activeIO           int
 	totalSize          int64
 	eof                bool
 	dlErr              error
@@ -1206,12 +1368,27 @@ type progressiveFile struct {
 	cacheTarget        string
 	onCommit           func(tmpPath, targetDir, targetPath string)
 	onAbort            func(tmpPath string)
+	onComplete         func()
 }
 
 func newProgressiveFileFromFile(f *os.File, contentLength int64) *progressiveFile {
+	var rf *os.File
+	var name string
+	if f != nil {
+		name = f.Name()
+		if name != "" {
+			if opened, err := os.Open(name); err == nil {
+				rf = opened
+			}
+		}
+		if rf == nil {
+			rf = f
+		}
+	}
 	pf := &progressiveFile{
 		file:      f,
-		path:      f.Name(),
+		readFile:  rf,
+		path:      name,
 		totalSize: contentLength,
 	}
 	pf.cond = sync.NewCond(&pf.mu)
@@ -1345,17 +1522,27 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 		if n > 0 {
 			timer.Reset(timeout)
 			p.mu.Lock()
-			if !p.closed && p.file != nil {
-				wn, werr := p.file.Write(buf[:n])
+			closed := p.closed
+			wf := p.file
+			if !closed && wf != nil {
+				p.activeIO++
+			}
+			p.mu.Unlock()
+			if !closed && wf != nil {
+				wn, werr := wf.Write(buf[:n])
+				p.mu.Lock()
+				p.activeIO--
 				if wn > 0 {
 					p.written += int64(wn)
 				}
 				if werr != nil && p.dlErr == nil {
 					p.dlErr = werr
 				}
-				p.cond.Broadcast()
+				if (p.closed && p.activeIO == 0) || wn > 0 || werr != nil {
+					p.cond.Broadcast()
+				}
+				p.mu.Unlock()
 			}
-			p.mu.Unlock()
 		} else if err == nil {
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -1363,6 +1550,7 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 			if err == io.EOF && !stalled.Load() {
 				p.verifyCompleteDuration()
 			}
+			var onComplete func()
 			p.mu.Lock()
 			if err != io.EOF && p.dlErr == nil {
 				if stalled.Load() {
@@ -1375,8 +1563,14 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 				p.totalSize = p.written
 			}
 			p.eof = true
+			if err == io.EOF && !stalled.Load() && p.dlErr == nil && !p.closed {
+				onComplete = p.onComplete
+			}
 			p.cond.Broadcast()
 			p.mu.Unlock()
+			if onComplete != nil {
+				go onComplete()
+			}
 			return
 		}
 	}
@@ -1409,6 +1603,106 @@ func (p *progressiveFile) waitForBytes(ctx context.Context, minBytes int64) erro
 	return nil
 }
 
+func (p *progressiveFile) waitForBytesTimeout(ctx context.Context, minBytes int64, maxWait time.Duration) error {
+	done := make(chan struct{})
+	defer close(done)
+	var timedOut atomic.Bool
+	timer := time.AfterFunc(maxWait, func() {
+		timedOut.Store(true)
+		p.mu.Lock()
+		p.cond.Broadcast()
+		p.mu.Unlock()
+	})
+	defer timer.Stop()
+
+	go func() {
+		select {
+		case <-ctx.Done():
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+		case <-done:
+		}
+	}()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for !p.closed && !p.eof && p.written < minBytes && ctx.Err() == nil && !timedOut.Load() {
+		p.cond.Wait()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if p.dlErr != nil && p.written == 0 {
+		return p.dlErr
+	}
+	return nil
+}
+
+func (p *progressiveFile) unreadLocked() int64 {
+	readPos := p.pos
+	if p.maxReadOff > readPos {
+		readPos = p.maxReadOff
+	}
+	unread := p.written - readPos
+	if unread < 0 {
+		return 0
+	}
+	return unread
+}
+
+func (p *progressiveFile) unreadBytes() int64 {
+	p.mu.Lock()
+	unread := p.unreadLocked()
+	p.mu.Unlock()
+	return unread
+}
+
+func (p *progressiveFile) waitReadableOrStop(stopCh <-chan struct{}, aheadBytes int64) bool {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	if p.eof || p.unreadLocked() >= aheadBytes {
+		p.mu.Unlock()
+		return true
+	}
+	p.mu.Unlock()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-stopCh:
+			p.mu.Lock()
+			p.cond.Broadcast()
+			p.mu.Unlock()
+		case <-done:
+		}
+	}()
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for !p.closed && !p.eof && p.unreadLocked() < aheadBytes {
+		select {
+		case <-stopCh:
+			return false
+		default:
+		}
+		p.cond.Wait()
+	}
+	if p.closed {
+		return false
+	}
+	select {
+	case <-stopCh:
+		return false
+	default:
+		return true
+	}
+}
+
 func (p *progressiveFile) waitForSeek(timeout time.Duration, minBytes int64, needEOF bool, keepWaiting func() bool) {
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), timeout)
 	defer waitCancel()
@@ -1437,13 +1731,30 @@ func (p *progressiveFile) waitForSeek(timeout time.Duration, minBytes int64, nee
 
 func (p *progressiveFile) peekHeader() []byte {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.file == nil || p.written == 0 {
+	rf := p.readFile
+	if rf == nil {
+		rf = p.file
+	}
+	if p.closed || rf == nil || p.written == 0 {
+		p.mu.Unlock()
 		return nil
 	}
 	n := int(min64(64, p.written))
+	p.activeIO++
+	p.mu.Unlock()
+
 	buf := make([]byte, n)
-	rn, _ := p.file.ReadAt(buf, 0)
+	rn, _ := rf.ReadAt(buf, 0)
+
+	p.mu.Lock()
+	p.activeIO--
+	if p.closed && p.activeIO == 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
+	if rn < 0 {
+		rn = 0
+	}
 	return buf[:rn]
 }
 
@@ -1455,29 +1766,54 @@ func (p *progressiveFile) readAt(dst []byte, off int64) (int, error) {
 		return 0, nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for !p.closed && !p.eof && off >= p.written {
 		if p.nonBlocking.Load() {
+			p.mu.Unlock()
 			return 0, errStreamBuffering
 		}
 		p.cond.Wait()
 	}
 	if p.closed {
+		p.mu.Unlock()
 		return 0, os.ErrClosed
 	}
 	if off >= p.written {
-		if p.dlErr != nil {
-			return 0, p.dlErr
+		dlErr := p.dlErr
+		p.mu.Unlock()
+		if dlErr != nil {
+			return 0, dlErr
 		}
 		return 0, io.EOF
+	}
+	rf := p.readFile
+	if rf == nil {
+		rf = p.file
+	}
+	if rf == nil {
+		p.mu.Unlock()
+		return 0, os.ErrClosed
 	}
 	avail := p.written - off
 	toRead := len(dst)
 	if int64(toRead) > avail {
 		toRead = int(avail)
 	}
-	n, err := p.file.ReadAt(dst[:toRead], off)
-	if err == io.EOF && (!p.eof || n > 0) {
+	p.activeIO++
+	p.mu.Unlock()
+
+	n, err := rf.ReadAt(dst[:toRead], off)
+
+	p.mu.Lock()
+	p.activeIO--
+	if end := off + int64(n); end > p.maxReadOff {
+		p.maxReadOff = end
+	}
+	eof := p.eof
+	if p.closed && p.activeIO == 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
+	if err == io.EOF && (!eof || n > 0) {
 		err = nil
 	}
 	return n, err
@@ -1488,30 +1824,56 @@ func (p *progressiveFile) Read(dst []byte) (int, error) {
 		return 0, nil
 	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for !p.closed && !p.eof && p.pos >= p.written {
 		if p.nonBlocking.Load() {
+			p.mu.Unlock()
 			return 0, errStreamBuffering
 		}
 		p.cond.Wait()
 	}
 	if p.closed {
+		p.mu.Unlock()
 		return 0, os.ErrClosed
 	}
 	if p.pos >= p.written {
-		if p.dlErr != nil {
-			return 0, p.dlErr
+		dlErr := p.dlErr
+		p.mu.Unlock()
+		if dlErr != nil {
+			return 0, dlErr
 		}
 		return 0, io.EOF
 	}
-	avail := p.written - p.pos
+	rf := p.readFile
+	if rf == nil {
+		rf = p.file
+	}
+	if rf == nil {
+		p.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	off := p.pos
+	avail := p.written - off
 	toRead := len(dst)
 	if int64(toRead) > avail {
 		toRead = int(avail)
 	}
-	n, err := p.file.ReadAt(dst[:toRead], p.pos)
+	p.activeIO++
+	p.mu.Unlock()
+
+	n, err := rf.ReadAt(dst[:toRead], off)
+
+	p.mu.Lock()
+	p.activeIO--
 	p.pos += int64(n)
-	if err == io.EOF && (!p.eof || n > 0) {
+	if p.pos > p.maxReadOff {
+		p.maxReadOff = p.pos
+	}
+	eof := p.eof
+	if p.closed && p.activeIO == 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
+	if err == io.EOF && (!eof || n > 0) {
 		err = nil
 	}
 	return n, err
@@ -1562,7 +1924,14 @@ func (p *progressiveFile) Close() error {
 	}
 	p.closed = true
 	p.cond.Broadcast()
+	for p.activeIO > 0 {
+		p.cond.Wait()
+	}
 	var err error
+	if p.readFile != nil && p.readFile != p.file {
+		_ = p.readFile.Close()
+	}
+	p.readFile = nil
 	if p.file != nil {
 		err = p.file.Close()
 		p.file = nil
@@ -1593,4 +1962,409 @@ func min64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+const (
+	asyncPCMBufferFrames   = int(outputSampleRate) * 4 // 4s stereo PCM ring cushion
+	asyncPCMChunkFrames    = 1024
+	asyncPCMPrefillFrames  = 8192
+	asyncPCMMinAheadBytes  = 48 * 1024
+	asyncPCMRebufferFrames = int(outputSampleRate) / 2 // 0.5s underrun rebuffer target
+)
+
+type asyncPCMBuffer struct {
+	src beep.Streamer
+	pf  *progressiveFile
+
+	mu           sync.Mutex
+	cond         *sync.Cond
+	ring         [][2]float64
+	head         int
+	count        int
+	eof          bool
+	rebuffering  bool
+	stopped      bool
+	durMs        int64
+	playedFrames atomic.Int64
+
+	stopOnce sync.Once
+	stopCh   chan struct{}
+	doneCh   chan struct{}
+}
+
+func newAsyncPCMBuffer(decoded beep.StreamSeekCloser, format beep.Format, pf *progressiveFile) *asyncPCMBuffer {
+	var src beep.Streamer = decoded
+	if format.SampleRate != outputSampleRate && format.SampleRate > 0 {
+		src = beep.Resample(4, format.SampleRate, outputSampleRate, decoded)
+	}
+	var durMs int64
+	var startFrames int64
+	if format.SampleRate > 0 {
+		if l := decoded.Len(); l > 0 {
+			durMs = format.SampleRate.D(l).Milliseconds()
+		}
+		if pos := decoded.Position(); pos > 0 {
+			startFrames = (int64(pos) * int64(outputSampleRate)) / int64(format.SampleRate)
+		}
+	}
+	b := &asyncPCMBuffer{
+		src:    src,
+		pf:     pf,
+		ring:   make([][2]float64, asyncPCMBufferFrames),
+		durMs:  durMs,
+		stopCh: make(chan struct{}),
+		doneCh: make(chan struct{}),
+	}
+	b.cond = sync.NewCond(&b.mu)
+	b.playedFrames.Store(startFrames)
+
+	var chunk [asyncPCMChunkFrames][2]float64
+	for b.count < asyncPCMPrefillFrames && !b.eof {
+		if pf != nil && !pf.isEOF() && pf.unreadBytes() < asyncPCMMinAheadBytes {
+			break
+		}
+		n, ok := src.Stream(chunk[:])
+		if n > 0 {
+			b.pushFramesLocked(chunk[:n])
+		}
+		if !ok {
+			b.eof = true
+			break
+		}
+	}
+	go b.fillLoop()
+	return b
+}
+
+func (b *asyncPCMBuffer) pushFramesLocked(frames [][2]float64) {
+	capLen := len(b.ring)
+	n := len(frames)
+	if n > capLen-b.count {
+		n = capLen - b.count
+	}
+	writePos := (b.head + b.count) % capLen
+	first := capLen - writePos
+	if first >= n {
+		copy(b.ring[writePos:writePos+n], frames[:n])
+	} else {
+		copy(b.ring[writePos:], frames[:first])
+		copy(b.ring[:n-first], frames[first:n])
+	}
+	b.count += n
+}
+
+func (b *asyncPCMBuffer) fillLoop() {
+	defer close(b.doneCh)
+	var chunk [asyncPCMChunkFrames][2]float64
+	for {
+		b.mu.Lock()
+		for !b.stopped && !b.eof && len(b.ring)-b.count < asyncPCMChunkFrames {
+			b.cond.Wait()
+		}
+		done := b.stopped || b.eof
+		b.mu.Unlock()
+		if done {
+			return
+		}
+		if b.pf != nil && !b.pf.waitReadableOrStop(b.stopCh, asyncPCMMinAheadBytes) {
+			return
+		}
+		n, ok := b.src.Stream(chunk[:])
+		b.mu.Lock()
+		if b.stopped {
+			b.mu.Unlock()
+			return
+		}
+		if n > 0 {
+			b.pushFramesLocked(chunk[:n])
+			b.cond.Broadcast()
+		}
+		if !ok {
+			b.eof = true
+			b.cond.Broadcast()
+			b.mu.Unlock()
+			return
+		}
+		b.mu.Unlock()
+	}
+}
+
+func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
+	if len(samples) == 0 {
+		return 0, true
+	}
+	b.mu.Lock()
+	if b.rebuffering {
+		if !b.eof && !b.stopped && b.count < asyncPCMRebufferFrames {
+			b.cond.Signal()
+			b.mu.Unlock()
+			clear(samples)
+			return len(samples), true
+		}
+		b.rebuffering = false
+	}
+	if b.count == 0 {
+		if b.eof {
+			b.mu.Unlock()
+			return 0, false
+		}
+		if !b.stopped {
+			b.rebuffering = true
+			b.cond.Signal()
+		}
+		b.mu.Unlock()
+		clear(samples)
+		return len(samples), true
+	}
+	n := len(samples)
+	if n > b.count {
+		n = b.count
+	}
+	capLen := len(b.ring)
+	first := capLen - b.head
+	if first >= n {
+		copy(samples[:n], b.ring[b.head:b.head+n])
+	} else {
+		copy(samples[:first], b.ring[b.head:])
+		copy(samples[first:n], b.ring[:n-first])
+	}
+	b.head = (b.head + n) % capLen
+	b.count -= n
+	if capLen-b.count >= asyncPCMChunkFrames {
+		b.cond.Signal()
+	}
+	b.mu.Unlock()
+	b.playedFrames.Add(int64(n))
+	return n, true
+}
+
+func (b *asyncPCMBuffer) Err() error { return nil }
+
+func (b *asyncPCMBuffer) SignalStop() {
+	b.stopOnce.Do(func() {
+		close(b.stopCh)
+		b.mu.Lock()
+		b.stopped = true
+		b.cond.Broadcast()
+		b.mu.Unlock()
+		if b.pf != nil {
+			b.pf.mu.Lock()
+			b.pf.cond.Broadcast()
+			b.pf.mu.Unlock()
+		}
+	})
+}
+
+func (b *asyncPCMBuffer) WaitDone() {
+	<-b.doneCh
+}
+
+func (b *asyncPCMBuffer) StopLoop() {
+	b.SignalStop()
+	b.WaitDone()
+}
+
+func (b *asyncPCMBuffer) PlayedMs() int64 {
+	return (b.playedFrames.Load() * 1000) / int64(outputSampleRate)
+}
+
+func (b *asyncPCMBuffer) DurationMs(fallback int64) int64 {
+	if b.durMs > 0 {
+		return b.durMs
+	}
+	return fallback
+}
+
+// IsDownloading reports whether a foreground stream resolve or download is active.
+func (e *Engine) IsDownloading() bool {
+	e.mu.Lock()
+	downloading := (e.pendingFile != nil && !e.pendingFile.isEOF()) ||
+		(e.streamFile != nil && !e.streamFile.isEOF()) ||
+		(e.pending && e.ctrl == nil && e.pendingFile == nil)
+	e.mu.Unlock()
+	return downloading
+}
+
+// CancelPrefetch cancels any active background next-track prefetch without blocking.
+func (e *Engine) CancelPrefetch() {
+	e.cancelPrefetch(false)
+}
+
+func (e *Engine) cancelPrefetch(wait bool) {
+	e.prefetchMu.Lock()
+	cancel := e.prefetchCancel
+	done := e.prefetchDone
+	e.prefetchCancel = nil
+	e.prefetchDone = nil
+	e.prefetchTrack = 0
+	e.prefetchQual = ""
+	e.prefetchMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if wait && done != nil {
+		<-done
+	}
+}
+
+// PrefetchTrack downloads and caches an upcoming track in the background while idle.
+func (e *Engine) PrefetchTrack(trackID int64, quality string, fallbackDurationMs int64, resolve func(ctx context.Context) (protocol.ResolvedStream, error)) {
+	if trackID <= 0 || resolve == nil || e.cache == nil || !e.cache.Enabled() || e.IsDownloading() {
+		return
+	}
+	if _, ok := e.cache.Lookup(trackID, quality); ok {
+		return
+	}
+	if _, ok := e.cache.LookupResolved(trackID, quality); ok {
+		return
+	}
+	sanQual := sanitizeQuality(quality)
+
+	e.prefetchMu.Lock()
+	if e.prefetchCancel != nil && e.prefetchTrack == trackID && e.prefetchQual == sanQual {
+		e.prefetchMu.Unlock()
+		return
+	}
+	prevCancel := e.prefetchCancel
+	prevDone := e.prefetchDone
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	e.prefetchID++
+	myID := e.prefetchID
+	e.prefetchTrack = trackID
+	e.prefetchQual = sanQual
+	e.prefetchCancel = cancel
+	e.prefetchDone = done
+	e.prefetchMu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
+	go e.runPrefetch(ctx, cancel, prevDone, myID, trackID, quality, fallbackDurationMs, resolve, done)
+}
+
+func (e *Engine) runPrefetch(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	prevDone chan struct{},
+	myID uint64,
+	trackID int64,
+	quality string,
+	fallbackDurationMs int64,
+	resolve func(ctx context.Context) (protocol.ResolvedStream, error),
+	done chan struct{},
+) {
+	defer func() {
+		cancel()
+		e.prefetchMu.Lock()
+		if e.prefetchID == myID {
+			e.prefetchCancel = nil
+			e.prefetchDone = nil
+			e.prefetchTrack = 0
+			e.prefetchQual = ""
+		}
+		e.prefetchMu.Unlock()
+		close(done)
+	}()
+
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-ctx.Done():
+			return
+		}
+	}
+	if ctx.Err() != nil || e.IsDownloading() || e.cache == nil || !e.cache.Enabled() {
+		return
+	}
+
+	stream, err := resolve(ctx)
+	if err != nil || ctx.Err() != nil || stream.IsTrial || strings.TrimSpace(stream.URL) == "" {
+		return
+	}
+
+	cacheQuality := strings.TrimSpace(stream.ActualQuality)
+	if cacheQuality == "" {
+		cacheQuality = quality
+	}
+	e.cache.RememberTier(trackID, quality, cacheQuality)
+	if _, ok := e.cache.Lookup(trackID, cacheQuality); ok {
+		return
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, stream.URL, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+	resp, err := e.httpClient.Do(req)
+	if err != nil {
+		return
+	}
+	if resp.StatusCode >= 400 {
+		_ = resp.Body.Close()
+		return
+	}
+
+	tmpFile, cacheDir, stem, err := e.cache.PrepareTemp(trackID, cacheQuality)
+	if err != nil {
+		_ = resp.Body.Close()
+		return
+	}
+	if stem == "" || cacheDir == "" {
+		tmpName := tmpFile.Name()
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpName)
+		_ = resp.Body.Close()
+		return
+	}
+
+	pf := newProgressiveFileFromFile(tmpFile, resp.ContentLength)
+	pf.fallbackDurationMs = fallbackDurationMs
+	pf.onAbort = e.cache.ReleaseActive
+
+	consumeDone := make(chan struct{})
+	go func() {
+		defer close(consumeDone)
+		defer resp.Body.Close()
+		pf.consumeWithCancel(ctx, cancel, resp.Body)
+	}()
+
+	if err := pf.waitForBytes(ctx, 4096); err != nil {
+		cancel()
+		_ = pf.Close()
+		<-consumeDone
+		return
+	}
+
+	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
+	pf.mu.Lock()
+	pf.formatKind = formatKind
+	pf.cacheDir = cacheDir
+	pf.cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
+	pf.onCommit = e.cache.CommitTemp
+	pf.mu.Unlock()
+
+	<-consumeDone
+
+	if pf.isEOF() && pf.streamErr() == nil && ctx.Err() == nil && fallbackDurationMs >= 60_000 {
+		pf.mu.Lock()
+		written := pf.written
+		pf.mu.Unlock()
+		if written > 4096 {
+			dec, fmtInfo, decErr := decodeAudioReader(formatKind, &boundedPFReader{pf: pf, size: written})
+			if decErr != nil {
+				pf.disableCommit()
+			} else {
+				if fmtInfo.SampleRate > 0 && dec.Len() > 0 {
+					knownDurMs := fmtInfo.SampleRate.D(dec.Len()).Milliseconds()
+					if knownDurMs < fallbackDurationMs-15_000 {
+						pf.disableCommit()
+					}
+				}
+				_ = dec.Close()
+			}
+		}
+	}
+	_ = pf.Close()
 }

@@ -10,7 +10,6 @@ import (
 	"unicode"
 
 	"gioui.org/app"
-	"gioui.org/f32"
 	"gioui.org/font"
 	"gioui.org/io/event"
 	"gioui.org/io/pointer"
@@ -144,6 +143,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 	if pxPerDp <= 0 {
 		pxPerDp = 1
 	}
+	imgScale := float32(1.0) / pxPerDp
 	winWidthDp := float32(gtx.Constraints.Max.X) / pxPerDp
 	padX := unit.Dp(32)
 	padY := unit.Dp(18)
@@ -163,7 +163,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 				return layout.Dimensions{Size: sz}
 			case "gradient":
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill}.Layout(gtx)
+				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
 				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
 				return dims
 			case "dynamic":
@@ -174,38 +174,43 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 					if v.snap.Playing {
 						gtx.Execute(op.InvalidateCmd{})
 					}
+					w1, h1 := evenPx(float64(sz.X)*1.48), evenPx(float64(sz.Y)*1.48)
 					dx1 := int(math.Round(float64(sz.X) * (-0.20 + 0.07*math.Sin(elapsed*0.26))))
 					dy1 := int(math.Round(float64(sz.Y) * (-0.20 + 0.07*math.Cos(elapsed*0.21))))
 					o1 := op.Offset(image.Pt(dx1, dy1)).Push(gtx.Ops)
-					s1 := op.Affine(f32.AffineId().Scale(f32.Point{}, f32.Pt(1.48, 1.48))).Push(gtx.Ops)
-					widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
-					s1.Pop()
+					c1 := gtx
+					c1.Constraints = layout.Exact(image.Pt(w1, h1))
+					widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(c1)
 					o1.Pop()
 
+					softSrc := hero.BgBlurSoftOp
+					if softSrc.Size() == (image.Point{}) {
+						softSrc = hero.BgBlurOp
+					}
+					w2, h2 := evenPx(float64(sz.X)*1.38), evenPx(float64(sz.Y)*1.38)
 					dx2 := int(math.Round(float64(sz.X) * (-0.16 + 0.08*math.Cos(elapsed*0.19))))
 					dy2 := int(math.Round(float64(sz.Y) * (-0.18 + 0.06*math.Sin(elapsed*0.29))))
 					o2 := op.Offset(image.Pt(dx2, dy2)).Push(gtx.Ops)
-					s2 := op.Affine(f32.AffineId().Scale(f32.Point{}, f32.Pt(1.38, 1.38))).Push(gtx.Ops)
-					paint.ColorOp{Color: color.NRGBA{R: 255, G: 255, B: 255, A: 110}}.Add(gtx.Ops)
-					widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
-					s2.Pop()
+					c2 := gtx
+					c2.Constraints = layout.Exact(image.Pt(w2, h2))
+					widget.Image{Src: softSrc, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(c2)
 					o2.Pop()
 
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 72}, clip.Rect{Max: sz}.Op())
 					return layout.Dimensions{Size: sz}
 				}
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill}.Layout(gtx)
+				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
 				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
 				return dims
 			default: // "blur"
 				if hero.HasBlur {
-					dims := widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
+					dims := widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(gtx)
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 76}, clip.Rect{Max: sz}.Op())
 					return dims
 				}
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill}.Layout(gtx)
+				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
 				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
 				return dims
 			}
@@ -1576,4 +1581,12 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func evenPx(v float64) int {
+	n := int(math.Round(v))
+	if n < 2 {
+		return 2
+	}
+	return (n + 1) &^ 1
 }

@@ -1521,6 +1521,25 @@ func (d *drawOps) boundsForTransformedRect(r f32.Rectangle, tr f32.Affine2D) (au
 		bnd = r
 		return
 	}
+	if sx, hx, _, hy, sy, _ := tr.Elems(); hx == 0 && hy == 0 && sx > 0 && sy > 0 {
+		minPt := tr.Transform(r.Min)
+		maxPt := tr.Transform(r.Max)
+		rx0 := float32(math.Round(float64(minPt.X)))
+		ry0 := float32(math.Round(float64(minPt.Y)))
+		rx1 := float32(math.Round(float64(maxPt.X)))
+		ry1 := float32(math.Round(float64(maxPt.Y)))
+		const eps = 1e-2
+		if math.Abs(float64(minPt.X-rx0)) <= eps &&
+			math.Abs(float64(minPt.Y-ry0)) <= eps &&
+			math.Abs(float64(maxPt.X-rx1)) <= eps &&
+			math.Abs(float64(maxPt.Y-ry1)) <= eps {
+			bnd = f32.Rectangle{
+				Min: f32.Pt(rx0, ry0),
+				Max: f32.Pt(rx1, ry1),
+			}
+			return nil, bnd, ptr
+		}
+	}
 
 	// transform all corners, find new bounds
 	corners := [4]f32.Point{

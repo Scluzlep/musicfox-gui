@@ -686,3 +686,241 @@ func TestPlayTrackWithGenTruncatedMP3NotCached(t *testing.T) {
 		t.Fatalf("expected truncated MP3 not to be cached, got %+v", st)
 	}
 }
+
+type blockingPCMTestStreamer struct {
+	mu       sync.Mutex
+	pos      int
+	len      int
+	pauseAt  int
+	resumeCh chan struct{}
+	stopCh   chan struct{}
+}
+
+func (s *blockingPCMTestStreamer) Stream(samples [][2]float64) (int, bool) {
+	s.mu.Lock()
+	pos := s.pos
+	s.mu.Unlock()
+	if pos >= s.pauseAt && s.pauseAt > 0 {
+		select {
+		case <-s.resumeCh:
+		case <-s.stopCh:
+			return 0, false
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pos >= s.len {
+		return 0, false
+	}
+	n := len(samples)
+	if s.pos+n > s.len {
+		n = s.len - s.pos
+	}
+	for i := 0; i < n; i++ {
+		samples[i] = [2]float64{0.25, -0.25}
+	}
+	s.pos += n
+	return n, true
+}
+func (s *blockingPCMTestStreamer) Err() error { return nil }
+func (s *blockingPCMTestStreamer) Len() int   { return s.len }
+func (s *blockingPCMTestStreamer) Position() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pos
+}
+func (s *blockingPCMTestStreamer) Seek(p int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p < 0 || p > s.len {
+		return errors.New("out of bounds")
+	}
+	s.pos = p
+	return nil
+}
+func (s *blockingPCMTestStreamer) Close() error { return nil }
+
+func TestAsyncPCMBufferRingReadAheadSpeakerSyncAndUnderrun(t *testing.T) {
+	var endedCalled atomic.Int32
+	eng := NewEngine(1.0, func() { endedCalled.Add(1) })
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	st := &blockingPCMTestStreamer{
+		len:      44100 * 3,
+		pauseAt:  44100, // pause upstream after 1s is decoded ahead
+		resumeCh: make(chan struct{}),
+		stopCh:   make(chan struct{}),
+	}
+	defer close(st.stopCh)
+
+	fmt44 := beep.Format{SampleRate: 44100, NumChannels: 2, Precision: 2}
+	gen := eng.PreparePlay(3000)
+	if err := eng.startDecodedWithMeta(nil, gen, nil, nil, "", st, fmt44, 1.0, 3000); err != nil {
+		t.Fatalf("startDecodedWithMeta failed: %v", err)
+	}
+
+	// Wait until async fillLoop decodes 1.0s ahead without speaker draining yet.
+	deadline := time.Now().Add(2 * time.Second)
+	for st.Position() < 44100 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if st.Position() < 44100 {
+		t.Fatalf("expected fillLoop read-ahead >= 44100 frames, got %d", st.Position())
+	}
+
+	// PositionMs must still report ~0ms (synced to speaker output, not read-ahead cursor).
+	posMs, _, playing := eng.PositionMs()
+	if !playing || posMs != 0 {
+		t.Fatalf("before drain: PositionMs=(%d, playing=%v), want (0, true)", posMs, playing)
+	}
+
+	// Drain 100ms (4410 frames) -> PositionMs advances to 100ms.
+	n, ok := sink.drainFrames(4410)
+	if !ok || n != 4410 {
+		t.Fatalf("drainFrames(4410) = (%d, %v)", n, ok)
+	}
+	posMs, _, _ = eng.PositionMs()
+	if posMs < 95 || posMs > 105 {
+		t.Fatalf("after 100ms drain: posMs = %d, want ~100", posMs)
+	}
+
+	// Drain rest of buffered 1s + hit upstream stall -> underrun returns silence (ok=true) and does NOT end playback.
+	sink.drainFrames(44100 - 4410)
+	n, ok = sink.drainFrames(512)
+	if !ok || n != 512 {
+		t.Fatalf("underrun drainFrames = (%d, %v), want (512, true)", n, ok)
+	}
+	if endedCalled.Load() != 0 || !eng.IsPlaying() {
+		t.Fatalf("underrun must not finish track prematurely: ended=%d playing=%v", endedCalled.Load(), eng.IsPlaying())
+	}
+
+	// Unblock upstream -> fillLoop completes remaining 2s and draining reaches natural EOF triggering onEnded once.
+	close(st.resumeCh)
+	deadline = time.Now().Add(2 * time.Second)
+	for endedCalled.Load() == 0 && time.Now().Before(deadline) {
+		sink.drainFrames(4096)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if endedCalled.Load() != 1 {
+		t.Fatalf("expected onEnded to fire once after full drain, got %d", endedCalled.Load())
+	}
+}
+
+func TestEnginePrefetchTrackAndDownloadComplete(t *testing.T) {
+	wavFull := buildTestWAV(44100, 44100*2)
+	slowStarted := make(chan struct{})
+	slowCanceled := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow.wav" {
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavFull[:4096])
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			close(slowStarted)
+			<-r.Context().Done()
+			close(slowCanceled)
+			return
+		}
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write(wavFull)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(0.5, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Trigger prefetch of Track 5002 ("jymaster" -> ActualQuality "exhigh") on Track 5001 download completion.
+	prefetchCalled := make(chan struct{}, 1)
+	eng.SetOnDownloadComplete(func() {
+		eng.PrefetchTrack(5002, "jymaster", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+			return protocol.ResolvedStream{
+				URL:           srv.URL + "/t2.wav",
+				Ext:           "wav",
+				ActualQuality: "exhigh",
+			}, nil
+		})
+		select {
+		case prefetchCalled <- struct{}{}:
+		default:
+		}
+	})
+
+	gen1 := eng.PreparePlay(2000)
+	if err := eng.PlayTrackWithGen(gen1, 5001, "exhigh", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/t1.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(5001) failed: %v", err)
+	}
+
+	select {
+	case <-prefetchCalled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for SetOnDownloadComplete to trigger prefetch")
+	}
+
+	// Wait for prefetched Track 5002 to commit under ActualQuality ("exhigh") and tier fallback map.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.Lookup(5002, "exhigh"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if _, ok := eng.cache.Lookup(5002, "exhigh"); !ok {
+		t.Fatal("expected Track 5002 to be cached via background prefetch")
+	}
+	if _, ok := eng.cache.Lookup(5002, "jymaster"); ok {
+		t.Fatal("exact Lookup for downgraded tier must still return false")
+	}
+	if _, ok := eng.cache.LookupResolved(5002, "jymaster"); !ok {
+		t.Fatal("expected LookupResolved(5002, jymaster) to hit prefetched cache")
+	}
+
+	// Switching to Track 5002 with quality "jymaster" must hit cache with 0 resolve() calls.
+	eng.SetOnDownloadComplete(nil)
+	var t2ResolveCalls atomic.Int32
+	gen2 := eng.PreparePlay(2000)
+	if err := eng.PlayTrackWithGen(gen2, 5002, "jymaster", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		t2ResolveCalls.Add(1)
+		return protocol.ResolvedStream{URL: srv.URL + "/t2.wav", Ext: "wav", ActualQuality: "exhigh"}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(5002) failed: %v", err)
+	}
+	if t2ResolveCalls.Load() != 0 {
+		t.Fatalf("expected 0 API resolve calls for prefetched downgraded track, got %d", t2ResolveCalls.Load())
+	}
+
+	// Stopping foreground track and starting a slow prefetch must cancel immediately on PreparePlay.
+	eng.Stop()
+	eng.PrefetchTrack(5003, "lossless", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{URL: srv.URL + "/slow.wav", Ext: "wav", ActualQuality: "lossless"}, nil
+	})
+	select {
+	case <-slowStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for slow prefetch request to start")
+	}
+	_ = eng.PreparePlay(2000)
+	select {
+	case <-slowCanceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected PreparePlay to cancel active slow prefetch immediately")
+	}
+}

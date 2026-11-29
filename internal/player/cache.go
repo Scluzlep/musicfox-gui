@@ -12,6 +12,16 @@ import (
 
 var cachedAudioExts = []string{".flac", ".mp3", ".ogg", ".wav"}
 
+const (
+	resolvedTierTTL        = 30 * time.Minute
+	maxResolvedTierEntries = 4096
+)
+
+type resolvedTierEntry struct {
+	actual string
+	at     time.Time
+}
+
 // CacheStats describes the configured audio disk cache directory and usage.
 type CacheStats struct {
 	Dir       string
@@ -22,22 +32,24 @@ type CacheStats struct {
 
 // AudioCache manages persistent per-track audio files with LRU size eviction.
 type AudioCache struct {
-	mu        sync.Mutex
-	dir       string
-	maxMB     int64
-	usedBytes int64
-	fileCount int
-	activeSet map[string]int
-	onChanged func()
+	mu            sync.Mutex
+	dir           string
+	maxMB         int64
+	usedBytes     int64
+	fileCount     int
+	activeSet     map[string]int
+	resolvedTiers map[string]resolvedTierEntry
+	onChanged     func()
 }
 
 // NewAudioCache constructs an AudioCache and performs an initial directory scan.
 func NewAudioCache(dir string, maxMB int64, onChanged func()) *AudioCache {
 	c := &AudioCache{
-		dir:       cleanCacheDir(dir),
-		maxMB:     maxMB,
-		activeSet: make(map[string]int),
-		onChanged: onChanged,
+		dir:           cleanCacheDir(dir),
+		maxMB:         maxMB,
+		activeSet:     make(map[string]int),
+		resolvedTiers: make(map[string]resolvedTierEntry),
+		onChanged:     onChanged,
 	}
 	if c.maxMB < -1 {
 		c.maxMB = 2048
@@ -106,6 +118,9 @@ func (c *AudioCache) Configure(dir string, maxMB int64) error {
 	}
 
 	c.mu.Lock()
+	if c.dir != cleanDir || maxMB == 0 {
+		clear(c.resolvedTiers)
+	}
 	c.dir = cleanDir
 	c.maxMB = maxMB
 	c.scanAndEnforceLocked(true)
@@ -116,6 +131,14 @@ func (c *AudioCache) Configure(dir string, maxMB int64) error {
 		cb()
 	}
 	return nil
+}
+
+// Enabled reports whether persistent disk caching is active.
+func (c *AudioCache) Enabled() bool {
+	c.mu.Lock()
+	enabled := c.dir != "" && c.maxMB != 0
+	c.mu.Unlock()
+	return enabled
 }
 
 // Stats returns a snapshot of the cache directory, configured limit, and current usage.
@@ -161,6 +184,52 @@ func (c *AudioCache) Lookup(trackID int64, quality string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// RememberTier records that requestedQuality resolved to actualQuality for trackID so
+// subsequent lookups can skip redundant API resolution when NetEase falls back tiers.
+func (c *AudioCache) RememberTier(trackID int64, requestedQuality, actualQuality string) {
+	if trackID <= 0 || strings.TrimSpace(requestedQuality) == "" || strings.TrimSpace(actualQuality) == "" {
+		return
+	}
+	req := sanitizeQuality(requestedQuality)
+	act := sanitizeQuality(actualQuality)
+	if req == act {
+		return
+	}
+	key := fmt.Sprintf("%d|%s", trackID, req)
+	c.mu.Lock()
+	if c.resolvedTiers == nil {
+		c.resolvedTiers = make(map[string]resolvedTierEntry)
+	}
+	if len(c.resolvedTiers) >= maxResolvedTierEntries {
+		clear(c.resolvedTiers)
+	}
+	c.resolvedTiers[key] = resolvedTierEntry{actual: act, at: time.Now()}
+	c.mu.Unlock()
+}
+
+// LookupResolved looks up cached audio via a previously remembered fallback tier mapping.
+// Unlike Lookup, LookupResolved checks whether requestedQuality was previously downgraded.
+func (c *AudioCache) LookupResolved(trackID int64, requestedQuality string) (string, bool) {
+	if trackID <= 0 || strings.TrimSpace(requestedQuality) == "" {
+		return "", false
+	}
+	key := fmt.Sprintf("%d|%s", trackID, sanitizeQuality(requestedQuality))
+	c.mu.Lock()
+	entry, ok := c.resolvedTiers[key]
+	if !ok {
+		c.mu.Unlock()
+		return "", false
+	}
+	if time.Since(entry.at) > resolvedTierTTL {
+		delete(c.resolvedTiers, key)
+		c.mu.Unlock()
+		return "", false
+	}
+	act := entry.actual
+	c.mu.Unlock()
+	return c.Lookup(trackID, act)
 }
 
 // PrepareTemp creates an in-progress temp file in the cache dir when caching is active,
@@ -274,6 +343,7 @@ func (c *AudioCache) CommitTemp(tmpPath, targetDir, targetPath string) {
 // Clear removes all managed audio cache files in the cache directory except currently open handles.
 func (c *AudioCache) Clear() error {
 	c.mu.Lock()
+	clear(c.resolvedTiers)
 	dir := c.dir
 	if dir == "" {
 		c.usedBytes = 0
@@ -321,9 +391,26 @@ func (c *AudioCache) Invalidate(path string) {
 	}
 	clean := filepath.Clean(path)
 	key := normalizeActiveKey(clean)
+	base := filepath.Base(clean)
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	var matchPrefix, matchQual string
+	if strings.HasPrefix(stem, "mf_") {
+		rest := strings.TrimPrefix(stem, "mf_")
+		if sep := strings.IndexByte(rest, '_'); sep > 0 {
+			matchPrefix = rest[:sep] + "|"
+			matchQual = rest[sep+1:]
+		}
+	}
 	c.mu.Lock()
 	if c.activeSet[key] == 0 {
 		_ = os.Remove(clean)
+	}
+	if matchPrefix != "" {
+		for k, v := range c.resolvedTiers {
+			if strings.HasPrefix(k, matchPrefix) && v.actual == matchQual {
+				delete(c.resolvedTiers, k)
+			}
+		}
 	}
 	c.scanAndEnforceLocked(false)
 	cb := c.onChanged

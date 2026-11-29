@@ -410,6 +410,32 @@ func (q *playbackQueue) Clear() {
 	q.activeIdx = -1
 }
 
+// PeekNext returns the next track in playback order without advancing activeIdx.
+func (q *playbackQueue) PeekNext(mode string) (protocol.Track, bool) {
+	act := q.Active(mode)
+	n := len(act)
+	cur := q.activeIdx
+	if n == 0 || cur < 0 || cur >= n || mode == "single" {
+		return protocol.Track{}, false
+	}
+	var next int
+	if mode == "list" {
+		if cur+1 >= n {
+			return protocol.Track{}, false
+		}
+		next = cur + 1
+	} else {
+		if n <= 1 {
+			return protocol.Track{}, false
+		}
+		next = (cur + 1) % n
+	}
+	if act[next].ID <= 0 || act[next].ID == act[cur].ID {
+		return protocol.Track{}, false
+	}
+	return act[next], true
+}
+
 // UpdateLikes updates Liked flags across both original and shuffled slices.
 func (q *playbackQueue) UpdateLikes(isLiked func(int64) bool) {
 	for i := range q.orig {
