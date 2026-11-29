@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -65,8 +66,18 @@ func TestNormalizeLyricConfig(t *testing.T) {
 }
 
 func TestNormalizeCacheConfig(t *testing.T) {
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpWD := t.TempDir()
+	if err := os.Chdir(tmpWD); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
 	cfg := DefaultConfig()
-	if cfg.CacheDir == "" || cfg.CacheMaxMB != 2048 {
+	if cfg.CacheDir == "" || cfg.CacheMaxMB != 2048 || !filepath.IsAbs(cfg.CacheDir) {
 		t.Fatalf("DefaultConfig cache mismatch: dir=%q max=%d", cfg.CacheDir, cfg.CacheMaxMB)
 	}
 
@@ -78,26 +89,166 @@ func TestNormalizeCacheConfig(t *testing.T) {
 	}
 	NormalizeCacheConfig(&legacyCfg)
 	NormalizeLyricConfig(&legacyCfg.Lyric)
-	if legacyCfg.CacheMaxMB != 2048 || legacyCfg.CacheDir == "" {
+	if legacyCfg.CacheMaxMB != 2048 || legacyCfg.CacheDir == "" || !filepath.IsAbs(legacyCfg.CacheDir) {
 		t.Fatalf("legacy config lost default cache settings: %+v", legacyCfg)
 	}
 
 	// Zero (disabled) and -1 (unlimited) must be preserved, while <-1 resets.
 	cZero := Config{CacheDir: "  D:\\MusicCache\\sub\\.. ", CacheMaxMB: 0}
 	NormalizeCacheConfig(&cZero)
-	if cZero.CacheMaxMB != 0 || cZero.CacheDir != filepath.Clean(`D:\MusicCache`) {
+	if cZero.CacheMaxMB != 0 || cZero.CacheDir != filepath.Clean(`D:\MusicCache`) || !filepath.IsAbs(cZero.CacheDir) {
 		t.Fatalf("zero/clean mismatch: %+v", cZero)
 	}
 
 	cUnlim := Config{CacheDir: "", CacheMaxMB: -1}
 	NormalizeCacheConfig(&cUnlim)
-	if cUnlim.CacheMaxMB != -1 || cUnlim.CacheDir != DefaultCacheDir() {
+	if cUnlim.CacheMaxMB != -1 || cUnlim.CacheDir != DefaultCacheDir() || !filepath.IsAbs(cUnlim.CacheDir) {
 		t.Fatalf("unlimited/default dir mismatch: %+v", cUnlim)
+	}
+
+	for _, rel := range []string{".", "./", "./cache", `.\cache`} {
+		cRel := Config{CacheDir: rel}
+		NormalizeCacheConfig(&cRel)
+		if !filepath.IsAbs(cRel.CacheDir) {
+			t.Fatalf("NormalizeCacheConfig(%q) returned non-absolute path %q", rel, cRel.CacheDir)
+		}
+		if rel == "./cache" && !samePath(cRel.CacheDir, filepath.Join(tmpWD, "cache")) {
+			t.Fatalf("NormalizeCacheConfig(%q) = %q, want %q", rel, cRel.CacheDir, filepath.Join(tmpWD, "cache"))
+		}
 	}
 
 	cBad := Config{CacheMaxMB: -99}
 	NormalizeCacheConfig(&cBad)
 	if cBad.CacheMaxMB != 2048 {
 		t.Fatalf("negative clamp mismatch: %d", cBad.CacheMaxMB)
+	}
+}
+
+func TestExeDirPortableAndMigration(t *testing.T) {
+	exeDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_EXE_DIR", exeDir)
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	if got := ExeDir(); got != filepath.Clean(exeDir) || !filepath.IsAbs(got) {
+		t.Fatalf("ExeDir() = %q, want %q", got, exeDir)
+	}
+	if IsPortableMode() {
+		t.Fatalf("expected IsPortableMode() false before marker creation")
+	}
+	wantCache := filepath.Join(exeDir, "cache")
+	if got := DefaultCacheDir(); got != wantCache || !filepath.IsAbs(got) {
+		t.Fatalf("DefaultCacheDir() = %q, want %q", got, wantCache)
+	}
+
+	// Legacy JSON omitting v1.1.1 fields should keep defaults and migrate legacy AppData cache path.
+	legacyDir := legacyDefaultCacheDir()
+	if legacyDir == "" {
+		t.Skip("UserCacheDir empty on this host")
+	}
+	raw := map[string]any{
+		"quality":   "lossless",
+		"cache_dir": legacyDir,
+	}
+	b, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dataDir, "config.json")
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded := LoadConfig()
+	if !samePath(loaded.CacheDir, wantCache) {
+		t.Fatalf("legacy cache migration failed: got %q want %q", loaded.CacheDir, wantCache)
+	}
+	if !loaded.Lyric.OutlineEnabled || loaded.Lyric.OutlineWidth != 2 {
+		t.Fatalf("legacy outline defaults failed: %+v", loaded.Lyric)
+	}
+	if !loaded.ShowClock || loaded.AudioDeviceID != "default" || loaded.AudioEnhancements {
+		t.Fatalf("legacy v1.1.1 defaults failed: showClock=%v dev=%q enh=%v", loaded.ShowClock, loaded.AudioDeviceID, loaded.AudioEnhancements)
+	}
+
+	// Confirm migration persisted back to disk.
+	rawAfter, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var diskCfg Config
+	if err := json.Unmarshal(rawAfter, &diskCfg); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(diskCfg.CacheDir, wantCache) {
+		t.Fatalf("migrated CacheDir not saved to disk: %q", diskCfg.CacheDir)
+	}
+
+	// Custom user cache path must remain untouched.
+	customDir := `D:\MusicCache`
+	rawCustom, _ := json.Marshal(map[string]any{"cache_dir": customDir})
+	if err := os.WriteFile(cfgPath, rawCustom, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	customLoaded := LoadConfig()
+	if customLoaded.CacheDir != filepath.Clean(customDir) {
+		t.Fatalf("custom CacheDir overwritten: got %q want %q", customLoaded.CacheDir, customDir)
+	}
+
+	// Portable mode switches DataDir to <ExeDir>\data when MUSICFOX_DATA_DIR is unset.
+	t.Setenv("MUSICFOX_DATA_DIR", "")
+	if err := os.WriteFile(filepath.Join(exeDir, "portable.mode"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !IsPortableMode() {
+		t.Fatalf("expected IsPortableMode() true")
+	}
+	gotPortableData, err := DataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(gotPortableData) {
+		t.Fatalf("portable DataDir() is not absolute: %q", gotPortableData)
+	}
+	wantPortableData := filepath.Join(exeDir, "data")
+	if !samePath(gotPortableData, wantPortableData) {
+		t.Fatalf("portable DataDir() = %q, want %q", gotPortableData, wantPortableData)
+	}
+
+	// Relative env overrides must still yield canonical absolute paths.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	relRoot := t.TempDir()
+	if err := os.Chdir(relRoot); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	t.Setenv("MUSICFOX_EXE_DIR", "./rel-exe")
+	t.Setenv("MUSICFOX_DATA_DIR", "./rel-data")
+	gotRelExe := ExeDir()
+	gotRelCache := DefaultCacheDir()
+	gotRelData, err := DataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for label, p := range map[string]string{
+		"ExeDir":          gotRelExe,
+		"DefaultCacheDir": gotRelCache,
+		"DataDir":         gotRelData,
+	} {
+		if !filepath.IsAbs(p) {
+			t.Fatalf("%s(%q) is not absolute", label, p)
+		}
+	}
+	if !samePath(gotRelExe, filepath.Join(relRoot, "rel-exe")) {
+		t.Fatalf("relative ExeDir() = %q, want %q", gotRelExe, filepath.Join(relRoot, "rel-exe"))
+	}
+	if !samePath(gotRelCache, filepath.Join(relRoot, "rel-exe", "cache")) {
+		t.Fatalf("relative DefaultCacheDir() = %q, want %q", gotRelCache, filepath.Join(relRoot, "rel-exe", "cache"))
+	}
+	if !samePath(gotRelData, filepath.Join(relRoot, "rel-data")) {
+		t.Fatalf("relative DataDir() = %q, want %q", gotRelData, filepath.Join(relRoot, "rel-data"))
 	}
 }

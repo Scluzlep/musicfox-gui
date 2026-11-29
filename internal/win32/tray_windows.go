@@ -62,21 +62,21 @@ type guid struct {
 }
 
 type notifyIconDataW struct {
-	Size            uint32
-	HWnd            uintptr
-	UID             uint32
-	UFlags          uint32
-	UCallbackMsg    uint32
-	HIcon           uintptr
-	SzTip           [128]uint16
-	DwState         uint32
-	DwStateMask     uint32
-	SzInfo          [256]uint16
-	UVersion        uint32
-	SzInfoTitle     [64]uint16
-	DwInfoFlags     uint32
-	GuidItem        guid
-	HBalloonIcon    uintptr
+	Size         uint32
+	HWnd         uintptr
+	UID          uint32
+	UFlags       uint32
+	UCallbackMsg uint32
+	HIcon        uintptr
+	SzTip        [128]uint16
+	DwState      uint32
+	DwStateMask  uint32
+	SzInfo       [256]uint16
+	UVersion     uint32
+	SzInfoTitle  [64]uint16
+	DwInfoFlags  uint32
+	GuidItem     guid
+	HBalloonIcon uintptr
 }
 
 type iconInfo struct {

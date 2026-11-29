@@ -52,8 +52,11 @@ type window struct {
 	borderSize image.Point
 	config     Config
 	// frameDims stores the last seen window frame width and height.
-	frameDims image.Point
-	loop      *eventLoop
+	frameDims      image.Point
+	savedRect      windows.Rect
+	savedMax       bool
+	suppressUpdate bool
+	loop           *eventLoop
 }
 
 const _WM_WAKEUP = windows.WM_USER + iota
@@ -220,6 +223,9 @@ func (w *window) init() error {
 // It reads the window style and size/position and updates w.config.
 // If anything has changed it emits a ConfigEvent to notify the application.
 func (w *window) update() {
+	if w.suppressUpdate {
+		return
+	}
 	p := windows.GetWindowPlacement(w.hwnd)
 	if !p.IsMinimized() {
 		r := windows.GetWindowRect(w.hwnd)
@@ -240,10 +246,12 @@ func (w *window) update() {
 	)
 	style := windows.GetWindowLong(w.hwnd, windows.GWL_STYLE)
 	switch {
-	case p.IsMaximized() && style&windows.WS_OVERLAPPEDWINDOW != 0:
-		w.config.Mode = Maximized
-	case p.IsMaximized():
+	case p.IsMinimized():
+		w.config.Mode = Minimized
+	case style&windows.WS_OVERLAPPEDWINDOW == 0:
 		w.config.Mode = Fullscreen
+	case p.IsMaximized():
+		w.config.Mode = Maximized
 	default:
 		w.config.Mode = Windowed
 	}
@@ -380,7 +388,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			break
 		}
 		// No client areas; we draw decorations ourselves.
-		if wParam != 1 {
+		if wParam != 1 || w.config.Mode == Fullscreen {
 			return 0
 		}
 		// lParam contains an NCCALCSIZE_PARAMS for us to adjust.
@@ -856,18 +864,45 @@ func (w *window) processDataEvent(content string) {
 	})
 }
 
+func (w *window) captureFullscreenRestore(place windows.WindowPlacement) {
+	w.savedMax = place.IsMaximized()
+	if !w.savedMax && !place.IsMinimized() {
+		w.savedRect = windows.GetWindowRect(w.hwnd)
+		return
+	}
+	w.savedRect = place.Rect()
+	if mi, ok := windows.GetMonitorInfo(w.savedRect, windows.MONITOR_DEFAULTTOPRIMARY); ok {
+		dx := mi.WorkArea.Left - mi.Monitor.Left
+		dy := mi.WorkArea.Top - mi.Monitor.Top
+		w.savedRect.Left += dx
+		w.savedRect.Right += dx
+		w.savedRect.Top += dy
+		w.savedRect.Bottom += dy
+	}
+}
+
+func (w *window) clearFullscreenRestore() {
+	w.savedRect = windows.Rect{}
+	w.savedMax = false
+}
+
 func (w *window) Configure(options []Option) {
 	dpi := windows.GetWindowDPI(w.hwnd)
 	metric := configForDPI(dpi)
 	cnf := w.config
 	cnf.apply(metric, options)
+	prevMode := w.config.Mode
+	prevSize := w.config.Size
 	w.config.Title = cnf.Title
 	w.config.Decorated = cnf.Decorated
 	w.config.MinSize = cnf.MinSize
 	w.config.MaxSize = cnf.MaxSize
+	// Update Mode before SetWindowPos so synchronous WM_NCCALCSIZE observes it.
+	w.config.Mode = cnf.Mode
 	windows.SetWindowText(w.hwnd, cnf.Title)
 
-	style := windows.GetWindowLong(w.hwnd, windows.GWL_STYLE)
+	oldStyle := windows.GetWindowLong(w.hwnd, windows.GWL_STYLE)
+	style := oldStyle
 	var showMode int32
 	var x, y, width, height int32
 	swpStyle := uintptr(windows.SWP_FRAMECHANGED)
@@ -881,46 +916,103 @@ func (w *window) Configure(options []Option) {
 	}
 	w.config.TopMost = cnf.TopMost
 	winStyle := uintptr(windows.WS_OVERLAPPEDWINDOW)
+	wasFullscreen := prevMode == Fullscreen || oldStyle&winStyle == 0
 	style &^= winStyle
+	var restoreNormalBeforeSWP bool
+	useSavedRect := false
 	switch cnf.Mode {
 	case Minimized:
 		style |= winStyle
 		swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		showMode = windows.SW_SHOWMINIMIZED
+		if wasFullscreen {
+			w.clearFullscreenRestore()
+		}
 
 	case Maximized:
 		style |= winStyle
 		swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		showMode = windows.SW_SHOWMAXIMIZED
+		if wasFullscreen {
+			w.clearFullscreenRestore()
+		}
 
 	case Windowed:
 		style |= winStyle
 		showMode = windows.SW_SHOWNORMAL
-		// Get target for client area size.
-		width = int32(cnf.Size.X)
-		height = int32(cnf.Size.Y)
-		// Get the current window size and position.
-		wr := windows.GetWindowRect(w.hwnd)
-		x = wr.Left
-		y = wr.Top
-		if cnf.Decorated {
-			// Compute client size and position. Note that the client size is
-			// equal to the window size when we are in control of decorations.
-			r := windows.Rect{
-				Right:  width,
-				Bottom: height,
+		var saved windows.Rect
+		if wasFullscreen {
+			if w.savedRect.Right > w.savedRect.Left && w.savedRect.Bottom > w.savedRect.Top {
+				useSavedRect = true
+				saved = w.savedRect
 			}
-			windows.AdjustWindowRectEx(&r, uint32(style), 0, dwExStyle)
-			width = r.Right - r.Left
-			height = r.Bottom - r.Top
+			w.clearFullscreenRestore()
+		} else if cnf.Size != prevSize {
+			if place := windows.GetWindowPlacement(w.hwnd); place.IsMaximized() || place.IsMinimized() {
+				restoreNormalBeforeSWP = true
+			}
+		}
+		if useSavedRect && (cnf.Size == prevSize || cnf.Size.X <= 0 || cnf.Size.Y <= 0) {
+			x = saved.Left
+			y = saved.Top
+			width = saved.Right - saved.Left
+			height = saved.Bottom - saved.Top
 		} else {
+			if useSavedRect {
+				x = saved.Left
+				y = saved.Top
+			}
+			width = int32(cnf.Size.X)
+			height = int32(cnf.Size.Y)
+			if cnf.Decorated {
+				// Compute client size and position. Note that the client size is
+				// equal to the window size when we are in control of decorations.
+				r := windows.Rect{
+					Right:  width,
+					Bottom: height,
+				}
+				windows.AdjustWindowRectEx(&r, uint32(style), 0, dwExStyle)
+				width = r.Right - r.Left
+				height = r.Bottom - r.Top
+			}
+		}
+		if !cnf.Decorated {
 			// Enable drop shadows when we draw decorations.
-			windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{-1, -1, -1, -1})
+			windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{
+				CxLeftWidth:    -1,
+				CxRightWidth:   -1,
+				CyTopHeight:    -1,
+				CyBottomHeight: -1,
+			})
 		}
 
 	case Fullscreen:
-		swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
-		showMode = windows.SW_SHOWMAXIMIZED
+		showMode = windows.SW_SHOWNORMAL
+		swpStyle |= windows.SWP_SHOWWINDOW
+		place := windows.GetWindowPlacement(w.hwnd)
+		if !wasFullscreen {
+			w.captureFullscreenRestore(place)
+		}
+		if !wasFullscreen || place.IsMaximized() || place.IsMinimized() {
+			if place.IsMaximized() || place.IsMinimized() {
+				// Clear maximize/minimize state before SetWindowPos so DWM does not clamp to WorkArea.
+				restoreNormalBeforeSWP = true
+			}
+			refRect := w.savedRect
+			if !place.IsMinimized() {
+				refRect = windows.GetWindowRect(w.hwnd)
+			}
+			if mi, ok := windows.GetMonitorInfo(refRect, windows.MONITOR_DEFAULTTOPRIMARY); ok {
+				x = mi.Monitor.Left
+				y = mi.Monitor.Top
+				width = mi.Monitor.Right - mi.Monitor.Left
+				height = mi.Monitor.Bottom - mi.Monitor.Top
+			} else {
+				swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
+			}
+		} else {
+			swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
+		}
 	}
 
 	// Disable the maximize button if MaxSize is set.
@@ -932,10 +1024,45 @@ func (w *window) Configure(options []Option) {
 		}
 	}
 
+	if restoreNormalBeforeSWP {
+		w.suppressUpdate = true
+		windows.ShowWindow(w.hwnd, windows.SW_SHOWNORMAL)
+		w.suppressUpdate = false
+		style &^= windows.WS_MAXIMIZE | windows.WS_ICONIC
+		oldStyle = windows.GetWindowLong(w.hwnd, windows.GWL_STYLE)
+	}
+	if cnf.Mode == Windowed && !useSavedRect {
+		// Read window origin after clearing any maximized/minimized state.
+		wr := windows.GetWindowRect(w.hwnd)
+		x = wr.Left
+		y = wr.Top
+	}
+
+	if cnf.Mode == Fullscreen || wasFullscreen {
+		// Apply style change before SetWindowPos(..., SWP_FRAMECHANGED) so the frame and WM_NCCALCSIZE stay consistent.
+		w.suppressUpdate = true
+		if style != oldStyle {
+			windows.SetWindowLong(w.hwnd, windows.GWL_STYLE, style)
+		}
+		if (cnf.Mode == Maximized || cnf.Mode == Minimized) && prevMode != cnf.Mode {
+			// Defer update/ConfigEvent until ShowWindow applies the target maximized/minimized state.
+			windows.SetWindowPos(w.hwnd, hwndAfter, x, y, width, height, swpStyle)
+			w.suppressUpdate = false
+			windows.ShowWindow(w.hwnd, showMode)
+			return
+		}
+		w.suppressUpdate = false
+		windows.SetWindowPos(w.hwnd, hwndAfter, x, y, width, height, swpStyle)
+		windows.ShowWindow(w.hwnd, showMode)
+		return
+	}
+
 	// Note: these invocation all trigger the windows callback method which may process a pending system.ActionCenter
 	// action, so SetWindowPos should come first so as to not "overwrite" system.ActionCenter.
 	windows.SetWindowPos(w.hwnd, hwndAfter, x, y, width, height, swpStyle)
-	windows.SetWindowLong(w.hwnd, windows.GWL_STYLE, style)
+	if style != oldStyle {
+		windows.SetWindowLong(w.hwnd, windows.GWL_STYLE, style)
+	}
 	windows.ShowWindow(w.hwnd, showMode)
 }
 

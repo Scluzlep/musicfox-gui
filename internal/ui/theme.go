@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"gioui.org/font"
 	"gioui.org/font/gofont"
@@ -18,6 +19,7 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/text"
 	"gioui.org/widget/material"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
 )
@@ -104,55 +106,180 @@ func (s singleFontFace) Face() *fontapi.Face {
 	return fontapi.NewFace(s.ft)
 }
 
-func loadCompactWindowsFont() (font.Face, bool) {
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
+var (
+	defaultFontsOnce sync.Once
+	defaultRegFace   font.Face
+	defaultBoldFace  font.Face
+	defaultFontFiles []*os.File
+
+	customFontMu    sync.Mutex
+	customFontFiles []*os.File
+)
+
+func loadSingleFontFace(path string, faceIdx int) (font.Face, *os.File, bool) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, false
 	}
-	candidates := []string{
-		filepath.Join(winDir, "Fonts", "msyhl.ttc"),
-		filepath.Join(winDir, "Fonts", "msyh.ttc"),
-		filepath.Join(winDir, "Fonts", "simhei.ttf"),
-		filepath.Join(winDir, "Fonts", "simsun.ttc"),
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, false
 	}
-	for _, p := range candidates {
-		f, err := os.Open(p)
-		if err != nil {
-			continue
-		}
-		lds, err := ot.NewLoaders(f)
-		if err != nil || len(lds) == 0 {
-			_ = f.Close()
-			continue
-		}
-		ft, err := fontapi.NewFont(lds[0])
+	lds, err := ot.NewLoaders(f)
+	if err != nil || len(lds) == 0 {
 		_ = f.Close()
-		lds = nil
-		if err == nil && ft != nil {
-			return singleFontFace{ft: ft}, true
-		}
+		return nil, nil, false
 	}
-	return nil, false
+	idx := faceIdx
+	if idx < 0 || idx >= len(lds) {
+		idx = 0
+	}
+	ft, err := fontapi.NewFont(lds[idx])
+	lds = nil
+	if err != nil || ft == nil {
+		_ = f.Close()
+		return nil, nil, false
+	}
+	// Keep f open while singleFontFace / text.Shaper may lazily ReadAt glyph tables.
+	return singleFontFace{ft: ft}, f, true
 }
 
-func NewTheme() *material.Theme {
-	th := material.NewTheme()
-	if face, ok := loadCompactWindowsFont(); ok {
-		var coll []font.FontFace
-		for _, w := range []font.Weight{font.Normal, font.Medium, font.SemiBold, font.Bold} {
-			coll = append(coll, font.FontFace{
-				Font: font.Font{Typeface: "MusicFoxUI", Weight: w},
-				Face: face,
-			})
+func ensureDefaultFonts() (reg, bold font.Face) {
+	defaultFontsOnce.Do(func() {
+		winDir := os.Getenv("WINDIR")
+		if winDir == "" {
+			winDir = `C:\Windows`
 		}
+		regCandidates := []struct {
+			path string
+			idx  int
+		}{
+			{filepath.Join(winDir, "Fonts", "msyh.ttc"), 1},
+			{filepath.Join(winDir, "Fonts", "msyh.ttc"), 0},
+			{filepath.Join(winDir, "Fonts", "simhei.ttf"), 0},
+			{filepath.Join(winDir, "Fonts", "simsun.ttc"), 0},
+		}
+		for _, c := range regCandidates {
+			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
+				defaultRegFace = face
+				defaultFontFiles = append(defaultFontFiles, f)
+				break
+			}
+		}
+		boldCandidates := []struct {
+			path string
+			idx  int
+		}{
+			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 1},
+			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 0},
+		}
+		for _, c := range boldCandidates {
+			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
+				defaultBoldFace = face
+				defaultFontFiles = append(defaultFontFiles, f)
+				break
+			}
+		}
+		if defaultBoldFace == nil {
+			defaultBoldFace = defaultRegFace
+		}
+	})
+	return defaultRegFace, defaultBoldFace
+}
+
+func buildUIFontCollection(uiFontFamily string) ([]font.FontFace, []*os.File, bool) {
+	defReg, defBold := ensureDefaultFonts()
+	fam := strings.TrimSpace(uiFontFamily)
+	isDefault := fam == "" || strings.EqualFold(fam, "Microsoft YaHei UI")
+
+	var newCustomFiles []*os.File
+	regFace := defReg
+	boldFace := defBold
+	customLoaded := false
+
+	if !isDefault {
+		if regPath, regIdx, boldPath, boldIdx, ok := win32.ResolveFontFiles(fam); ok {
+			if face, f, loaded := loadSingleFontFace(regPath, regIdx); loaded {
+				regFace = face
+				newCustomFiles = append(newCustomFiles, f)
+				customLoaded = true
+				if boldPath != "" && (!strings.EqualFold(boldPath, regPath) || boldIdx != regIdx) {
+					if bFace, bf, bLoaded := loadSingleFontFace(boldPath, boldIdx); bLoaded {
+						boldFace = bFace
+						newCustomFiles = append(newCustomFiles, bf)
+					} else {
+						boldFace = face
+					}
+				} else {
+					boldFace = face
+				}
+			}
+		}
+	}
+
+	if regFace == nil {
+		return nil, newCustomFiles, false
+	}
+	if boldFace == nil {
+		boldFace = regFace
+	}
+
+	coll := []font.FontFace{
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Normal}, Face: regFace},
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Medium}, Face: regFace},
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.SemiBold}, Face: boldFace},
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Bold}, Face: boldFace},
+	}
+	if customLoaded && defReg != nil {
+		if defBold == nil {
+			defBold = defReg
+		}
+		coll = append(coll,
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Normal}, Face: defReg},
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Medium}, Face: defReg},
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.SemiBold}, Face: defBold},
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Bold}, Face: defBold},
+		)
+	}
+	return coll, newCustomFiles, true
+}
+
+func applyUIFontToTheme(th *material.Theme, uiFontFamily string, manualSwitch bool) {
+	if th == nil {
+		return
+	}
+	coll, newCustomFiles, ok := buildUIFontCollection(uiFontFamily)
+	var oldCustomFiles []*os.File
+
+	customFontMu.Lock()
+	if ok {
+		oldCustomFiles = customFontFiles
+		customFontFiles = newCustomFiles
 		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(coll))
 		th.Face = "MusicFoxUI"
-		runtime.GC()
-		debug.FreeOSMemory()
 	} else {
+		oldCustomFiles = customFontFiles
+		customFontFiles = nil
 		th.Shaper = text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
 		th.Face = "Go"
 	}
+	customFontMu.Unlock()
+
+	for _, f := range oldCustomFiles {
+		_ = f.Close()
+	}
+	if manualSwitch {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}
+}
+
+func UpdateThemeFont(th *material.Theme, uiFontFamily string) {
+	applyUIFontToTheme(th, uiFontFamily, true)
+}
+
+func NewTheme(uiFontFamily string) *material.Theme {
+	th := material.NewTheme()
+	applyUIFontToTheme(th, uiFontFamily, false)
 	th.TextSize = 14
 	applyThemePalette(th, lightPalette())
 	return th

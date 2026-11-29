@@ -13,7 +13,7 @@ import (
 
 func main() {
 	win32.EnableDPIAwareness()
-	win32.SetAppUserModelID("MusicFox")
+	win32.SetAppUserModelID(win32.AppUserModelID)
 
 	exe, err := os.Executable()
 	if err != nil {

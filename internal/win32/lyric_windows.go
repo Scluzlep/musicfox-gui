@@ -3,6 +3,8 @@
 package win32
 
 import (
+	"math"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -10,20 +12,20 @@ import (
 )
 
 var (
-	procUpdateLayeredWindow    = user32.NewProc("UpdateLayeredWindow")
-	procGetDC                  = user32.NewProc("GetDC")
-	procReleaseDC              = user32.NewProc("ReleaseDC")
-	procCreateCompatibleDC     = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC               = gdi32.NewProc("DeleteDC")
-	procCreateDIBSection       = gdi32.NewProc("CreateDIBSection")
-	procSelectObject           = gdi32.NewProc("SelectObject")
-	procDeleteObject           = gdi32.NewProc("DeleteObject")
-	procCreateFontW            = gdi32.NewProc("CreateFontW")
-	procSetBkMode              = gdi32.NewProc("SetBkMode")
-	procSetTextColor           = gdi32.NewProc("SetTextColor")
-	procGetTextExtentPoint32W  = gdi32.NewProc("GetTextExtentPoint32W")
-	procExtTextOutW            = gdi32.NewProc("ExtTextOutW")
-	procGdiFlush               = gdi32.NewProc("GdiFlush")
+	procUpdateLayeredWindow   = user32.NewProc("UpdateLayeredWindow")
+	procGetDC                 = user32.NewProc("GetDC")
+	procReleaseDC             = user32.NewProc("ReleaseDC")
+	procCreateCompatibleDC    = gdi32.NewProc("CreateCompatibleDC")
+	procDeleteDC              = gdi32.NewProc("DeleteDC")
+	procCreateDIBSection      = gdi32.NewProc("CreateDIBSection")
+	procSelectObject          = gdi32.NewProc("SelectObject")
+	procDeleteObject          = gdi32.NewProc("DeleteObject")
+	procCreateFontW           = gdi32.NewProc("CreateFontW")
+	procSetBkMode             = gdi32.NewProc("SetBkMode")
+	procSetTextColor          = gdi32.NewProc("SetTextColor")
+	procGetTextExtentPoint32W = gdi32.NewProc("GetTextExtentPoint32W")
+	procExtTextOutW           = gdi32.NewProc("ExtTextOutW")
+	procGdiFlush              = gdi32.NewProc("GdiFlush")
 )
 
 const (
@@ -33,11 +35,11 @@ const (
 	dibRGBColors       = 0
 	transparentBkMode  = 1
 	etoClipped         = 0x0004
-	fwThin            = 300
-	fwRegular         = 400
-	fwSemiBold        = 600
-	fwBold            = 700
-	defaultCharset    = 1
+	fwThin             = 300
+	fwRegular          = 400
+	fwSemiBold         = 600
+	fwBold             = 700
+	defaultCharset     = 1
 	antialiasedQuality = 4
 )
 
@@ -79,24 +81,33 @@ type rect struct {
 	Bottom int32
 }
 
+type kOffset struct {
+	dx, dy int
+	weight uint16
+}
+
 type lyricOverlay struct {
-	hwnd        uintptr
-	winX        int
-	winY        int
-	winW        int
-	winH        int
-	logicalW    int
-	fontSize    float32
-	fontFamily  string
-	fontWeight  int
-	fgHighlight [3]uint8
-	fgNormal    [3]uint8
-	fgSub       [3]uint8
-	fgOutline   [3]uint8
-	dpiScale    float32
-	doubleLine  bool
-	enabled     bool
-	visible     bool
+	hwnd           uintptr
+	winX           int
+	winY           int
+	winW           int
+	winH           int
+	logicalW       int
+	fontSize       float32
+	fontFamily     string
+	fontWeight     int
+	fgHighlight    [3]uint8
+	fgNormal       [3]uint8
+	fgSub          [3]uint8
+	fgOutline      [3]uint8
+	outlineEnabled bool
+	outlineWidth   int
+	outlineKernel  []kOffset
+	outlinePad     int
+	dpiScale       float32
+	doubleLine     bool
+	enabled        bool
+	visible        atomic.Bool
 
 	maskDC   uintptr
 	maskBmp  uintptr
@@ -133,6 +144,16 @@ type lyricOverlay struct {
 	lastStyleSeq uint64
 }
 
+func (o *lyricOverlay) isVisible() bool {
+	return o != nil && o.visible.Load()
+}
+
+func (o *lyricOverlay) setVisible(v bool) {
+	if o != nil {
+		o.visible.Store(v)
+	}
+}
+
 func newLyricOverlay(hwnd uintptr, cfg config.Config) *lyricOverlay {
 	return &lyricOverlay{
 		hwnd:     hwnd,
@@ -159,6 +180,14 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	o.fgOutline = [3]uint8{or, og, ob}
 	o.logicalW = cfg.Lyric.Width
 	o.dpiScale = WindowDPI(o.hwnd)
+	o.outlineEnabled = cfg.Lyric.OutlineEnabled
+	o.outlineWidth = cfg.Lyric.OutlineWidth
+	if o.outlineEnabled && o.outlineWidth > 0 {
+		o.outlineKernel, o.outlinePad = buildOutlineKernel(o.outlineWidth, o.dpiScale)
+	} else {
+		o.outlineKernel = nil
+		o.outlinePad = 0
+	}
 
 	monLeft, _, monRight, _ := MonitorRectForWindow(o.hwnd)
 	monW := monRight - monLeft
@@ -189,6 +218,9 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	if padBottom < 5 {
 		padBottom = 5
 	}
+	if o.outlinePad+2 > padBottom {
+		padBottom = o.outlinePad + 2
+	}
 	gap := int(2 * o.dpiScale)
 	if gap < 2 {
 		gap = 2
@@ -217,9 +249,9 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 
 	o.ensureBuffers(w, h)
 	o.styleSeq++
-	if o.hwnd != 0 && !o.enabled && o.visible {
+	if o.hwnd != 0 && !o.enabled && o.isVisible() {
 		_, _, _ = procShowWindow.Call(o.hwnd, swHide)
-		o.visible = false
+		o.setVisible(false)
 	}
 }
 
@@ -332,7 +364,7 @@ func (o *lyricOverlay) moveTo(x, y int) {
 }
 
 func (o *lyricOverlay) ensureTopmost() {
-	if !o.visible || o.hwnd == 0 {
+	if !o.isVisible() || o.hwnd == 0 {
 		return
 	}
 	_, _, _ = procSetWindowPos.Call(o.hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
@@ -340,9 +372,9 @@ func (o *lyricOverlay) ensureTopmost() {
 
 func (o *lyricOverlay) render(st OverlayState) {
 	if !o.enabled {
-		if o.visible && o.hwnd != 0 {
+		if o.isVisible() && o.hwnd != 0 {
 			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
-			o.visible = false
+			o.setVisible(false)
 		}
 		return
 	}
@@ -355,9 +387,9 @@ func (o *lyricOverlay) render(st OverlayState) {
 	if line1 == "" && line2 == "" {
 		if !st.Locked {
 			line1 = "拖动移动 · 左右边缘调宽 · 滚轮字号 · 托盘/热键锁定"
-		} else if o.visible && o.hwnd != 0 {
+		} else if o.isVisible() && o.hwnd != 0 {
 			_, _, _ = procShowWindow.Call(o.hwnd, swHide)
-			o.visible = false
+			o.setVisible(false)
 			return
 		} else {
 			return
@@ -380,7 +412,7 @@ func (o *lyricOverlay) render(st OverlayState) {
 	sweepPx := textX1 + int(float64(textW1)*st.SweepRatio)
 	// Quantize sweep to 2px steps so idle/slow lines skip redundant renders.
 	quantSweep := (sweepPx / 2) * 2
-	if o.visible &&
+	if o.isVisible() &&
 		line1 == o.lastLine1 &&
 		line2 == o.lastLine2 &&
 		quantSweep == o.lastSweepPx &&
@@ -456,7 +488,7 @@ func (o *lyricOverlay) render(st OverlayState) {
 	o.compositePremultiplied(line1End+1, quantSweep, !st.Locked)
 
 	if o.hwnd == 0 {
-		o.visible = true
+		o.setVisible(true)
 		return
 	}
 
@@ -483,9 +515,9 @@ func (o *lyricOverlay) render(st OverlayState) {
 		ulwAlpha,
 	)
 
-	if !o.visible {
+	if !o.isVisible() {
 		_, _, _ = procShowWindow.Call(o.hwnd, swShowNA)
-		o.visible = true
+		o.setVisible(true)
 	}
 }
 
@@ -588,31 +620,85 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 	if maxX < minX || maxY < minY {
 		return
 	}
-	if minX -= 3; minX < 0 {
+
+	useOutline := o.outlineEnabled && o.outlineWidth > 0 && len(o.outlineKernel) > 0
+	if !useOutline {
+		for y := minY; y <= maxY; y++ {
+			for x := minX; x <= maxX; x++ {
+				idx := y*w + x
+				ga := glyph[idx]
+				if ga == 0 {
+					continue
+				}
+				off := idx * 4
+				dstB := uint32(o.outBits[off+0])
+				dstG := uint32(o.outBits[off+1])
+				dstR := uint32(o.outBits[off+2])
+				dstA := uint32(o.outBits[off+3])
+
+				var fgR, fgG, fgB uint32
+				if y < splitY {
+					if x <= sweepX-2 {
+						fgR, fgG, fgB = hr, hg, hb
+					} else if x >= sweepX+2 {
+						fgR, fgG, fgB = nr, ng, nb
+					} else {
+						t := uint32(x - (sweepX - 2)) // 0..3
+						fgR = (hr*(4-t) + nr*t) / 4
+						fgG = (hg*(4-t) + ng*t) / 4
+						fgB = (hb*(4-t) + nb*t) / 4
+					}
+				} else {
+					fgR, fgG, fgB = sr, sg, sb
+				}
+
+				g32 := uint32(ga)
+				inv := 255 - g32
+				dstB = (fgB*g32)/255 + (dstB*inv)/255
+				dstG = (fgG*g32)/255 + (dstG*inv)/255
+				dstR = (fgR*g32)/255 + (dstR*inv)/255
+				dstA = g32 + (dstA*inv)/255
+
+				if dstA > 255 {
+					dstA = 255
+				}
+				if dstB > dstA {
+					dstB = dstA
+				}
+				if dstG > dstA {
+					dstG = dstA
+				}
+				if dstR > dstA {
+					dstR = dstA
+				}
+
+				o.outBits[off+0] = uint8(dstB)
+				o.outBits[off+1] = uint8(dstG)
+				o.outBits[off+2] = uint8(dstR)
+				o.outBits[off+3] = uint8(dstA)
+			}
+		}
+		return
+	}
+
+	pad := o.outlinePad
+	if pad < 2 {
+		pad = 2
+	}
+	if minX -= pad; minX < 0 {
 		minX = 0
 	}
-	if minY -= 3; minY < 0 {
+	if minY -= pad; minY < 0 {
 		minY = 0
 	}
-	if maxX += 4; maxX >= w {
+	if maxX += pad + 2; maxX >= w {
 		maxX = w - 1
 	}
-	if maxY += 4; maxY >= h {
+	if maxY += pad + 2; maxY >= h {
 		maxY = h - 1
 	}
 
-	// Neighbor kernel for crisp outline (r=2) + drop shadow (+1,+2)
-	type kOffset struct {
-		dx, dy int
-		weight uint16
-	}
-	outlineKernel := []kOffset{
-		{-1, 0, 255}, {1, 0, 255}, {0, -1, 255}, {0, 1, 255},
-		{-1, -1, 220}, {1, -1, 220}, {-1, 1, 220}, {1, 1, 220},
-		{-2, 0, 165}, {2, 0, 165}, {0, -2, 165}, {0, 2, 165},
-		{-2, -1, 110}, {2, -1, 110}, {-2, 1, 110}, {2, 1, 110},
-		{-1, -2, 110}, {1, -2, 110}, {-1, 2, 110}, {1, 2, 110},
-	}
+	outlineKernel := o.outlineKernel
 
 	for y := minY; y <= maxY; y++ {
 		for x := minX; x <= maxX; x++ {
@@ -706,6 +792,100 @@ func (o *lyricOverlay) compositePremultiplied(splitY int, sweepX int, unlocked b
 			o.outBits[off+3] = uint8(dstA)
 		}
 	}
+}
+
+func buildOutlineKernel(width int, dpiScale float32) ([]kOffset, int) {
+	if width <= 0 {
+		return nil, 0
+	}
+	if width > 5 {
+		width = 5
+	}
+	if dpiScale <= 0 {
+		dpiScale = 1.0
+	}
+	r := float64(width) * float64(dpiScale)
+	rInt := int(math.Ceil(r))
+	if rInt < 1 {
+		rInt = 1
+	}
+
+	var cands []kOffset
+	for dy := -rInt; dy <= rInt; dy++ {
+		for dx := -rInt; dx <= rInt; dx++ {
+			if dx == 0 && dy == 0 {
+				continue
+			}
+			dist := math.Hypot(float64(dx), float64(dy))
+			if dist > r+0.45 {
+				continue
+			}
+			var weight uint16
+			if r <= 1.15 {
+				if dist <= 1.05 {
+					weight = 255
+				} else {
+					weight = 145
+				}
+			} else if dist <= r-0.35 {
+				weight = 255
+			} else {
+				t := (r + 0.45 - dist) / 0.80
+				if t > 1 {
+					t = 1
+				}
+				if t < 0.35 {
+					t = 0.35
+				}
+				weight = uint16(math.Round(255 * t))
+			}
+			cands = append(cands, kOffset{dx: dx, dy: dy, weight: weight})
+		}
+	}
+	if len(cands) <= 28 {
+		return cands, rInt + 1
+	}
+
+	type ptKey struct{ dx, dy int }
+	byCoord := make(map[ptKey]uint16, 28)
+	addRing := func(rad float64, steps int, w uint16) {
+		for i := 0; i < steps; i++ {
+			ang := 2 * math.Pi * float64(i) / float64(steps)
+			dx := int(math.Round(rad * math.Cos(ang)))
+			dy := int(math.Round(rad * math.Sin(ang)))
+			if dx == 0 && dy == 0 {
+				continue
+			}
+			k := ptKey{dx: dx, dy: dy}
+			if prev, ok := byCoord[k]; !ok || w > prev {
+				byCoord[k] = w
+			}
+		}
+	}
+
+	addRing(r, 16, 200)
+	addRing(r*0.58, 8, 255)
+	inner := r * 0.25
+	if inner < 1.0 {
+		inner = 1.0
+	}
+	addRing(inner, 4, 255)
+
+	kernel := make([]kOffset, 0, len(byCoord))
+	maxCoord := 1
+	for k, w := range byCoord {
+		kernel = append(kernel, kOffset{dx: k.dx, dy: k.dy, weight: w})
+		if ax := absInt(k.dx); ax > maxCoord {
+			maxCoord = ax
+		}
+		if ay := absInt(k.dy); ay > maxCoord {
+			maxCoord = ay
+		}
+		if len(kernel) >= 28 {
+			break
+		}
+	}
+	return kernel, maxCoord + 1
 }
 
 func (o *lyricOverlay) releaseBuffers() {

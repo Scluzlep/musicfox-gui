@@ -36,6 +36,11 @@ type Icons struct {
 	ExitToApp      *widget.Icon
 	Refresh        *widget.Icon
 	Audiotrack     *widget.Icon
+	Fullscreen     *widget.Icon
+	FullscreenExit *widget.Icon
+	VolumeOff      *widget.Icon
+	VolumeDown     *widget.Icon
+	Schedule       *widget.Icon
 }
 
 func mustNewIcon(data []byte) *widget.Icon {
@@ -73,6 +78,11 @@ func NewIcons() *Icons {
 		ExitToApp:      mustNewIcon(icons.ActionExitToApp),
 		Refresh:        mustNewIcon(icons.NavigationRefresh),
 		Audiotrack:     mustNewIcon(icons.ImageAudiotrack),
+		Fullscreen:     mustNewIcon(icons.NavigationFullscreen),
+		FullscreenExit: mustNewIcon(icons.NavigationFullscreenExit),
+		VolumeOff:      mustNewIcon(icons.AVVolumeOff),
+		VolumeDown:     mustNewIcon(icons.AVVolumeDown),
+		Schedule:       mustNewIcon(icons.ActionSchedule),
 	}
 }
 

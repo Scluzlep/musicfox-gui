@@ -10,19 +10,19 @@ import (
 )
 
 var (
-	procRegisterHotKey        = user32.NewProc("RegisterHotKey")
-	procUnregisterHotKey      = user32.NewProc("UnregisterHotKey")
-	procRegisterRawInputDevs  = user32.NewProc("RegisterRawInputDevices")
-	procGetRawInputData       = user32.NewProc("GetRawInputData")
+	procRegisterHotKey       = user32.NewProc("RegisterHotKey")
+	procUnregisterHotKey     = user32.NewProc("UnregisterHotKey")
+	procRegisterRawInputDevs = user32.NewProc("RegisterRawInputDevices")
+	procGetRawInputData      = user32.NewProc("GetRawInputData")
 )
 
 const (
-	modNoRepeat          = 0x4000
-	hotkeyIDTogglePlay   = 1
-	hotkeyIDNextTrack    = 2
-	hotkeyIDPrevTrack    = 3
-	hotkeyIDLikeTrack    = 4
-	hotkeyIDToggleLock   = 5
+	modNoRepeat        = 0x4000
+	hotkeyIDTogglePlay = 1
+	hotkeyIDNextTrack  = 2
+	hotkeyIDPrevTrack  = 3
+	hotkeyIDLikeTrack  = 4
+	hotkeyIDToggleLock = 5
 
 	ridInput              = 0x10000003
 	rimTypeMouse          = 0

@@ -1,0 +1,1066 @@
+//go:build windows
+
+package installer
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+)
+
+const (
+	AppUserModelID = "MusicFox"
+	AppDisplayName = "MusicFox"
+	appVersion     = "1.1.1"
+	appPublisher   = "Scluzlep"
+
+	uninstallRegPath = `Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicFox`
+	aumidRegPath     = `Software\Classes\AppUserModelId\` + AppUserModelID
+	shortcutFileName = "MusicFox.lnk"
+	tokenHeader      = "X-Musicfox-Token"
+)
+
+type InstallOptions struct {
+	InstallDir      string
+	SetupExePath    string
+	StartMenuDir    string
+	DesktopDir      string
+	PayloadZip      []byte
+	CreateStartMenu bool
+	CreateDesktop   bool
+	RegisterWindows bool
+	SkipStopDaemon  bool
+	OnProgress      func(pct int, msg string)
+}
+
+type UninstallOptions struct {
+	InstallDir      string
+	StartMenuDir    string
+	DesktopDir      string
+	RegisterWindows bool
+	SkipStopDaemon  bool
+	PurgeData       bool
+	SelfExePath     string
+	OnProgress      func(pct int, msg string)
+}
+
+func DefaultInstallDir() string {
+	if local := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); local != "" {
+		return filepath.Join(local, "Programs", AppDisplayName)
+	}
+	if cacheDir, err := os.UserCacheDir(); err == nil && strings.TrimSpace(cacheDir) != "" {
+		return filepath.Join(cacheDir, "Programs", AppDisplayName)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, "AppData", "Local", "Programs", AppDisplayName)
+	}
+	return filepath.Join(".", AppDisplayName)
+}
+
+func DefaultStartMenuDir() string {
+	if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+		return filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs")
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
+		return filepath.Join(cfgDir, "Microsoft", "Windows", "Start Menu", "Programs")
+	}
+	return ""
+}
+
+func DefaultDesktopDir() string {
+	if prof := strings.TrimSpace(os.Getenv("USERPROFILE")); prof != "" {
+		return filepath.Join(prof, "Desktop")
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		return filepath.Join(home, "Desktop")
+	}
+	return ""
+}
+
+func reportProgress(cb func(int, string), pct int, msg string) {
+	if cb != nil {
+		cb(pct, msg)
+	}
+}
+
+func Install(opts InstallOptions) error {
+	installDir := strings.TrimSpace(opts.InstallDir)
+	if installDir == "" {
+		return errors.New("install directory cannot be empty")
+	}
+	absInstallDir, err := filepath.Abs(filepath.Clean(installDir))
+	if err != nil {
+		return fmt.Errorf("resolve install directory: %w", err)
+	}
+	if len(opts.PayloadZip) == 0 {
+		return errors.New("installer payload is empty")
+	}
+
+	if !opts.SkipStopDaemon {
+		reportProgress(opts.OnProgress, 5, "正在检查并关闭运行中的 MusicFox...")
+		stopRunningDaemon()
+	}
+
+	reportProgress(opts.OnProgress, 15, "正在准备安装目录...")
+	if err := os.MkdirAll(absInstallDir, 0o755); err != nil {
+		return fmt.Errorf("create install directory: %w", err)
+	}
+
+	reportProgress(opts.OnProgress, 25, "正在解压程序文件...")
+	if err := extractPayloadZip(opts.PayloadZip, absInstallDir, opts.OnProgress); err != nil {
+		return err
+	}
+
+	// Standard installed mode must not carry portable.mode and always provisions cache/.
+	portableMarker := filepath.Join(absInstallDir, "portable.mode")
+	if err := os.Remove(portableMarker); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove portable.mode: %w", err)
+	}
+	if err := os.MkdirAll(filepath.Join(absInstallDir, "cache"), 0o755); err != nil {
+		return fmt.Errorf("create cache directory: %w", err)
+	}
+
+	reportProgress(opts.OnProgress, 75, "正在生成卸载程序...")
+	uninstallExe := filepath.Join(absInstallDir, "Uninstall.exe")
+	if err := copySetupAsUninstaller(opts.SetupExePath, uninstallExe); err != nil {
+		return err
+	}
+
+	targetExe := filepath.Join(absInstallDir, "MusicFox.exe")
+
+	if opts.CreateStartMenu {
+		reportProgress(opts.OnProgress, 84, "正在创建开始菜单快捷方式...")
+		startMenuDir := strings.TrimSpace(opts.StartMenuDir)
+		if startMenuDir == "" {
+			startMenuDir = DefaultStartMenuDir()
+		}
+		if startMenuDir == "" {
+			return errors.New("unable to resolve Start Menu directory")
+		}
+		lnkPath := filepath.Join(startMenuDir, shortcutFileName)
+		if err := createShortcutWithAUMID(lnkPath, targetExe, "", absInstallDir, AppDisplayName, targetExe, 0, AppUserModelID); err != nil {
+			return fmt.Errorf("create Start Menu shortcut: %w", err)
+		}
+	}
+
+	if opts.CreateDesktop {
+		reportProgress(opts.OnProgress, 90, "正在创建桌面快捷方式...")
+		desktopDir := strings.TrimSpace(opts.DesktopDir)
+		if desktopDir == "" {
+			desktopDir = DefaultDesktopDir()
+		}
+		if desktopDir == "" {
+			return errors.New("unable to resolve Desktop directory")
+		}
+		lnkPath := filepath.Join(desktopDir, shortcutFileName)
+		if err := createShortcutWithAUMID(lnkPath, targetExe, "", absInstallDir, AppDisplayName, targetExe, 0, AppUserModelID); err != nil {
+			return fmt.Errorf("create Desktop shortcut: %w", err)
+		}
+	}
+
+	if opts.RegisterWindows {
+		reportProgress(opts.OnProgress, 95, "正在注册 Windows 应用信息...")
+		if err := registerWindowsMetadata(absInstallDir, targetExe, uninstallExe); err != nil {
+			return fmt.Errorf("register Windows metadata: %w", err)
+		}
+	}
+
+	reportProgress(opts.OnProgress, 100, "安装完成！")
+	return nil
+}
+
+func Uninstall(opts UninstallOptions) error {
+	installDir := strings.TrimSpace(opts.InstallDir)
+	selfExe := strings.TrimSpace(opts.SelfExePath)
+	if selfExe == "" {
+		if exe, err := os.Executable(); err == nil {
+			selfExe = exe
+		}
+	}
+	if installDir == "" {
+		if selfExe != "" && strings.EqualFold(filepath.Base(selfExe), "Uninstall.exe") {
+			installDir = filepath.Dir(selfExe)
+		} else {
+			installDir = DefaultInstallDir()
+		}
+	}
+	absInstallDir, err := filepath.Abs(filepath.Clean(installDir))
+	if err != nil {
+		return fmt.Errorf("resolve install directory: %w", err)
+	}
+
+	if !opts.SkipStopDaemon {
+		reportProgress(opts.OnProgress, 10, "正在停止运行中的 MusicFox...")
+		stopRunningDaemon()
+	}
+
+	reportProgress(opts.OnProgress, 30, "正在移除快捷方式...")
+	startMenuDir := strings.TrimSpace(opts.StartMenuDir)
+	if startMenuDir == "" {
+		startMenuDir = DefaultStartMenuDir()
+	}
+	if startMenuDir != "" {
+		if err := os.Remove(filepath.Join(startMenuDir, shortcutFileName)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove Start Menu shortcut: %w", err)
+		}
+	}
+
+	desktopDir := strings.TrimSpace(opts.DesktopDir)
+	if desktopDir == "" {
+		desktopDir = DefaultDesktopDir()
+	}
+	if desktopDir != "" {
+		if err := os.Remove(filepath.Join(desktopDir, shortcutFileName)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove Desktop shortcut: %w", err)
+		}
+	}
+
+	if opts.RegisterWindows {
+		reportProgress(opts.OnProgress, 50, "正在清理注册表项...")
+		if err := unregisterWindowsMetadata(); err != nil {
+			return fmt.Errorf("unregister Windows metadata: %w", err)
+		}
+	}
+
+	reportProgress(opts.OnProgress, 70, "正在删除程序文件...")
+	appFiles := []string{
+		"MusicFox.exe",
+		"musicfox-core.exe",
+		"musicfox-ui.exe",
+		"musicfox-ctl.exe",
+		"README.md",
+		"portable.mode",
+	}
+	for _, name := range appFiles {
+		p := filepath.Join(absInstallDir, name)
+		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(absInstallDir, "cache")); err != nil {
+		return fmt.Errorf("remove cache directory: %w", err)
+	}
+
+	if opts.PurgeData {
+		reportProgress(opts.OnProgress, 85, "正在清理用户数据...")
+		if dir := appDataConfigDir(); dir != "" {
+			if err := os.RemoveAll(dir); err != nil {
+				return fmt.Errorf("remove user data directory: %w", err)
+			}
+		}
+	}
+
+	uninstallExe := filepath.Join(absInstallDir, "Uninstall.exe")
+	runningFromUninstaller := false
+	if selfExe != "" {
+		if absSelf, err := filepath.Abs(filepath.Clean(selfExe)); err == nil {
+			runningFromUninstaller = strings.EqualFold(absSelf, uninstallExe)
+		}
+	}
+
+	reportProgress(opts.OnProgress, 95, "正在完成清理...")
+	if runningFromUninstaller {
+		if err := scheduleSelfDelete(uninstallExe, absInstallDir); err != nil {
+			return fmt.Errorf("schedule self-delete: %w", err)
+		}
+	} else {
+		if err := os.Remove(uninstallExe); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove Uninstall.exe: %w", err)
+		}
+		// Only removes installDir if empty, preserving unrelated user files if any.
+		_ = os.Remove(absInstallDir)
+	}
+
+	reportProgress(opts.OnProgress, 100, "卸载完成！")
+	return nil
+}
+
+func appDataConfigDir() string {
+	if base := strings.TrimSpace(os.Getenv("APPDATA")); base != "" {
+		return filepath.Join(base, "musicfox-gui")
+	}
+	if cfg, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfg) != "" {
+		return filepath.Join(cfg, "musicfox-gui")
+	}
+	return ""
+}
+
+type daemonInfo struct {
+	Addr  string `json:"addr"`
+	Token string `json:"token"`
+	PID   int    `json:"pid"`
+}
+
+func stopRunningDaemon() {
+	dir := appDataConfigDir()
+	if dir == "" {
+		return
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "daemon.json"))
+	if err != nil {
+		return
+	}
+	var info daemonInfo
+	if err := json.Unmarshal(raw, &info); err != nil {
+		return
+	}
+	addr := strings.TrimSpace(info.Addr)
+	token := strings.TrimSpace(info.Token)
+	if addr == "" || token == "" {
+		return
+	}
+
+	client := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			Proxy: nil,
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/control", bytes.NewReader([]byte(`{"action":"quit"}`)))
+	if err != nil {
+		return
+	}
+	req.Header.Set(tokenHeader, token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return
+	}
+	_ = resp.Body.Close()
+
+	if info.PID > 0 && info.PID != os.Getpid() {
+		waitPIDExit(info.PID, 3*time.Second)
+	} else {
+		time.Sleep(300 * time.Millisecond)
+	}
+	time.Sleep(150 * time.Millisecond)
+}
+
+func waitPIDExit(pid int, timeout time.Duration) {
+	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(h)
+	_, _ = windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
+}
+
+func extractPayloadZip(payload []byte, absInstallDir string, onProgress func(int, string)) error {
+	zr, err := zip.NewReader(bytes.NewReader(payload), int64(len(payload)))
+	if err != nil {
+		return fmt.Errorf("invalid payload archive: %w", err)
+	}
+
+	total := len(zr.File)
+	for i, f := range zr.File {
+		targetPath, isRootDot, err := safeZipTargetPath(absInstallDir, f.Name)
+		if err != nil {
+			return err
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe symlink entry in archive: %s", f.Name)
+		}
+		if isRootDot {
+			continue
+		}
+
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(targetPath, 0o755); err != nil {
+				return fmt.Errorf("create directory %s: %w", f.Name, err)
+			}
+			continue
+		}
+
+		if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+			return fmt.Errorf("create parent directory for %s: %w", f.Name, err)
+		}
+
+		if err := extractZipFileEntry(f, targetPath); err != nil {
+			return err
+		}
+
+		if total > 0 && onProgress != nil {
+			pct := 25 + ((i + 1) * 45 / total)
+			onProgress(pct, fmt.Sprintf("正在解压: %s", filepath.Base(targetPath)))
+		}
+	}
+	return nil
+}
+
+func safeZipTargetPath(absInstallDir, entryName string) (string, bool, error) {
+	if entryName == "" || strings.ContainsRune(entryName, 0) {
+		return "", false, fmt.Errorf("unsafe archive entry name: %q", entryName)
+	}
+	if filepath.VolumeName(entryName) != "" {
+		return "", false, fmt.Errorf("unsafe drive path in archive: %s", entryName)
+	}
+
+	slash := strings.ReplaceAll(entryName, `\`, "/")
+	if strings.HasPrefix(slash, "/") {
+		return "", false, fmt.Errorf("unsafe absolute path in archive: %s", entryName)
+	}
+	for _, seg := range strings.Split(slash, "/") {
+		if seg == ".." {
+			return "", false, fmt.Errorf("zip-slip path rejected: %s", entryName)
+		}
+		if strings.ContainsRune(seg, ':') {
+			return "", false, fmt.Errorf("unsafe colon in archive path: %s", entryName)
+		}
+	}
+
+	rel := filepath.Clean(filepath.FromSlash(slash))
+	if rel == "." {
+		return absInstallDir, true, nil
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false, fmt.Errorf("zip-slip path rejected: %s", entryName)
+	}
+
+	joined := filepath.Join(absInstallDir, rel)
+	absTarget, err := filepath.Abs(joined)
+	if err != nil {
+		return "", false, fmt.Errorf("resolve entry path %s: %w", entryName, err)
+	}
+	checkedRel, err := filepath.Rel(absInstallDir, absTarget)
+	if err != nil || checkedRel == ".." || strings.HasPrefix(checkedRel, ".."+string(filepath.Separator)) || filepath.IsAbs(checkedRel) {
+		return "", false, fmt.Errorf("zip-slip path rejected: %s", entryName)
+	}
+	return absTarget, false, nil
+}
+
+func extractZipFileEntry(f *zip.File, targetPath string) error {
+	rc, err := f.Open()
+	if err != nil {
+		return fmt.Errorf("open archive entry %s: %w", f.Name, err)
+	}
+	defer rc.Close()
+
+	mode := f.Mode().Perm()
+	if mode == 0 {
+		mode = 0o644
+	}
+	if strings.EqualFold(filepath.Ext(targetPath), ".exe") {
+		mode |= 0o755
+	}
+
+	out, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return fmt.Errorf("write %s: %w", targetPath, err)
+	}
+	_, copyErr := io.Copy(out, rc)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("extract %s: %w", f.Name, copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close %s: %w", targetPath, closeErr)
+	}
+	return nil
+}
+
+func copySetupAsUninstaller(setupExePath, uninstallExe string) error {
+	srcPath := strings.TrimSpace(setupExePath)
+	if srcPath == "" {
+		return nil
+	}
+	absSrc, err := filepath.Abs(filepath.Clean(srcPath))
+	if err != nil {
+		return fmt.Errorf("resolve setup executable path: %w", err)
+	}
+	srcInfo, err := os.Stat(absSrc)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("stat setup executable: %w", err)
+	}
+	if !srcInfo.Mode().IsRegular() {
+		return nil
+	}
+
+	if strings.EqualFold(absSrc, uninstallExe) {
+		return nil
+	}
+	if dstInfo, err := os.Stat(uninstallExe); err == nil && os.SameFile(srcInfo, dstInfo) {
+		return nil
+	}
+
+	src, err := os.Open(absSrc)
+	if err != nil {
+		return fmt.Errorf("open setup executable: %w", err)
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(uninstallExe, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return fmt.Errorf("create Uninstall.exe: %w", err)
+	}
+	_, copyErr := io.Copy(dst, src)
+	closeErr := dst.Close()
+	if copyErr != nil {
+		return fmt.Errorf("copy Uninstall.exe: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close Uninstall.exe: %w", closeErr)
+	}
+	return nil
+}
+
+func registerWindowsMetadata(installDir, targetExe, uninstallExe string) error {
+	kAumid, _, err := registry.CreateKey(registry.CURRENT_USER, aumidRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer kAumid.Close()
+	if err := kAumid.SetStringValue("DisplayName", AppDisplayName); err != nil {
+		return err
+	}
+	if err := kAumid.SetStringValue("IconUri", targetExe); err != nil {
+		return err
+	}
+
+	kUninst, _, err := registry.CreateKey(registry.CURRENT_USER, uninstallRegPath, registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer kUninst.Close()
+	if err := kUninst.SetStringValue("DisplayName", AppDisplayName); err != nil {
+		return err
+	}
+	if err := kUninst.SetStringValue("DisplayVersion", appVersion); err != nil {
+		return err
+	}
+	if err := kUninst.SetStringValue("Publisher", appPublisher); err != nil {
+		return err
+	}
+	if err := kUninst.SetStringValue("DisplayIcon", targetExe+",0"); err != nil {
+		return err
+	}
+	if err := kUninst.SetStringValue("InstallLocation", installDir); err != nil {
+		return err
+	}
+	if err := kUninst.SetStringValue("UninstallString", fmt.Sprintf(`"%s" --uninstall`, uninstallExe)); err != nil {
+		return err
+	}
+	if err := kUninst.SetDWordValue("NoModify", 1); err != nil {
+		return err
+	}
+	if err := kUninst.SetDWordValue("NoRepair", 1); err != nil {
+		return err
+	}
+	return nil
+}
+
+func unregisterWindowsMetadata() error {
+	if err := registry.DeleteKey(registry.CURRENT_USER, uninstallRegPath); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	if err := registry.DeleteKey(registry.CURRENT_USER, aumidRegPath); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+func scheduleSelfDelete(uninstallExe, installDir string) error {
+	cmdLine := fmt.Sprintf(`cmd.exe /C "ping 127.0.0.1 -n 2 > nul & del /f /q "%s" & rmdir "%s""`, uninstallExe, installDir)
+	cmd := exec.Command("cmd.exe")
+	cmd.Dir = os.TempDir()
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:       cmdLine,
+		HideWindow:    true,
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+var (
+	modOle32   = windows.NewLazySystemDLL("ole32.dll")
+	modShell32 = windows.NewLazySystemDLL("shell32.dll")
+	modUser32  = windows.NewLazySystemDLL("user32.dll")
+	modShcore  = windows.NewLazySystemDLL("shcore.dll")
+
+	procCoInitializeEx    = modOle32.NewProc("CoInitializeEx")
+	procCoUninitialize    = modOle32.NewProc("CoUninitialize")
+	procCoCreateInstance  = modOle32.NewProc("CoCreateInstance")
+	procCoTaskMemFree     = modOle32.NewProc("CoTaskMemFree")
+	procPropVariantClear  = modOle32.NewProc("PropVariantClear")
+	procSHBrowseForFolder = modShell32.NewProc("SHBrowseForFolderW")
+	procSHGetPathFromID   = modShell32.NewProc("SHGetPathFromIDListW")
+	procSetAppUserModelID = modShell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
+	procGetForegroundWnd  = modUser32.NewProc("GetForegroundWindow")
+	procSendMessageW      = modUser32.NewProc("SendMessageW")
+	procMessageBoxW       = modUser32.NewProc("MessageBoxW")
+	procSetDpiAwareCtx    = modUser32.NewProc("SetProcessDpiAwarenessContext")
+	procSetDpiAware       = modUser32.NewProc("SetProcessDPIAware")
+	procSetDpiAwareness   = modShcore.NewProc("SetProcessDpiAwareness")
+)
+
+var (
+	clsidShellLink = windows.GUID{
+		Data1: 0x00021401,
+		Data2: 0x0000,
+		Data3: 0x0000,
+		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
+	}
+	iidIShellLinkW = windows.GUID{
+		Data1: 0x000214F9,
+		Data2: 0x0000,
+		Data3: 0x0000,
+		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
+	}
+	iidIPersistFile = windows.GUID{
+		Data1: 0x0000010B,
+		Data2: 0x0000,
+		Data3: 0x0000,
+		Data4: [8]byte{0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46},
+	}
+	iidIPropertyStore = windows.GUID{
+		Data1: 0x886D8EEB,
+		Data2: 0x8CF2,
+		Data3: 0x4446,
+		Data4: [8]byte{0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99},
+	}
+	pkeyAppUserModelID = propertyKey{
+		fmtid: windows.GUID{
+			Data1: 0x9F4C2855,
+			Data2: 0x9F79,
+			Data3: 0x4B39,
+			Data4: [8]byte{0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3},
+		},
+		pid: 5,
+	}
+)
+
+type propertyKey struct {
+	fmtid windows.GUID
+	pid   uint32
+}
+
+type propVariant struct {
+	vt         uint16
+	wReserved1 uint16
+	wReserved2 uint16
+	wReserved3 uint16
+	val        uintptr
+	pad        uintptr
+}
+
+type iShellLinkWVtbl struct {
+	QueryInterface      uintptr // 0
+	AddRef              uintptr // 1
+	Release             uintptr // 2
+	GetPath             uintptr // 3
+	GetIDList           uintptr // 4
+	SetIDList           uintptr // 5
+	GetDescription      uintptr // 6
+	SetDescription      uintptr // 7
+	GetWorkingDirectory uintptr // 8
+	SetWorkingDirectory uintptr // 9
+	GetArguments        uintptr // 10
+	SetArguments        uintptr // 11
+	GetHotkey           uintptr // 12
+	SetHotkey           uintptr // 13
+	GetShowCmd          uintptr // 14
+	SetShowCmd          uintptr // 15
+	GetIconLocation     uintptr // 16
+	SetIconLocation     uintptr // 17
+	SetRelativePath     uintptr // 18
+	Resolve             uintptr // 19
+	SetPath             uintptr // 20
+}
+
+type iShellLinkW struct {
+	vtbl *iShellLinkWVtbl
+}
+
+type iPropertyStoreVtbl struct {
+	QueryInterface uintptr // 0
+	AddRef         uintptr // 1
+	Release        uintptr // 2
+	GetCount       uintptr // 3
+	GetAt          uintptr // 4
+	GetValue       uintptr // 5
+	SetValue       uintptr // 6
+	Commit         uintptr // 7
+}
+
+type iPropertyStore struct {
+	vtbl *iPropertyStoreVtbl
+}
+
+type iPersistFileVtbl struct {
+	QueryInterface uintptr // 0
+	AddRef         uintptr // 1
+	Release        uintptr // 2
+	GetClassID     uintptr // 3
+	IsDirty        uintptr // 4
+	Load           uintptr // 5
+	Save           uintptr // 6
+	SaveCompleted  uintptr // 7
+	GetCurFile     uintptr // 8
+}
+
+type iPersistFile struct {
+	vtbl *iPersistFileVtbl
+}
+
+func checkHR(op string, hr uintptr) error {
+	if int32(hr) < 0 {
+		return fmt.Errorf("%s failed: HRESULT 0x%08X", op, uint32(hr))
+	}
+	return nil
+}
+
+func createShortcutWithAUMID(shortcutPath, targetExe, args, workDir, desc, iconPath string, iconIdx int, aumid string) error {
+	if err := os.MkdirAll(filepath.Dir(shortcutPath), 0o755); err != nil {
+		return err
+	}
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	const coinitApartmentThreaded = 0x2
+	hrInit, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if hrInit == 0 || hrInit == 1 {
+		defer procCoUninitialize.Call()
+	} else if int32(hrInit) < 0 && uint32(hrInit) != 0x80010106 {
+		return checkHR("CoInitializeEx", hrInit)
+	}
+
+	const clsctxInprocServer = 1
+	var psl *iShellLinkW
+	hr, _, _ := procCoCreateInstance.Call(
+		uintptr(unsafe.Pointer(&clsidShellLink)),
+		0,
+		clsctxInprocServer,
+		uintptr(unsafe.Pointer(&iidIShellLinkW)),
+		uintptr(unsafe.Pointer(&psl)),
+	)
+	if err := checkHR("CoCreateInstance(ShellLink)", hr); err != nil {
+		return err
+	}
+	if psl == nil {
+		return errors.New("CoCreateInstance returned nil IShellLinkW")
+	}
+	defer syscall.SyscallN(psl.vtbl.Release, uintptr(unsafe.Pointer(psl)))
+
+	targetPtr, err := windows.UTF16PtrFromString(targetExe)
+	if err != nil {
+		return err
+	}
+	hr, _, _ = syscall.SyscallN(psl.vtbl.SetPath, uintptr(unsafe.Pointer(psl)), uintptr(unsafe.Pointer(targetPtr)))
+	runtime.KeepAlive(targetPtr)
+	if err := checkHR("IShellLinkW::SetPath", hr); err != nil {
+		return err
+	}
+
+	if workDir != "" {
+		dirPtr, err := windows.UTF16PtrFromString(workDir)
+		if err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(psl.vtbl.SetWorkingDirectory, uintptr(unsafe.Pointer(psl)), uintptr(unsafe.Pointer(dirPtr)))
+		runtime.KeepAlive(dirPtr)
+		if err := checkHR("IShellLinkW::SetWorkingDirectory", hr); err != nil {
+			return err
+		}
+	}
+
+	if args != "" {
+		argsPtr, err := windows.UTF16PtrFromString(args)
+		if err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(psl.vtbl.SetArguments, uintptr(unsafe.Pointer(psl)), uintptr(unsafe.Pointer(argsPtr)))
+		runtime.KeepAlive(argsPtr)
+		if err := checkHR("IShellLinkW::SetArguments", hr); err != nil {
+			return err
+		}
+	}
+
+	if desc != "" {
+		descPtr, err := windows.UTF16PtrFromString(desc)
+		if err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(psl.vtbl.SetDescription, uintptr(unsafe.Pointer(psl)), uintptr(unsafe.Pointer(descPtr)))
+		runtime.KeepAlive(descPtr)
+		if err := checkHR("IShellLinkW::SetDescription", hr); err != nil {
+			return err
+		}
+	}
+
+	if iconPath != "" {
+		iconPtr, err := windows.UTF16PtrFromString(iconPath)
+		if err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(psl.vtbl.SetIconLocation, uintptr(unsafe.Pointer(psl)), uintptr(unsafe.Pointer(iconPtr)), uintptr(int32(iconIdx)))
+		runtime.KeepAlive(iconPtr)
+		if err := checkHR("IShellLinkW::SetIconLocation", hr); err != nil {
+			return err
+		}
+	}
+
+	if aumid != "" {
+		var pps *iPropertyStore
+		hr, _, _ = syscall.SyscallN(
+			psl.vtbl.QueryInterface,
+			uintptr(unsafe.Pointer(psl)),
+			uintptr(unsafe.Pointer(&iidIPropertyStore)),
+			uintptr(unsafe.Pointer(&pps)),
+		)
+		if err := checkHR("QueryInterface(IPropertyStore)", hr); err != nil {
+			return err
+		}
+		if pps == nil {
+			return errors.New("QueryInterface returned nil IPropertyStore")
+		}
+		defer syscall.SyscallN(pps.vtbl.Release, uintptr(unsafe.Pointer(pps)))
+
+		aumidPtr, err := windows.UTF16PtrFromString(aumid)
+		if err != nil {
+			return err
+		}
+		const vtLPWSTR = 31
+		pv := propVariant{
+			vt:  vtLPWSTR,
+			val: uintptr(unsafe.Pointer(aumidPtr)),
+		}
+		pkey := pkeyAppUserModelID
+		hr, _, _ = syscall.SyscallN(
+			pps.vtbl.SetValue,
+			uintptr(unsafe.Pointer(pps)),
+			uintptr(unsafe.Pointer(&pkey)),
+			uintptr(unsafe.Pointer(&pv)),
+		)
+		runtime.KeepAlive(aumidPtr)
+		runtime.KeepAlive(&pv)
+		runtime.KeepAlive(&pkey)
+		if err := checkHR("IPropertyStore::SetValue", hr); err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(pps.vtbl.Commit, uintptr(unsafe.Pointer(pps)))
+		if err := checkHR("IPropertyStore::Commit", hr); err != nil {
+			return err
+		}
+	}
+
+	var ppf *iPersistFile
+	hr, _, _ = syscall.SyscallN(
+		psl.vtbl.QueryInterface,
+		uintptr(unsafe.Pointer(psl)),
+		uintptr(unsafe.Pointer(&iidIPersistFile)),
+		uintptr(unsafe.Pointer(&ppf)),
+	)
+	if err := checkHR("QueryInterface(IPersistFile)", hr); err != nil {
+		return err
+	}
+	if ppf == nil {
+		return errors.New("QueryInterface returned nil IPersistFile")
+	}
+	defer syscall.SyscallN(ppf.vtbl.Release, uintptr(unsafe.Pointer(ppf)))
+
+	lnkPtr, err := windows.UTF16PtrFromString(shortcutPath)
+	if err != nil {
+		return err
+	}
+	hr, _, _ = syscall.SyscallN(ppf.vtbl.Save, uintptr(unsafe.Pointer(ppf)), uintptr(unsafe.Pointer(lnkPtr)), 1)
+	runtime.KeepAlive(lnkPtr)
+	return checkHR("IPersistFile::Save", hr)
+}
+
+type browseInfoW struct {
+	hwndOwner      uintptr
+	pidlRoot       uintptr
+	pszDisplayName *uint16
+	lpszTitle      *uint16
+	ulFlags        uint32
+	lpfn           uintptr
+	lParam         uintptr
+	iImage         int32
+}
+
+var (
+	browseMu       sync.Mutex
+	browseFolderCB = syscall.NewCallback(func(hwnd, uMsg, lParam, lpData uintptr) uintptr {
+		const (
+			bffmInitialized  = 1
+			bffmSetSelection = 0x0467 // WM_USER + 103
+		)
+		if uMsg == bffmInitialized && lpData != 0 {
+			_, _, _ = procSendMessageW.Call(hwnd, bffmSetSelection, 1, lpData)
+		}
+		return 0
+	})
+)
+
+func BrowseInstallDir(title, initialDir string) (string, bool) {
+	browseMu.Lock()
+	defer browseMu.Unlock()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	const coinitApartmentThreaded = 0x2
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
+	if hr == 0 || hr == 1 {
+		defer procCoUninitialize.Call()
+	}
+
+	var displayBuf [windows.MAX_PATH]uint16
+	titlePtr, _ := windows.UTF16PtrFromString(title)
+
+	var initPtr *uint16
+	for cur := filepath.Clean(strings.TrimSpace(initialDir)); cur != "" && cur != "."; {
+		if info, err := os.Stat(cur); err == nil && info.IsDir() {
+			initPtr, _ = windows.UTF16PtrFromString(cur)
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+
+	owner, _, _ := procGetForegroundWnd.Call()
+	const (
+		bifReturnOnlyFSDirs = 0x0001
+		bifEditBox          = 0x0010
+		bifNewDialogStyle   = 0x0040
+	)
+	bi := browseInfoW{
+		hwndOwner:      owner,
+		pszDisplayName: &displayBuf[0],
+		lpszTitle:      titlePtr,
+		ulFlags:        bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle,
+		lpfn:           browseFolderCB,
+		lParam:         uintptr(unsafe.Pointer(initPtr)),
+	}
+	pidl, _, _ := procSHBrowseForFolder.Call(uintptr(unsafe.Pointer(&bi)))
+	runtime.KeepAlive(initPtr)
+	runtime.KeepAlive(titlePtr)
+	runtime.KeepAlive(&displayBuf)
+	if pidl == 0 {
+		return "", false
+	}
+	defer procCoTaskMemFree.Call(pidl)
+
+	var pathBuf [windows.MAX_PATH]uint16
+	r, _, _ := procSHGetPathFromID.Call(pidl, uintptr(unsafe.Pointer(&pathBuf[0])))
+	if r == 0 {
+		return "", false
+	}
+	chosen := strings.TrimSpace(windows.UTF16ToString(pathBuf[:]))
+	if chosen == "" {
+		return "", false
+	}
+	return filepath.Clean(chosen), true
+}
+
+func EnableDPIAwareness() {
+	if procSetDpiAwareCtx.Find() == nil {
+		// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+		if r, _, _ := procSetDpiAwareCtx.Call(^uintptr(3)); r != 0 {
+			return
+		}
+	}
+	if procSetDpiAwareness.Find() == nil {
+		if r, _, _ := procSetDpiAwareness.Call(2); r == 0 {
+			return
+		}
+	}
+	if procSetDpiAware.Find() == nil {
+		_, _, _ = procSetDpiAware.Call()
+	}
+}
+
+func SetAppUserModelID(appID string) {
+	if appID == "" || procSetAppUserModelID.Find() != nil {
+		return
+	}
+	p, err := windows.UTF16PtrFromString(appID)
+	if err != nil {
+		return
+	}
+	_, _, _ = procSetAppUserModelID.Call(uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
+}
+
+func LaunchApp(exePath string) error {
+	clean := filepath.Clean(strings.TrimSpace(exePath))
+	if clean == "" || clean == "." {
+		return os.ErrInvalid
+	}
+	verbPtr, err := windows.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	exePtr, err := windows.UTF16PtrFromString(clean)
+	if err != nil {
+		return err
+	}
+	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(clean))
+	if err != nil {
+		return err
+	}
+	// ShellExecute triggers UAC elevation cleanly when MusicFox.exe requires admin.
+	return windows.ShellExecute(0, verbPtr, exePtr, nil, dirPtr, windows.SW_SHOWNORMAL)
+}
+
+func ConfirmMessageBox(title, text string) bool {
+	const (
+		mbYesNo        = 0x00000004
+		mbIconQuestion = 0x00000020
+		idYes          = 6
+	)
+	return showMessageBox(title, text, mbYesNo|mbIconQuestion) == idYes
+}
+
+func InfoMessageBox(title, text string, isError bool) {
+	const (
+		mbOK        = 0x00000000
+		mbIconError = 0x00000010
+		mbIconInfo  = 0x00000040
+	)
+	flags := uintptr(mbOK | mbIconInfo)
+	if isError {
+		flags = mbOK | mbIconError
+	}
+	_ = showMessageBox(title, text, flags)
+}
+
+func showMessageBox(title, text string, flags uintptr) uintptr {
+	titlePtr, _ := windows.UTF16PtrFromString(title)
+	textPtr, _ := windows.UTF16PtrFromString(text)
+	res, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(textPtr)), uintptr(unsafe.Pointer(titlePtr)), flags)
+	runtime.KeepAlive(titlePtr)
+	runtime.KeepAlive(textPtr)
+	return res
+}

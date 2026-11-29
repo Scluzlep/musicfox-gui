@@ -4,6 +4,7 @@ package win32
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"syscall"
@@ -61,27 +62,27 @@ const (
 )
 
 var (
-	procRegisterClassExW   = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW    = user32.NewProc("CreateWindowExW")
-	procDestroyWindow      = user32.NewProc("DestroyWindow")
-	procDefWindowProcW     = user32.NewProc("DefWindowProcW")
-	procGetMessageW        = user32.NewProc("GetMessageW")
-	procTranslateMessage   = user32.NewProc("TranslateMessage")
-	procDispatchMessageW   = user32.NewProc("DispatchMessageW")
-	procPostMessageW       = user32.NewProc("PostMessageW")
-	procPostQuitMessage    = user32.NewProc("PostQuitMessage")
-	procShowWindow         = user32.NewProc("ShowWindow")
-	procSetWindowPos       = user32.NewProc("SetWindowPos")
-	procGetWindowLongPtrW  = user32.NewProc("GetWindowLongPtrW")
-	procSetWindowLongPtrW  = user32.NewProc("SetWindowLongPtrW")
-	procGetCursorPos       = user32.NewProc("GetCursorPos")
-	procLoadCursorW        = user32.NewProc("LoadCursorW")
-	procSetCursor          = user32.NewProc("SetCursor")
-	procSetCapture         = user32.NewProc("SetCapture")
-	procReleaseCapture     = user32.NewProc("ReleaseCapture")
-	procSetTimer           = user32.NewProc("SetTimer")
-	procKillTimer          = user32.NewProc("KillTimer")
-	procGetModuleHandleW   = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW  = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW   = user32.NewProc("CreateWindowExW")
+	procDestroyWindow     = user32.NewProc("DestroyWindow")
+	procDefWindowProcW    = user32.NewProc("DefWindowProcW")
+	procGetMessageW       = user32.NewProc("GetMessageW")
+	procTranslateMessage  = user32.NewProc("TranslateMessage")
+	procDispatchMessageW  = user32.NewProc("DispatchMessageW")
+	procPostMessageW      = user32.NewProc("PostMessageW")
+	procPostQuitMessage   = user32.NewProc("PostQuitMessage")
+	procShowWindow        = user32.NewProc("ShowWindow")
+	procSetWindowPos      = user32.NewProc("SetWindowPos")
+	procGetWindowLongPtrW = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW = user32.NewProc("SetWindowLongPtrW")
+	procGetCursorPos      = user32.NewProc("GetCursorPos")
+	procLoadCursorW       = user32.NewProc("LoadCursorW")
+	procSetCursor         = user32.NewProc("SetCursor")
+	procSetCapture        = user32.NewProc("SetCapture")
+	procReleaseCapture    = user32.NewProc("ReleaseCapture")
+	procSetTimer          = user32.NewProc("SetTimer")
+	procKillTimer         = user32.NewProc("KillTimer")
+	procGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
 )
 
 type ActionCallbacks struct {
@@ -129,6 +130,14 @@ type Manager struct {
 	dragWinX      int
 	dragWinY      int
 	dragWinW      int
+
+	lastPostValid   bool
+	lastPostLine1   string
+	lastPostLine2   string
+	lastPostSweep   int
+	lastPostLocked  bool
+	lastPostDouble  bool
+	lastPostPlaying bool
 }
 
 var (
@@ -189,13 +198,31 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 }
 
 func (m *Manager) UpdateLyric(st OverlayState) {
+	sweepKey := int(math.Round(st.SweepRatio * 800))
 	m.mu.Lock()
 	m.state = st
 	hwnd := m.hwnd
-	m.mu.Unlock()
-	if hwnd != 0 {
-		_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateLyric, 0, 0)
+	disabledAndHidden := !m.cfg.Lyric.Enabled && (m.overlay == nil || !m.overlay.isVisible())
+	same := m.lastPostValid &&
+		st.Line1 == m.lastPostLine1 &&
+		st.Line2 == m.lastPostLine2 &&
+		sweepKey == m.lastPostSweep &&
+		st.Locked == m.lastPostLocked &&
+		st.DoubleLine == m.lastPostDouble &&
+		st.Playing == m.lastPostPlaying
+	if hwnd == 0 || disabledAndHidden || same {
+		m.mu.Unlock()
+		return
 	}
+	m.lastPostValid = true
+	m.lastPostLine1 = st.Line1
+	m.lastPostLine2 = st.Line2
+	m.lastPostSweep = sweepKey
+	m.lastPostLocked = st.Locked
+	m.lastPostDouble = st.DoubleLine
+	m.lastPostPlaying = st.Playing
+	m.mu.Unlock()
+	_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateLyric, 0, 0)
 }
 
 func (m *Manager) ApplyConfig(cfg config.Config) {
@@ -203,6 +230,7 @@ func (m *Manager) ApplyConfig(cfg config.Config) {
 	m.cfg = cfg
 	m.state.Locked = cfg.Lyric.Locked
 	m.state.DoubleLine = cfg.Lyric.DoubleLine
+	m.lastPostValid = false
 	hwnd := m.hwnd
 	m.mu.Unlock()
 	if hwnd != 0 {
@@ -414,7 +442,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		return 0
 	case wmInput:
 		x, y, w, h := m.overlay.winX, m.overlay.winY, m.overlay.winW, m.overlay.winH
-		visible := m.overlay.visible
+		visible := m.overlay.isVisible()
 		if visible {
 			m.hotkeys.handleRawInput(lParam, x, y, w, h)
 		}

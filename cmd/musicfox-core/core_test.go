@@ -1,0 +1,213 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+	"github.com/Scluzlep/musicfox-gui/internal/netease"
+	"github.com/Scluzlep/musicfox-gui/internal/player"
+	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+)
+
+func newTestCoreService(t *testing.T) *coreService {
+	t.Helper()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	exeDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(exeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+	t.Setenv("MUSICFOX_EXE_DIR", exeDir)
+	t.Setenv("MUSICFOX_SKIP_SHELL_IDENTITY", "1")
+
+	cfg := config.DefaultConfig()
+	config.NormalizeCacheConfig(&cfg)
+	svc := &coreService{
+		cfg:         cfg,
+		ncm:         netease.NewClient(nil),
+		token:       "test-token",
+		quitCh:      make(chan struct{}),
+		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
+		qm:          playbackQueue{activeIdx: -1},
+		sysVolPct:   -1,
+	}
+	svc.player = player.NewEngine(cfg.Volume, nil)
+	t.Cleanup(func() {
+		svc.player.Close()
+	})
+	svc.initCacheDir(&cfg)
+	svc.cfg = cfg
+	return svc
+}
+
+func TestBuildSnapshotLiteOmitsLyricsButKeepsOverlayAndVersion(t *testing.T) {
+	svc := newTestCoreService(t)
+	svc.mu.Lock()
+	svc.current = &protocol.Track{ID: 42, Name: "Song A", Artist: "Artist A"}
+	svc.lyrics = []protocol.LyricLine{
+		{StartMs: 0, EndMs: 5000, Text: "Line One", Translation: "Line Trans"},
+	}
+	svc.lyricsVer = 7
+	svc.cfg.UIFontFamily = "Segoe UI"
+	svc.cfg.ShowClock = false
+	svc.cfg.Lyric.OutlineEnabled = false
+	svc.cfg.Lyric.OutlineWidth = 4
+	svc.mu.Unlock()
+
+	liteSnap, ov := svc.buildSnapshotAndOverlay(true)
+	if len(liteSnap.Lyrics) != 0 {
+		t.Fatalf("lite snapshot must omit Lyrics, got %d lines", len(liteSnap.Lyrics))
+	}
+	if liteSnap.LyricsVer != 7 {
+		t.Fatalf("lite LyricsVer = %d, want 7", liteSnap.LyricsVer)
+	}
+	if ov.Line1 != "Line One" || ov.Line2 != "Line Trans" {
+		t.Fatalf("overlay lost lyric lines on lite snapshot: %+v", ov)
+	}
+	if liteSnap.UIFontFamily != "Segoe UI" || liteSnap.ShowClock {
+		t.Fatalf("unexpected UI font/clock fields: %q / %v", liteSnap.UIFontFamily, liteSnap.ShowClock)
+	}
+	if liteSnap.LyricOutlineEnabled || liteSnap.LyricOutlineWidth != 4 {
+		t.Fatalf("unexpected outline fields: enabled=%v width=%d", liteSnap.LyricOutlineEnabled, liteSnap.LyricOutlineWidth)
+	}
+
+	fullSnap := svc.buildSnapshot(false)
+	if len(fullSnap.Lyrics) != 1 || fullSnap.Lyrics[0].Text != "Line One" {
+		t.Fatalf("full snapshot must include Lyrics, got %+v", fullSnap.Lyrics)
+	}
+}
+
+func TestAudioStatusAndWave2Controls(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	st, err := client.AudioStatus(ctx)
+	if err != nil {
+		t.Fatalf("AudioStatus failed: %v", err)
+	}
+	if len(st.Devices) == 0 {
+		t.Fatalf("expected at least 1 audio device entry")
+	}
+
+	fontName := "Cascadia Mono"
+	showClock := false
+	enh := true
+	outlineEnabled := false
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_ui_font",
+		UIFontFamily: &fontName,
+	}); err != nil {
+		t.Fatalf("set_ui_font: %v", err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:    "set_show_clock",
+		ShowClock: &showClock,
+	}); err != nil {
+		t.Fatalf("set_show_clock: %v", err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:              "set_lyric_style",
+		LyricOutlineEnabled: &outlineEnabled,
+		LyricOutlineWidth:   5,
+	}); err != nil {
+		t.Fatalf("set_lyric_style: %v", err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:        "set_audio_device",
+		AudioDeviceID: "default",
+	}); err != nil {
+		t.Fatalf("set_audio_device: %v", err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:            "set_audio_enhancements",
+		AudioEnhancements: &enh,
+	}); err != nil {
+		t.Fatalf("set_audio_enhancements: %v", err)
+	}
+
+	// Empty cache dir in set_cache_config resolves to DefaultCacheDir and creates it.
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:   "set_cache_config",
+		CacheDir: "",
+	}); err != nil {
+		t.Fatalf("set_cache_config reset: %v", err)
+	}
+
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatalf("State: %v", err)
+	}
+	if snap.UIFontFamily != "Cascadia Mono" || snap.ShowClock {
+		t.Fatalf("unexpected UI settings in snapshot: font=%q clock=%v", snap.UIFontFamily, snap.ShowClock)
+	}
+	if snap.LyricOutlineEnabled || snap.LyricOutlineWidth != 5 {
+		t.Fatalf("unexpected lyric outline in snapshot: enabled=%v width=%d", snap.LyricOutlineEnabled, snap.LyricOutlineWidth)
+	}
+	if !snap.AudioEnhancements || snap.AudioDeviceID != "default" {
+		t.Fatalf("unexpected audio snapshot: dev=%q enh=%v", snap.AudioDeviceID, snap.AudioEnhancements)
+	}
+	if snap.CacheDir != config.DefaultCacheDir() || !filepath.IsAbs(snap.CacheDir) {
+		t.Fatalf("expected canonical DefaultCacheDir %q, got %q", config.DefaultCacheDir(), snap.CacheDir)
+	}
+	if _, err := os.Stat(snap.CacheDir); err != nil {
+		t.Fatalf("expected cache dir %q to exist: %v", snap.CacheDir, err)
+	}
+
+	// Unauthorized request returns 401.
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/audio/status", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", resp.StatusCode)
+	}
+
+	// Empty cache max-only update preserves custom CacheDir.
+	customCache := filepath.Join(t.TempDir(), "custom-cache")
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:   "set_cache_config",
+		CacheDir: customCache,
+	}); err != nil {
+		t.Fatalf("set custom cache: %v", err)
+	}
+	mb := int64(512)
+	body, _ := json.Marshal(protocol.ControlRequest{
+		Action:     "set_cache_config",
+		CacheMaxMB: &mb,
+	})
+	req2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/control", bytes.NewReader(body))
+	req2.Header.Set(protocol.TokenHeader, svc.token)
+	req2.Header.Set("Content-Type", "application/json")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on max-only update, got %d", resp2.StatusCode)
+	}
+	snap2, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.CacheDir != customCache || snap2.CacheMaxMB != 512 {
+		t.Fatalf("expected preserved customCache=%q/512, got %q/%d", customCache, snap2.CacheDir, snap2.CacheMaxMB)
+	}
+}

@@ -41,16 +41,23 @@ func main() {
 		{
 			sysoPath:     filepath.Join("cmd", "musicfox-core", "rsrc_windows_amd64.syso"),
 			execLevel:    winres.AsInvoker,
-			description:  "MusicFox Core",
+			description:  "MusicFox",
 			origFilename: "musicfox-core.exe",
 			internalName: "musicfox-core",
 		},
 		{
 			sysoPath:     filepath.Join("cmd", "musicfox-ui", "rsrc_windows_amd64.syso"),
 			execLevel:    winres.AsInvoker,
-			description:  "MusicFox UI",
+			description:  "MusicFox",
 			origFilename: "musicfox-ui.exe",
 			internalName: "musicfox-ui",
+		},
+		{
+			sysoPath:     filepath.Join("cmd", "musicfox-setup", "rsrc_windows_amd64.syso"),
+			execLevel:    winres.AsInvoker,
+			description:  "MusicFox Setup",
+			origFilename: "MusicFox-Setup.exe",
+			internalName: "musicfox-setup",
 		},
 	}
 
@@ -64,6 +71,11 @@ func main() {
 }
 
 func loadOrExtractIcon() (*winres.Icon, error) {
+	if icon, err := loadICOFile(outIconPath); err == nil {
+		fmt.Printf("loaded existing icon from %s\n", outIconPath)
+		return icon, nil
+	}
+
 	if icon, err := extractFromEXE(cloudMusicEXE); err == nil {
 		if saveErr := saveICO(outIconPath, icon); saveErr != nil {
 			return nil, saveErr
@@ -80,12 +92,7 @@ func loadOrExtractIcon() (*winres.Icon, error) {
 		return icon, nil
 	}
 
-	icon, err := loadICOFile(outIconPath)
-	if err != nil {
-		return nil, fmt.Errorf("no icon source available (%s / %s / %s): %w", cloudMusicEXE, cloudMusicICO, outIconPath, err)
-	}
-	fmt.Printf("loaded existing icon from %s\n", outIconPath)
-	return icon, nil
+	return nil, fmt.Errorf("no icon source available (%s / %s / %s)", outIconPath, cloudMusicEXE, cloudMusicICO)
 }
 
 func extractFromEXE(exePath string) (*winres.Icon, error) {
@@ -156,14 +163,14 @@ func writeSyso(t targetSpec, icon *winres.Icon) error {
 	})
 
 	vi := version.Info{
-		FileVersion:    [4]uint16{1, 0, 0, 0},
-		ProductVersion: [4]uint16{1, 0, 0, 0},
+		FileVersion:    [4]uint16{1, 1, 1, 0},
+		ProductVersion: [4]uint16{1, 1, 1, 0},
 		Type:           version.App,
 	}
 	_ = vi.Set(version.LangDefault, version.ProductName, "MusicFox")
 	_ = vi.Set(version.LangDefault, version.FileDescription, t.description)
-	_ = vi.Set(version.LangDefault, version.FileVersion, "1.0.0.0")
-	_ = vi.Set(version.LangDefault, version.ProductVersion, "1.0.0.0")
+	_ = vi.Set(version.LangDefault, version.FileVersion, "1.1.1.0")
+	_ = vi.Set(version.LangDefault, version.ProductVersion, "1.1.1.0")
 	_ = vi.Set(version.LangDefault, version.OriginalFilename, t.origFilename)
 	_ = vi.Set(version.LangDefault, version.InternalName, t.internalName)
 	rs.SetVersionInfo(vi)

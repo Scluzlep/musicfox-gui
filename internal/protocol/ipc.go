@@ -85,21 +85,36 @@ type UserProfile struct {
 	AvatarURL string `json:"avatar_url"`
 }
 
+type AudioDevice struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	IsDefault bool   `json:"is_default"`
+}
+
+type AudioEnvStatus struct {
+	Devices             []AudioDevice `json:"devices"`
+	ActiveDeviceID      string        `json:"active_device_id"`
+	SystemVolumePercent int           `json:"system_volume_percent"`
+	SystemMuted         bool          `json:"system_muted"`
+	SpatialAudioActive  bool          `json:"spatial_audio_active"`
+}
+
 type PlayerSnapshot struct {
-	Playing        bool                 `json:"playing"`
-	PositionMs     int64                `json:"position_ms"`
-	DurationMs     int64                `json:"duration_ms"`
-	Volume         float64              `json:"volume"`
-	PlayMode       string               `json:"play_mode"`
-	Quality        string               `json:"quality"`
-	Current        *Track               `json:"current,omitempty"`
-	Queue          []Track              `json:"queue,omitempty"`
-	QueueIndex     int                  `json:"queue_index"`
-	OrigQueue      []Track              `json:"orig_queue,omitempty"`
-	OrigQueueIndex int                  `json:"orig_queue_index"`
-	Lyrics         []LyricLine          `json:"lyrics,omitempty"`
-	ActiveLine     int                  `json:"active_line"`
-	WordProgress   float64              `json:"word_progress"`
+	Playing             bool                 `json:"playing"`
+	PositionMs          int64                `json:"position_ms"`
+	DurationMs          int64                `json:"duration_ms"`
+	Volume              float64              `json:"volume"`
+	PlayMode            string               `json:"play_mode"`
+	Quality             string               `json:"quality"`
+	Current             *Track               `json:"current,omitempty"`
+	Queue               []Track              `json:"queue,omitempty"`
+	QueueIndex          int                  `json:"queue_index"`
+	OrigQueue           []Track              `json:"orig_queue,omitempty"`
+	OrigQueueIndex      int                  `json:"orig_queue_index"`
+	Lyrics              []LyricLine          `json:"lyrics,omitempty"`
+	LyricsVer           uint64               `json:"lyrics_ver,omitempty"`
+	ActiveLine          int                  `json:"active_line"`
+	WordProgress        float64              `json:"word_progress"`
 	LyricEnabled        bool                 `json:"lyric_enabled"`
 	LyricLocked         bool                 `json:"lyric_locked"`
 	LyricWidth          int                  `json:"lyric_width"`
@@ -110,12 +125,21 @@ type PlayerSnapshot struct {
 	LyricNormalColor    string               `json:"lyric_normal_color"`
 	LyricSubColor       string               `json:"lyric_sub_color"`
 	LyricOutlineColor   string               `json:"lyric_outline_color"`
+	LyricOutlineEnabled bool                 `json:"lyric_outline_enabled"`
+	LyricOutlineWidth   int                  `json:"lyric_outline_width"`
 	DoubleLine          bool                 `json:"double_line"`
 	TripleClick         bool                 `json:"triple_click"`
 	OffsetMs            int64                `json:"offset_ms"`
 	Theme               string               `json:"theme"`
 	DisableHWAccel      bool                 `json:"disable_hw_accel"`
 	ProxyMode           string               `json:"proxy_mode"`
+	UIFontFamily        string               `json:"ui_font_family"`
+	ShowClock           bool                 `json:"show_clock"`
+	AudioDeviceID       string               `json:"audio_device_id"`
+	AudioEnhancements   bool                 `json:"audio_enhancements"`
+	SystemVolumePercent int                  `json:"system_volume_percent"`
+	SystemMuted         bool                 `json:"system_muted"`
+	SpatialAudioActive  bool                 `json:"spatial_audio_active"`
 	CacheDir            string               `json:"cache_dir"`
 	CacheMaxMB          int64                `json:"cache_max_mb"`
 	CacheUsedBytes      int64                `json:"cache_used_bytes"`
@@ -152,9 +176,15 @@ type ControlRequest struct {
 	LyricNormalColor    string                `json:"lyric_normal_color,omitempty"`
 	LyricSubColor       string                `json:"lyric_sub_color,omitempty"`
 	LyricOutlineColor   string                `json:"lyric_outline_color,omitempty"`
+	LyricOutlineEnabled *bool                 `json:"lyric_outline_enabled,omitempty"`
+	LyricOutlineWidth   int                   `json:"lyric_outline_width,omitempty"`
 	Theme               string                `json:"theme,omitempty"`
 	DisableHWAccel      *bool                 `json:"disable_hw_accel,omitempty"`
 	ProxyMode           string                `json:"proxy_mode,omitempty"`
+	UIFontFamily        *string               `json:"ui_font_family,omitempty"`
+	ShowClock           *bool                 `json:"show_clock,omitempty"`
+	AudioDeviceID       string                `json:"audio_device_id,omitempty"`
+	AudioEnhancements   *bool                 `json:"audio_enhancements,omitempty"`
 	CacheDir            string                `json:"cache_dir,omitempty"`
 	CacheMaxMB          *int64                `json:"cache_max_mb,omitempty"`
 	HotkeyAction        string                `json:"hotkey_action,omitempty"`
@@ -396,6 +426,12 @@ func (c *Client) Fonts(ctx context.Context) ([]string, error) {
 	return res, err
 }
 
+func (c *Client) AudioStatus(ctx context.Context) (AudioEnvStatus, error) {
+	var res AudioEnvStatus
+	err := c.do(ctx, http.MethodGet, "/api/audio/status", nil, &res)
+	return res, err
+}
+
 func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapshot)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/events", nil)
 	if err != nil {
@@ -418,17 +454,18 @@ func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapsho
 	}
 	scanner := bufio.NewScanner(resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	dataPrefix := []byte("data:")
 	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data:") {
+		line := scanner.Bytes()
+		if !bytes.HasPrefix(line, dataPrefix) {
 			continue
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" {
+		payload := bytes.TrimSpace(line[len(dataPrefix):])
+		if len(payload) == 0 {
 			continue
 		}
 		var snap PlayerSnapshot
-		if err := json.Unmarshal([]byte(payload), &snap); err == nil {
+		if err := json.Unmarshal(payload, &snap); err == nil {
 			onSnapshot(snap)
 		}
 	}

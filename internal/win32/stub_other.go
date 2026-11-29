@@ -77,3 +77,27 @@ func ListSystemFonts() []string {
 func OpenFolder(dir string) error { return nil }
 
 func BrowseFolder(title, initialDir string) (string, bool) { return "", false }
+
+const AppUserModelID = "MusicFox"
+
+type AudioDeviceInfo struct {
+	ID        string
+	Name      string
+	IsDefault bool
+}
+
+func ResolveFontFiles(family string) (regularPath string, regularFaceIdx int, boldPath string, boldFaceIdx int, ok bool) {
+	return "", 0, "", 0, false
+}
+
+func QueryAudioEnv(selectedDeviceID string) (devices []AudioDeviceInfo, sysVolPct int, sysMuted bool, spatialActive bool) {
+	return []AudioDeviceInfo{{ID: "default", Name: "WASAPI: 系统默认输出设备", IsDefault: true}}, 100, false, false
+}
+
+func OpenSoundSettings(target string) error { return nil }
+
+func CreateShortcutWithAUMID(shortcutPath, targetExe, args, workDir, desc, iconPath string, iconIdx int, aumid string) error {
+	return nil
+}
+
+func EnsureAppIdentity(aumid, displayName, targetExe, iconPath string) {}

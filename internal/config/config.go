@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 )
@@ -31,6 +32,8 @@ type LyricConfig struct {
 	NormalColor        string  `json:"normal_color"`
 	SubColor           string  `json:"sub_color"`
 	OutlineColor       string  `json:"outline_color"`
+	OutlineEnabled     bool    `json:"outline_enabled"`
+	OutlineWidth       int     `json:"outline_width"`
 	DoubleLine         bool    `json:"double_line"`
 	ShowTranslation    bool    `json:"show_translation"`
 	TripleClickControl bool    `json:"triple_click_control"`
@@ -52,27 +55,82 @@ type HotkeysConfig struct {
 }
 
 type Config struct {
-	Quality        string        `json:"quality"`
-	Volume         float64       `json:"volume"`
-	PlayMode       string        `json:"play_mode"`        // list | single | shuffle
-	Theme          string        `json:"theme"`            // "light" (default) | "dark"
-	DisableHWAccel bool          `json:"disable_hw_accel"` // false (default) | true
-	ProxyMode      string        `json:"proxy_mode"`       // "direct" (default) | "system"
-	CacheDir       string        `json:"cache_dir"`        // persistent audio cache folder
-	CacheMaxMB     int64         `json:"cache_max_mb"`     // >0 max MB, 0 disabled, -1 unlimited
-	Lyric          LyricConfig   `json:"lyric"`
-	Hotkeys        HotkeysConfig `json:"hotkeys"`
+	Quality           string        `json:"quality"`
+	Volume            float64       `json:"volume"`
+	PlayMode          string        `json:"play_mode"`        // list | single | shuffle
+	Theme             string        `json:"theme"`            // "light" (default) | "dark"
+	DisableHWAccel    bool          `json:"disable_hw_accel"` // false (default) | true
+	ProxyMode         string        `json:"proxy_mode"`       // "direct" (default) | "system"
+	UIFontFamily      string        `json:"ui_font_family"`
+	ShowClock         bool          `json:"show_clock"`
+	AudioDeviceID     string        `json:"audio_device_id"`
+	AudioEnhancements bool          `json:"audio_enhancements"`
+	CacheDir          string        `json:"cache_dir"`    // persistent audio cache folder
+	CacheMaxMB        int64         `json:"cache_max_mb"` // >0 max MB, 0 disabled, -1 unlimited
+	Lyric             LyricConfig   `json:"lyric"`
+	Hotkeys           HotkeysConfig `json:"hotkeys"`
 }
 
-// DefaultCacheDir returns the default per-user local cache directory for audio files.
-func DefaultCacheDir() string {
+func absCleanPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(trimmed); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(trimmed)
+}
+
+// ExeDir returns the canonical absolute executable directory, or MUSICFOX_EXE_DIR when overridden.
+func ExeDir() string {
+	if env := strings.TrimSpace(os.Getenv("MUSICFOX_EXE_DIR")); env != "" {
+		return absCleanPath(env)
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		return absCleanPath(filepath.Dir(exe))
+	}
+	return ""
+}
+
+// IsPortableMode reports whether portable.mode exists beside the executable.
+func IsPortableMode() bool {
+	exeDir := ExeDir()
+	if exeDir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(exeDir, "portable.mode"))
+	return err == nil
+}
+
+func legacyDefaultCacheDir() string {
 	if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
-		return filepath.Join(base, "musicfox-gui", "cache")
+		return absCleanPath(filepath.Join(base, "musicfox-gui", "cache"))
+	}
+	return ""
+}
+
+func samePath(a, b string) bool {
+	ca := absCleanPath(a)
+	cb := absCleanPath(b)
+	if ca == "" || cb == "" {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
+// DefaultCacheDir returns the canonical absolute default audio cache directory beside the executable.
+func DefaultCacheDir() string {
+	if exeDir := ExeDir(); exeDir != "" {
+		return absCleanPath(filepath.Join(exeDir, "cache"))
 	}
 	if dir, err := DataDir(); err == nil {
-		return filepath.Join(dir, "cache")
+		return absCleanPath(filepath.Join(dir, "cache"))
 	}
-	return filepath.Join(os.TempDir(), "musicfox-gui-cache")
+	return absCleanPath(filepath.Join(os.TempDir(), "musicfox-gui-cache"))
 }
 
 type DaemonInfo struct {
@@ -84,7 +142,21 @@ type DaemonInfo struct {
 var fileMu sync.Mutex
 
 func DataDir() (string, error) {
-	base := os.Getenv("APPDATA")
+	if override := strings.TrimSpace(os.Getenv("MUSICFOX_DATA_DIR")); override != "" {
+		dir := absCleanPath(override)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	if IsPortableMode() {
+		dir := absCleanPath(filepath.Join(ExeDir(), "data"))
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	base := strings.TrimSpace(os.Getenv("APPDATA"))
 	if base == "" {
 		var err error
 		base, err = os.UserConfigDir()
@@ -92,7 +164,7 @@ func DataDir() (string, error) {
 			return "", err
 		}
 	}
-	dir := filepath.Join(base, "musicfox-gui")
+	dir := absCleanPath(filepath.Join(base, "musicfox-gui"))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
@@ -101,14 +173,18 @@ func DataDir() (string, error) {
 
 func DefaultConfig() Config {
 	return Config{
-		Quality:        "exhigh",
-		Volume:         0.8,
-		PlayMode:       "list",
-		Theme:          "light",
-		DisableHWAccel: false,
-		ProxyMode:      "direct",
-		CacheDir:       DefaultCacheDir(),
-		CacheMaxMB:     2048,
+		Quality:           "exhigh",
+		Volume:            0.8,
+		PlayMode:          "list",
+		Theme:             "light",
+		DisableHWAccel:    false,
+		ProxyMode:         "direct",
+		UIFontFamily:      "",
+		ShowClock:         true,
+		AudioDeviceID:     "default",
+		AudioEnhancements: false,
+		CacheDir:          DefaultCacheDir(),
+		CacheMaxMB:        2048,
 		Lyric: LyricConfig{
 			Enabled:            true,
 			Locked:             true,
@@ -122,6 +198,8 @@ func DefaultConfig() Config {
 			NormalColor:        "#F8FAFC",
 			SubColor:           "#CBD5E1",
 			OutlineColor:       "#080C14",
+			OutlineEnabled:     true,
+			OutlineWidth:       2,
 			DoubleLine:         true,
 			ShowTranslation:    true,
 			TripleClickControl: false,
@@ -162,6 +240,19 @@ func LoadConfig() Config {
 	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
 		cfg.ProxyMode = "direct"
 	}
+	cfg.UIFontFamily = strings.TrimSpace(cfg.UIFontFamily)
+	cfg.AudioDeviceID = strings.TrimSpace(cfg.AudioDeviceID)
+	if cfg.AudioDeviceID == "" {
+		cfg.AudioDeviceID = "default"
+	}
+	migratedCache := false
+	if legacyDir := legacyDefaultCacheDir(); legacyDir != "" && strings.TrimSpace(cfg.CacheDir) != "" && samePath(cfg.CacheDir, legacyDir) {
+		newDef := DefaultCacheDir()
+		if !samePath(cfg.CacheDir, newDef) {
+			cfg.CacheDir = newDef
+			migratedCache = true
+		}
+	}
 	NormalizeCacheConfig(&cfg)
 	NormalizeLyricConfig(&cfg.Lyric)
 	if cfg.Volume < 0 {
@@ -170,19 +261,20 @@ func LoadConfig() Config {
 	if cfg.Volume > 1 {
 		cfg.Volume = 1
 	}
+	if migratedCache {
+		_ = SaveConfig(cfg)
+	}
 	return cfg
 }
 
-// NormalizeCacheConfig normalizes audio cache directory and size limit.
+// NormalizeCacheConfig normalizes audio cache directory and size limit to canonical absolute paths.
 func NormalizeCacheConfig(c *Config) {
-	dir := strings.TrimSpace(c.CacheDir)
-	if dir != "" {
-		dir = filepath.Clean(dir)
+	trimmed := strings.TrimSpace(c.CacheDir)
+	if trimmed == "" || filepath.Clean(trimmed) == "." {
+		c.CacheDir = DefaultCacheDir()
+	} else {
+		c.CacheDir = absCleanPath(trimmed)
 	}
-	if dir == "" || dir == "." {
-		dir = DefaultCacheDir()
-	}
-	c.CacheDir = dir
 	if c.CacheMaxMB < -1 {
 		c.CacheMaxMB = 2048
 	}
@@ -213,6 +305,11 @@ func NormalizeLyricConfig(l *LyricConfig) {
 	l.NormalColor = NormalizeHexColor(l.NormalColor, "#F8FAFC")
 	l.SubColor = NormalizeHexColor(l.SubColor, "#CBD5E1")
 	l.OutlineColor = NormalizeHexColor(l.OutlineColor, "#080C14")
+	if l.OutlineWidth <= 0 {
+		l.OutlineWidth = 2
+	} else if l.OutlineWidth > 5 {
+		l.OutlineWidth = 5
+	}
 }
 
 // NormalizeFontWeight snaps a font weight to the nearest supported GDI weight step.

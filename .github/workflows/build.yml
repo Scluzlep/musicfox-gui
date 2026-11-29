@@ -43,39 +43,31 @@ jobs:
           GOARCH: amd64
         run: go test -tags noopengl -v -count=1 ./cmd/... ./internal/...
 
-      - name: Build Pure-Go Windows binaries
+      - name: Build release packages
         shell: pwsh
         env:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/MusicFox.exe ./cmd/musicfox
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -o dist/musicfox-core.exe ./cmd/musicfox-core
-          go build -trimpath -ldflags="-s -w -H=windowsgui" -tags noopengl -o dist/musicfox-ui.exe ./cmd/musicfox-ui
-          go build -trimpath -ldflags="-s -w" -o dist/musicfox-ctl.exe ./cmd/musicfox-ctl
-          Copy-Item README.md dist/README.md
+          $ver = if ("${{ github.ref }}" -like 'refs/tags/v*') { "${{ github.ref_name }}" } else { "v1.1.1" }
+          ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length
 
-      - name: Upload build artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MusicFox-windows-amd64
-          path: dist/*
+          path: |
+            dist/MusicFox-*-Setup.exe
+            dist/MusicFox-*-Portable.zip
           if-no-files-found: error
-
-      - name: Package and Publish Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        run: |
-          Compress-Archive -Path dist/* -DestinationPath "MusicFox-${{ github.ref_name }}-windows-amd64.zip" -Force
-        env:
-          GH_TOKEN: ${{ github.token }}
 
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: MusicFox-${{ github.ref_name }}-windows-amd64.zip
+          files: |
+            dist/MusicFox-${{ github.ref_name }}-windows-amd64-Setup.exe
+            dist/MusicFox-${{ github.ref_name }}-windows-amd64-Portable.zip
           generate_release_notes: true

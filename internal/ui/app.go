@@ -114,28 +114,32 @@ type frameView struct {
 	searchAlbums    []protocol.Album
 	searchArtists   []protocol.Artist
 
-	qrVisible          bool
-	qrOp               paint.ImageOp
-	qrReady            bool
-	qrStatus           string
-	queueOpen          bool
-	queueShowOrig      bool
-	createPlVisible    bool
-	createPlPrivate    bool
-	createPlSubmitting bool
-	recordingAction    string
-	lyricColorTarget   int
-	fontPickerVisible  bool
-	fontPickerLoading  bool
-	systemFonts        []string
-	filteredFonts      []string
-	winMode            app.WindowMode
-	routeAnim          float32
-	routeAnimDir       int
-	npAnim             float32
-	queueAnim          float32
-	ctxMenuAnim        float32
-	modalAnim          float32
+	qrVisible               bool
+	qrOp                    paint.ImageOp
+	qrReady                 bool
+	qrStatus                string
+	queueOpen               bool
+	queueShowOrig           bool
+	createPlVisible         bool
+	createPlPrivate         bool
+	createPlSubmitting      bool
+	recordingAction         string
+	lyricColorTarget        int
+	fontPickerVisible       bool
+	fontPickerLoading       bool
+	fontPickerTarget        string
+	systemFonts             []string
+	filteredFonts           []string
+	audioDevices            []protocol.AudioDevice
+	audioDeviceDropdownOpen bool
+	audioStatusLoading      bool
+	winMode                 app.WindowMode
+	routeAnim               float32
+	routeAnimDir            int
+	npAnim                  float32
+	queueAnim               float32
+	ctxMenuAnim             float32
+	modalAnim               float32
 }
 
 type trackRowWidgets struct {
@@ -183,6 +187,9 @@ type App struct {
 	pendingNav         *navEntry
 	pendingBack        bool
 	createPlDone       bool
+	pendingUIFont      *string
+	lastDrawPosMs      int64
+	lastDrawSweep      float64
 
 	volMu       sync.Mutex
 	volTarget   float64
@@ -196,25 +203,27 @@ type App struct {
 	queueOpen      bool
 
 	// Top bar & window chrome widgets
-	winMode        app.WindowMode
-	restoreW       unit.Dp
-	restoreH       unit.Dp
-	lastPxPerDp    float32
-	btnNavBack     widget.Clickable
-	btnNavForward  widget.Clickable
-	btnBrandHome   widget.Clickable
-	topNavClicks   [4]widget.Clickable
-	searchEditor   widget.Editor
-	btnSearchIcon  widget.Clickable
-	btnUserBadge   widget.Clickable
-	btnLogout      widget.Clickable
-	btnTopSettings widget.Clickable
-	btnWinMin      widget.Clickable
-	btnWinMax      widget.Clickable
-	btnWinClose    widget.Clickable
-	btnNpWinMin    widget.Clickable
-	btnNpWinMax    widget.Clickable
-	btnNpWinClose  widget.Clickable
+	winMode           app.WindowMode
+	preFullscreenMode app.WindowMode
+	restoreW          unit.Dp
+	restoreH          unit.Dp
+	lastPxPerDp       float32
+	btnNavBack        widget.Clickable
+	btnNavForward     widget.Clickable
+	btnBrandHome      widget.Clickable
+	topNavClicks      [4]widget.Clickable
+	searchEditor      widget.Editor
+	btnSearchIcon     widget.Clickable
+	btnUserBadge      widget.Clickable
+	btnLogout         widget.Clickable
+	btnTopSettings    widget.Clickable
+	btnTopFullscreen  widget.Clickable
+	btnWinMin         widget.Clickable
+	btnWinMax         widget.Clickable
+	btnWinClose       widget.Clickable
+	btnNpWinMin       widget.Clickable
+	btnNpWinMax       widget.Clickable
+	btnNpWinClose     widget.Clickable
 
 	// Home view state
 	homeLoaded         bool
@@ -372,26 +381,44 @@ type App struct {
 	pickingFolder      atomic.Bool
 
 	// Desktop lyric style controls
-	btnLyricSizeMinus   widget.Clickable
-	btnLyricSizePlus    widget.Clickable
-	lyricSizePresets    [4]widget.Clickable
-	btnLyricWidthMinus  widget.Clickable
-	btnLyricWidthPlus   widget.Clickable
-	lyricWidthPresets   [3]widget.Clickable
-	lyricWeightClicks   [6]widget.Clickable
-	btnLyricFontPicker  widget.Clickable
-	lyricFontQuick      [5]widget.Clickable
-	lyricColorTargets   [4]widget.Clickable
-	lyricColorSwatches  [10]widget.Clickable
-	lyricColorEditor    widget.Editor
-	btnLyricColorApply  widget.Clickable
-	lyricColorTarget    int
-	lastSyncedHexTarget int
-	lastSyncedHexVal    string
+	btnLyricSizeMinus       widget.Clickable
+	btnLyricSizePlus        widget.Clickable
+	lyricSizePresets        [4]widget.Clickable
+	btnLyricWidthMinus      widget.Clickable
+	btnLyricWidthPlus       widget.Clickable
+	lyricWidthPresets       [3]widget.Clickable
+	lyricWeightClicks       [6]widget.Clickable
+	btnLyricFontPicker      widget.Clickable
+	lyricFontQuick          [5]widget.Clickable
+	btnLyricOutlineOn       widget.Clickable
+	btnLyricOutlineOff      widget.Clickable
+	lyricOutlineWidthClicks [5]widget.Clickable
+	lyricColorTargets       [4]widget.Clickable
+	lyricColorSwatches      [10]widget.Clickable
+	lyricColorEditor        widget.Editor
+	btnLyricColorApply      widget.Clickable
+	lyricColorTarget        int
+	lastSyncedHexTarget     int
+	lastSyncedHexVal        string
+
+	// UI font & audio output settings
+	btnUIFontPicker         widget.Clickable
+	btnUIFontDefault        widget.Clickable
+	audioStatusLoading      bool
+	audioDevices            []protocol.AudioDevice
+	audioDeviceDropdownOpen bool
+	btnAudioDeviceToggle    widget.Clickable
+	audioDeviceClicks       []widget.Clickable
+	btnAudioRefresh         widget.Clickable
+	btnSpatialAudioInfo     widget.Clickable
+	btnAudioEnhOn           widget.Clickable
+	btnAudioEnhOff          widget.Clickable
+	btnAudioEnhInfo         widget.Clickable
 
 	// Font picker modal
 	fontPickerVisible  bool
 	fontPickerLoading  bool
+	fontPickerTarget   string
 	systemFonts        []string
 	filteredFonts      []string
 	fontSearchQuery    string
@@ -427,14 +454,19 @@ type App struct {
 	btnCloseQR     widget.Clickable
 
 	// Bottom bar & Now playing controls
-	seekFloat      widget.Float
-	seeking        bool
-	seekPreview    float32
-	volFloat       widget.Float
-	volDragging    bool
-	volLastSentAt  time.Time
-	volLastSentVal float32
-	volHoldUntil   time.Time
+	seekFloat        widget.Float
+	seeking          bool
+	seekPreview      float32
+	volFloat         widget.Float
+	volDragging      bool
+	volLastSentAt    time.Time
+	volLastSentVal   float32
+	volHoldUntil     time.Time
+	miniVolScrollTag byte
+	npVolScrollTag   byte
+	btnMiniMute      widget.Clickable
+	btnNpMute        widget.Clickable
+	preMuteVol       float64
 
 	btnMiniCover   widget.Clickable
 	btnMiniTitle   widget.Clickable
@@ -449,16 +481,18 @@ type App struct {
 	btnMiniQueue   widget.Clickable
 	btnMiniExpand  widget.Clickable
 
-	btnNpCollapse  widget.Clickable
-	btnNpShowLyric widget.Clickable
-	btnNpLock      widget.Clickable
-	btnNpQuality   widget.Clickable
-	btnNpArtist    widget.Clickable
-	btnNpHeart     widget.Clickable
-	btnNpMode      widget.Clickable
-	btnNpPrev      widget.Clickable
-	btnNpPlay      widget.Clickable
-	btnNpNext      widget.Clickable
+	btnNpCollapse   widget.Clickable
+	btnNpShowLyric  widget.Clickable
+	btnNpLock       widget.Clickable
+	btnNpQuality    widget.Clickable
+	btnNpClock      widget.Clickable
+	btnNpFullscreen widget.Clickable
+	btnNpArtist     widget.Clickable
+	btnNpHeart      widget.Clickable
+	btnNpMode       widget.Clickable
+	btnNpPrev       widget.Clickable
+	btnNpPlay       widget.Clickable
+	btnNpNext       widget.Clickable
 
 	lyricList      widget.List
 	lyricClicks    []widget.Clickable
@@ -481,9 +515,13 @@ func Run(client *protocol.Client) {
 			app.MinSize(unit.Dp(860), unit.Dp(580)),
 		)
 
+		preMuteVol := cfg.Volume
+		if preMuteVol <= 0.01 {
+			preMuteVol = 0.5
+		}
 		a := &App{
 			win:                w,
-			th:                 NewTheme(),
+			th:                 NewTheme(cfg.UIFontFamily),
 			icons:              NewIcons(),
 			client:             client,
 			bootDisableHWAccel: cfg.DisableHWAccel,
@@ -491,6 +529,10 @@ func Run(client *protocol.Client) {
 				Theme:               cfg.Theme,
 				DisableHWAccel:      cfg.DisableHWAccel,
 				ProxyMode:           cfg.ProxyMode,
+				UIFontFamily:        cfg.UIFontFamily,
+				ShowClock:           cfg.ShowClock,
+				AudioDeviceID:       cfg.AudioDeviceID,
+				AudioEnhancements:   cfg.AudioEnhancements,
 				CacheDir:            cfg.CacheDir,
 				CacheMaxMB:          cfg.CacheMaxMB,
 				Quality:             cfg.Quality,
@@ -506,6 +548,8 @@ func Run(client *protocol.Client) {
 				LyricNormalColor:    cfg.Lyric.NormalColor,
 				LyricSubColor:       cfg.Lyric.SubColor,
 				LyricOutlineColor:   cfg.Lyric.OutlineColor,
+				LyricOutlineEnabled: cfg.Lyric.OutlineEnabled,
+				LyricOutlineWidth:   cfg.Lyric.OutlineWidth,
 				DoubleLine:          cfg.Lyric.DoubleLine,
 				TripleClick:         cfg.Lyric.TripleClickControl,
 				OffsetMs:            cfg.Lyric.OffsetMs,
@@ -516,9 +560,12 @@ func Run(client *protocol.Client) {
 			exploreCategory:     "全部",
 			searchType:          1,
 			coverScale:          0.92,
+			preFullscreenMode:   app.Windowed,
 			restoreW:            unit.Dp(1120),
 			restoreH:            unit.Dp(740),
 			lastPxPerDp:         1.0,
+			preMuteVol:          preMuteVol,
+			fontPickerTarget:    "lyric",
 			lastAnimTime:        time.Now(),
 			uiAnimTime:          time.Now(),
 			routeAnim:           1,
@@ -766,7 +813,37 @@ func (a *App) loadRouteData(e navEntry) {
 				a.loadArtistDetail(*e.artist)
 			}
 		}
+	case routeSettings:
+		a.refreshAudioStatus()
 	}
+}
+
+func (a *App) refreshAudioStatus() {
+	a.mu.Lock()
+	if a.audioStatusLoading {
+		a.mu.Unlock()
+		return
+	}
+	a.audioStatusLoading = true
+	a.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := a.client.AudioStatus(ctx)
+		a.mu.Lock()
+		a.audioStatusLoading = false
+		if err == nil {
+			a.audioDevices = append([]protocol.AudioDevice(nil), st.Devices...)
+			if st.ActiveDeviceID != "" {
+				a.snap.AudioDeviceID = st.ActiveDeviceID
+			}
+			a.snap.SystemVolumePercent = st.SystemVolumePercent
+			a.snap.SystemMuted = st.SystemMuted
+			a.snap.SpatialAudioActive = st.SpatialAudioActive
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}()
 }
 
 func (a *App) snapshotView() frameView {
@@ -774,74 +851,78 @@ func (a *App) snapshotView() frameView {
 	defer a.mu.Unlock()
 	pal := paletteForTheme(a.snap.Theme)
 	return frameView{
-		pal:                  pal,
-		snap:                 a.snap,
-		asyncErr:             a.asyncErr,
-		bootDisableHWAccel:   a.bootDisableHWAccel,
-		hwAccelToggled:       a.hwAccelToggled,
-		route:                a.currentEntry().kind,
-		homeLoaded:           a.homeLoaded,
-		homeLoading:          a.homeLoading,
-		dailySongs:           a.dailySongs,
-		dailyLoading:         a.dailyLoading,
-		recommendPlaylists:   a.recommendPlaylists,
-		toplists:             a.toplists,
-		fmTracks:             a.fmTracks,
-		fmIndex:              a.fmIndex,
-		fmLoading:            a.fmLoading,
-		exploreCategory:      a.exploreCategory,
-		exploreLoadedCat:     a.exploreLoadedCat,
-		exploreLoading:       a.exploreLoading,
-		explorePlaylists:     a.explorePlaylists,
-		likedLoaded:          a.likedLoaded,
-		likedLoading:         a.likedLoading,
-		likedTracks:          a.likedTracks,
-		playlistsLoaded:      a.playlistsLoaded,
-		playlistsLoading:     a.playlistsLoading,
-		playlists:            a.playlists,
-		selectedPlaylist:     a.selectedPlaylist,
-		playlistTracks:       a.playlistTracks,
-		playlistTrackLoading: a.playlistTrackLoading,
-		selectedAlbum:        a.selectedAlbum,
-		albumTracks:          a.albumTracks,
-		albumLoading:         a.albumLoading,
-		selectedArtist:       a.selectedArtist,
-		artistTracks:         a.artistTracks,
-		artistLoading:        a.artistLoading,
-		cloudLoaded:          a.cloudLoaded,
-		cloudLoading:         a.cloudLoading,
-		cloudTotal:           a.cloudTotal,
-		cloudHasMore:         a.cloudHasMore,
-		cloudTracks:          a.cloudTracks,
-		searchQuery:          a.searchQuery,
-		searchType:           a.searchType,
-		searchLoading:        a.searchLoading,
-		searchSongs:          a.searchSongs,
-		searchPlaylists:      a.searchPlaylists,
-		searchAlbums:         a.searchAlbums,
-		searchArtists:        a.searchArtists,
-		qrVisible:            a.qrVisible,
-		qrOp:                 a.qrOp,
-		qrReady:              a.qrReady,
-		qrStatus:             a.qrStatus,
-		queueOpen:            a.queueOpen,
-		queueShowOrig:        a.queueShowOrig,
-		createPlVisible:      a.createPlVisible,
-		createPlPrivate:      a.createPlPrivate,
-		createPlSubmitting:   a.createPlSubmitting,
-		recordingAction:      a.recordingAction,
-		lyricColorTarget:     a.lyricColorTarget,
-		fontPickerVisible:    a.fontPickerVisible,
-		fontPickerLoading:    a.fontPickerLoading,
-		systemFonts:          a.systemFonts,
-		filteredFonts:        a.filteredFonts,
-		winMode:              a.winMode,
-		routeAnim:            a.routeAnim,
-		routeAnimDir:         a.routeAnimDir,
-		npAnim:               a.npAnim,
-		queueAnim:            a.queueAnim,
-		ctxMenuAnim:          a.ctxMenuAnim,
-		modalAnim:            a.modalAnim,
+		pal:                     pal,
+		snap:                    a.snap,
+		asyncErr:                a.asyncErr,
+		bootDisableHWAccel:      a.bootDisableHWAccel,
+		hwAccelToggled:          a.hwAccelToggled,
+		route:                   a.currentEntry().kind,
+		homeLoaded:              a.homeLoaded,
+		homeLoading:             a.homeLoading,
+		dailySongs:              a.dailySongs,
+		dailyLoading:            a.dailyLoading,
+		recommendPlaylists:      a.recommendPlaylists,
+		toplists:                a.toplists,
+		fmTracks:                a.fmTracks,
+		fmIndex:                 a.fmIndex,
+		fmLoading:               a.fmLoading,
+		exploreCategory:         a.exploreCategory,
+		exploreLoadedCat:        a.exploreLoadedCat,
+		exploreLoading:          a.exploreLoading,
+		explorePlaylists:        a.explorePlaylists,
+		likedLoaded:             a.likedLoaded,
+		likedLoading:            a.likedLoading,
+		likedTracks:             a.likedTracks,
+		playlistsLoaded:         a.playlistsLoaded,
+		playlistsLoading:        a.playlistsLoading,
+		playlists:               a.playlists,
+		selectedPlaylist:        a.selectedPlaylist,
+		playlistTracks:          a.playlistTracks,
+		playlistTrackLoading:    a.playlistTrackLoading,
+		selectedAlbum:           a.selectedAlbum,
+		albumTracks:             a.albumTracks,
+		albumLoading:            a.albumLoading,
+		selectedArtist:          a.selectedArtist,
+		artistTracks:            a.artistTracks,
+		artistLoading:           a.artistLoading,
+		cloudLoaded:             a.cloudLoaded,
+		cloudLoading:            a.cloudLoading,
+		cloudTotal:              a.cloudTotal,
+		cloudHasMore:            a.cloudHasMore,
+		cloudTracks:             a.cloudTracks,
+		searchQuery:             a.searchQuery,
+		searchType:              a.searchType,
+		searchLoading:           a.searchLoading,
+		searchSongs:             a.searchSongs,
+		searchPlaylists:         a.searchPlaylists,
+		searchAlbums:            a.searchAlbums,
+		searchArtists:           a.searchArtists,
+		qrVisible:               a.qrVisible,
+		qrOp:                    a.qrOp,
+		qrReady:                 a.qrReady,
+		qrStatus:                a.qrStatus,
+		queueOpen:               a.queueOpen,
+		queueShowOrig:           a.queueShowOrig,
+		createPlVisible:         a.createPlVisible,
+		createPlPrivate:         a.createPlPrivate,
+		createPlSubmitting:      a.createPlSubmitting,
+		recordingAction:         a.recordingAction,
+		lyricColorTarget:        a.lyricColorTarget,
+		fontPickerVisible:       a.fontPickerVisible,
+		fontPickerLoading:       a.fontPickerLoading,
+		fontPickerTarget:        a.fontPickerTarget,
+		systemFonts:             a.systemFonts,
+		filteredFonts:           a.filteredFonts,
+		audioDevices:            append([]protocol.AudioDevice(nil), a.audioDevices...),
+		audioDeviceDropdownOpen: a.audioDeviceDropdownOpen,
+		audioStatusLoading:      a.audioStatusLoading,
+		winMode:                 a.winMode,
+		routeAnim:               a.routeAnim,
+		routeAnimDir:            a.routeAnimDir,
+		npAnim:                  a.npAnim,
+		queueAnim:               a.queueAnim,
+		ctxMenuAnim:             a.ctxMenuAnim,
+		modalAnim:               a.modalAnim,
 	}
 }
 
@@ -890,6 +971,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			key.Filter{Name: key.NameF4},
 			key.Filter{Name: key.NameF5},
 			key.Filter{Name: key.NameF6},
+			key.Filter{Name: key.NameF11},
+			key.Filter{Name: key.NameF12},
 		)
 		if !ok {
 			break
@@ -902,6 +985,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		case key.NameEscape:
 			a.mu.Lock()
 			qrOpen := a.qrVisible
+			isFullscreen := a.winMode == app.Fullscreen
 			a.mu.Unlock()
 			switch {
 			case a.ctxMenu != nil:
@@ -916,6 +1000,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.createPlVisible = false
 			case a.queueOpen:
 				a.queueOpen = false
+			case isFullscreen:
+				a.toggleFullscreen()
 			case a.showNowPlaying:
 				a.showNowPlaying = false
 			}
@@ -932,6 +1018,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		case key.NameF6:
 			a.queueOpen = false
 			a.showNowPlaying = !a.showNowPlaying
+		case key.NameF11, key.NameF12:
+			a.toggleFullscreen()
 		}
 	}
 }
@@ -1086,8 +1174,13 @@ func (a *App) renderFrame(gtx layout.Context) {
 	a.pendingBack = false
 	createDone := a.createPlDone
 	a.createPlDone = false
+	pendingUIFont := a.pendingUIFont
+	a.pendingUIFont = nil
 	a.mu.Unlock()
 
+	if pendingUIFont != nil {
+		UpdateThemeFont(a.th, *pendingUIFont)
+	}
 	if createDone {
 		a.createPlVisible = false
 		a.createPlEditor.SetText("")
@@ -1107,7 +1200,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 	for {
 		ev, ok := gtx.Event(pointer.Filter{
 			Target: &a.rootPtrTag,
-			Kinds:  pointer.Press | pointer.Move,
+			Kinds:  pointer.Press,
 		})
 		if !ok {
 			break
@@ -1156,6 +1249,10 @@ func (a *App) renderFrame(gtx layout.Context) {
 	}
 
 	v := a.snapshotView()
+	a.mu.Lock()
+	a.lastDrawPosMs = v.snap.PositionMs
+	a.lastDrawSweep = v.snap.WordProgress
+	a.mu.Unlock()
 	applyThemePalette(a.th, v.pal)
 	a.covers.SetProxyMode(v.snap.ProxyMode)
 
@@ -1271,10 +1368,17 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 	if s.OrigQueue == nil && len(a.snap.OrigQueue) > 0 && !a.queueCleared && (s.OrigQueueIndex >= 0 || len(a.snap.Queue) > 0 || s.Current != nil) {
 		s.OrigQueue = a.snap.OrigQueue
 	}
+	if s.Lyrics == nil && s.LyricsVer == a.snap.LyricsVer && len(a.snap.Lyrics) > 0 {
+		s.Lyrics = a.snap.Lyrics
+	}
 	if s.Queue != nil {
 		a.queueCleared = len(s.Queue) == 0 && len(s.OrigQueue) == 0
 	}
 	prevSnap := a.snap
+	if s.UIFontFamily != prevSnap.UIFontFamily {
+		f := s.UIFontFamily
+		a.pendingUIFont = &f
+	}
 	prevUID := int64(0)
 	if a.snap.User != nil {
 		prevUID = a.snap.User.UserID
@@ -1293,7 +1397,11 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 		a.cloudLoaded = false
 		a.exploreLoadedCat = ""
 	}
-	changed := userChanged || snapshotUIChanged(prevSnap, s)
+	changed := (userChanged && a.winMode != app.Minimized) || shouldInvalidateSnapshot(prevSnap, s, a.winMode, a.showNowPlaying, a.lastDrawPosMs, a.lastDrawSweep)
+	if changed {
+		a.lastDrawPosMs = s.PositionMs
+		a.lastDrawSweep = s.WordProgress
+	}
 	a.mu.Unlock()
 	if changed {
 		a.invalidate()
@@ -1306,9 +1414,8 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 	}
 }
 
-func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
+func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 	if a.Playing != b.Playing ||
-		a.PositionMs != b.PositionMs ||
 		a.DurationMs != b.DurationMs ||
 		math.Abs(a.Volume-b.Volume) > 1e-4 ||
 		a.PlayMode != b.PlayMode ||
@@ -1318,7 +1425,7 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 		len(a.Queue) != len(b.Queue) ||
 		len(a.OrigQueue) != len(b.OrigQueue) ||
 		a.ActiveLine != b.ActiveLine ||
-		math.Abs(a.WordProgress-b.WordProgress) > 0.005 ||
+		a.LyricsVer != b.LyricsVer ||
 		len(a.Lyrics) != len(b.Lyrics) ||
 		a.LyricEnabled != b.LyricEnabled ||
 		a.LyricLocked != b.LyricLocked ||
@@ -1330,12 +1437,21 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 		a.LyricNormalColor != b.LyricNormalColor ||
 		a.LyricSubColor != b.LyricSubColor ||
 		a.LyricOutlineColor != b.LyricOutlineColor ||
+		a.LyricOutlineEnabled != b.LyricOutlineEnabled ||
+		a.LyricOutlineWidth != b.LyricOutlineWidth ||
 		a.DoubleLine != b.DoubleLine ||
 		a.TripleClick != b.TripleClick ||
 		a.OffsetMs != b.OffsetMs ||
 		a.Theme != b.Theme ||
 		a.DisableHWAccel != b.DisableHWAccel ||
 		a.ProxyMode != b.ProxyMode ||
+		a.UIFontFamily != b.UIFontFamily ||
+		a.ShowClock != b.ShowClock ||
+		a.AudioDeviceID != b.AudioDeviceID ||
+		a.AudioEnhancements != b.AudioEnhancements ||
+		a.SystemVolumePercent != b.SystemVolumePercent ||
+		a.SystemMuted != b.SystemMuted ||
+		a.SpatialAudioActive != b.SpatialAudioActive ||
 		a.CacheDir != b.CacheDir ||
 		a.CacheMaxMB != b.CacheMaxMB ||
 		a.CacheUsedBytes != b.CacheUsedBytes ||
@@ -1369,6 +1485,30 @@ func snapshotUIChanged(a, b protocol.PlayerSnapshot) bool {
 		}
 	}
 	return false
+}
+
+func shouldInvalidateSnapshot(prev, next protocol.PlayerSnapshot, winMode app.WindowMode, showNowPlaying bool, lastDrawPosMs int64, lastDrawSweep float64) bool {
+	if next.Quitting {
+		return true
+	}
+	if winMode == app.Minimized {
+		return false
+	}
+	if snapshotStructuralChanged(prev, next) {
+		return true
+	}
+	if !showNowPlaying {
+		diff := next.PositionMs - lastDrawPosMs
+		if diff < 0 {
+			diff = -diff
+		}
+		return diff >= 500
+	}
+	hasYRC := next.ActiveLine >= 0 && next.ActiveLine < len(next.Lyrics) && len(next.Lyrics[next.ActiveLine].Words) > 0
+	if hasYRC {
+		return math.Abs(next.WordProgress-lastDrawSweep) >= 0.008 || (next.PositionMs/1000 != lastDrawPosMs/1000)
+	}
+	return next.PositionMs/1000 != lastDrawPosMs/1000
 }
 
 func (a *App) subscribeLoop(ctx context.Context) {
@@ -1640,19 +1780,64 @@ func (a *App) minimizeWindow() {
 
 func (a *App) toggleMaximizeWindow() {
 	a.mu.Lock()
-	isMax := a.winMode == app.Maximized
+	curMode := a.winMode
 	rw, rh := a.restoreW, a.restoreH
 	a.mu.Unlock()
+	if curMode == app.Fullscreen {
+		a.toggleFullscreen()
+		return
+	}
+	if a.win == nil {
+		return
+	}
 	if rw < 860 {
 		rw = 1120
 	}
 	if rh < 580 {
 		rh = 740
 	}
-	if isMax {
+	if curMode == app.Maximized {
 		a.win.Option(app.Size(rw, rh))
 	} else {
 		a.win.Option(app.Maximized.Option())
+	}
+}
+
+func (a *App) toggleFullscreen() {
+	a.mu.Lock()
+	curMode := a.winMode
+	preMode := a.preFullscreenMode
+	rw, rh := a.restoreW, a.restoreH
+	if curMode != app.Fullscreen {
+		if curMode == app.Maximized {
+			a.preFullscreenMode = app.Maximized
+		} else {
+			a.preFullscreenMode = app.Windowed
+		}
+		a.winMode = app.Fullscreen
+	} else {
+		if preMode != app.Maximized {
+			preMode = app.Windowed
+		}
+		a.winMode = preMode
+	}
+	a.mu.Unlock()
+
+	if a.win == nil {
+		return
+	}
+	if rw < 860 {
+		rw = 1120
+	}
+	if rh < 580 {
+		rh = 740
+	}
+	if curMode != app.Fullscreen {
+		a.win.Option(app.Fullscreen.Option())
+	} else if preMode == app.Maximized {
+		a.win.Option(app.Maximized.Option())
+	} else {
+		a.win.Option(app.Windowed.Option(), app.Size(rw, rh))
 	}
 }
 
@@ -2470,9 +2655,13 @@ func (a *App) closeQRModal() {
 	}
 }
 
-func (a *App) openFontPicker(curFamily string) {
+func (a *App) openFontPicker(curFamily, target string) {
+	if target != "ui" {
+		target = "lyric"
+	}
 	a.mu.Lock()
 	a.fontPickerVisible = true
+	a.fontPickerTarget = target
 	a.fontCustomEditor.SetText(curFamily)
 	needLoad := len(a.systemFonts) == 0 && !a.fontPickerLoading
 	if needLoad {

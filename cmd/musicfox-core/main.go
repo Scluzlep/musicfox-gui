@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
@@ -40,8 +41,17 @@ type coreService struct {
 	qm         playbackQueue
 	current    *protocol.Track
 	lyrics     []protocol.LyricLine
+	lyricsVer  uint64
 	statusNote string
 	likeVer    uint64
+
+	audioMu         sync.RWMutex
+	audioDevices    []protocol.AudioDevice
+	sysVolPct       int
+	sysMuted        bool
+	spatialActive   bool
+	lastAudioPoll   time.Time
+	audioRefreshing atomic.Bool
 
 	subMu       sync.Mutex
 	subscribers map[chan protocol.PlayerSnapshot]struct{}
@@ -58,7 +68,7 @@ type persistedQueue struct {
 
 func main() {
 	win32.EnableDPIAwareness()
-	win32.SetAppUserModelID("MusicFox")
+	win32.SetAppUserModelID(win32.AppUserModelID)
 
 	if len(os.Args) > 1 && os.Args[1] == "--elevated-relaunch" {
 		var oldPID int
@@ -100,6 +110,7 @@ func main() {
 		os.Exit(1)
 	}
 	cfg := config.LoadConfig()
+	config.NormalizeCacheConfig(&cfg)
 	netease.ApplyProxyMode(cfg.ProxyMode)
 	ncm := netease.NewClient(jar)
 
@@ -110,13 +121,21 @@ func main() {
 		quitCh:      make(chan struct{}),
 		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
 		qm:          playbackQueue{activeIdx: -1},
+		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
 	svc.player.SetProxyMode(cfg.ProxyMode)
-	if err := svc.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, svc.broadcastSnapshot); err != nil {
-		cfg.CacheDir = config.DefaultCacheDir()
-		_ = svc.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, svc.broadcastSnapshot)
-	}
+	_ = svc.player.SetOutputConfig(cfg.AudioDeviceID, cfg.AudioEnhancements)
+
+	svc.initCacheDir(&cfg)
+	svc.cfg = cfg
+
+	go func() {
+		targetExe := resolveIdentityExe()
+		win32.EnsureAppIdentity(win32.AppUserModelID, "MusicFox", targetExe, targetExe)
+	}()
+	go svc.refreshAudioEnv()
+
 	svc.loadSavedQueue()
 	svc.smtcCtrl = smtc.New(smtc.Callbacks{
 		OnPlay: svc.playOrResume,
@@ -284,6 +303,99 @@ func (s *coreService) refreshQueueLikeFlags() {
 	s.broadcastFullSnapshot()
 }
 
+func resolveIdentityExe() string {
+	exeDir := config.ExeDir()
+	if exeDir != "" {
+		launcher := filepath.Join(exeDir, "MusicFox.exe")
+		if _, err := os.Stat(launcher); err == nil {
+			return launcher
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		return exe
+	}
+	return ""
+}
+
+func (s *coreService) initCacheDir(cfg *config.Config) {
+	if err := os.MkdirAll(cfg.CacheDir, 0o755); err != nil {
+		cfg.CacheDir = config.DefaultCacheDir()
+		_ = os.MkdirAll(cfg.CacheDir, 0o755)
+		_ = config.SaveConfig(*cfg)
+	}
+	if err := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, s.broadcastSnapshot); err != nil {
+		cfg.CacheDir = config.DefaultCacheDir()
+		_ = os.MkdirAll(cfg.CacheDir, 0o755)
+		if cfgErr := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, s.broadcastSnapshot); cfgErr == nil {
+			_ = config.SaveConfig(*cfg)
+		}
+	}
+}
+
+func (s *coreService) hasSubscribers() bool {
+	s.subMu.Lock()
+	n := len(s.subscribers)
+	s.subMu.Unlock()
+	return n > 0
+}
+
+func (s *coreService) refreshAudioEnv() (protocol.AudioEnvStatus, bool) {
+	s.mu.RLock()
+	selID := s.cfg.AudioDeviceID
+	s.mu.RUnlock()
+
+	rawDevs, volPct, muted, spatial := win32.QueryAudioEnv(selID)
+	devs := make([]protocol.AudioDevice, 0, len(rawDevs))
+	for _, d := range rawDevs {
+		devs = append(devs, protocol.AudioDevice{
+			ID:        d.ID,
+			Name:      d.Name,
+			IsDefault: d.IsDefault,
+		})
+	}
+	activeID := selID
+	if s.player != nil {
+		if a := s.player.ActiveDeviceID(); a != "" {
+			activeID = a
+		}
+	}
+
+	s.audioMu.Lock()
+	changed := s.sysVolPct != volPct || s.sysMuted != muted || s.spatialActive != spatial
+	s.audioDevices = devs
+	s.sysVolPct = volPct
+	s.sysMuted = muted
+	s.spatialActive = spatial
+	s.lastAudioPoll = time.Now()
+	s.audioMu.Unlock()
+
+	return protocol.AudioEnvStatus{
+		Devices:             devs,
+		ActiveDeviceID:      activeID,
+		SystemVolumePercent: volPct,
+		SystemMuted:         muted,
+		SpatialAudioActive:  spatial,
+	}, changed
+}
+
+func (s *coreService) maybePollAudioEnv() {
+	if !s.hasSubscribers() {
+		return
+	}
+	s.audioMu.RLock()
+	due := time.Since(s.lastAudioPoll) >= 5*time.Second
+	s.audioMu.RUnlock()
+	if !due || !s.audioRefreshing.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer s.audioRefreshing.Store(false)
+		if _, changed := s.refreshAudioEnv(); changed && s.hasSubscribers() {
+			s.broadcastSnapshot()
+		}
+	}()
+}
+
 func (s *coreService) tickerLoop() {
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
@@ -295,17 +407,13 @@ func (s *coreService) tickerLoop() {
 		case <-s.quitCh:
 			return
 		case <-ticker.C:
+			s.maybePollAudioEnv()
 			playing := s.player.IsPlaying()
 			if !playing {
 				if wasPlaying {
 					wasPlaying = false
 					idleTicks = 0
-					snap := s.buildSnapshot(true)
-					s.pushOverlay(snap)
-					if s.smtcCtrl != nil {
-						s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
-					}
-					s.broadcast(snap)
+					s.broadcastSnapshot()
 					continue
 				}
 				idleTicks++
@@ -318,12 +426,7 @@ func (s *coreService) tickerLoop() {
 
 			wasPlaying = true
 			idleTicks = 0
-			snap := s.buildSnapshot(true)
-			s.pushOverlay(snap)
-			if s.smtcCtrl != nil {
-				s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
-			}
-			s.broadcast(snap)
+			s.broadcastSnapshot()
 		}
 	}
 }
@@ -339,38 +442,19 @@ func (s *coreService) syncSMTCTrack(tr *protocol.Track) {
 	s.smtcCtrl.UpdateTrack(tr.ID, tr.Name, tr.Artist, tr.Album, tr.PicURL)
 }
 
-func (s *coreService) pushOverlay(snap protocol.PlayerSnapshot) {
+func (s *coreService) pushOverlayState(ov win32.OverlayState) {
 	if s.winMgr == nil {
 		return
 	}
-	var line1, line2 string
-	if snap.ActiveLine >= 0 && snap.ActiveLine < len(snap.Lyrics) {
-		cur := snap.Lyrics[snap.ActiveLine]
-		line1 = cur.Text
-		if snap.DoubleLine {
-			if cur.Translation != "" {
-				line2 = cur.Translation
-			} else if snap.ActiveLine+1 < len(snap.Lyrics) {
-				line2 = snap.Lyrics[snap.ActiveLine+1].Text
-			}
-		}
-	} else if snap.Current != nil && len(snap.Lyrics) == 0 {
-		line1 = snap.Current.Name
-		if snap.DoubleLine {
-			line2 = snap.Current.Artist
-		}
-	}
-	s.winMgr.UpdateLyric(win32.OverlayState{
-		Line1:      line1,
-		Line2:      line2,
-		SweepRatio: snap.WordProgress,
-		Locked:     snap.LyricLocked,
-		DoubleLine: snap.DoubleLine,
-		Playing:    snap.Playing,
-	})
+	s.winMgr.UpdateLyric(ov)
 }
 
 func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
+	snap, _ := s.buildSnapshotAndOverlay(lite)
+	return snap
+}
+
+func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapshot, win32.OverlayState) {
 	posMs, durMs, playing := s.player.PositionMs()
 
 	s.mu.RLock()
@@ -380,6 +464,33 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		durMs = s.current.DurationMs
 	}
 	activeLine, sweep := lyric.ComputeProgress(s.lyrics, posMs+s.cfg.Lyric.OffsetMs)
+
+	var line1, line2 string
+	if activeLine >= 0 && activeLine < len(s.lyrics) {
+		cur := s.lyrics[activeLine]
+		line1 = cur.Text
+		if s.cfg.Lyric.DoubleLine {
+			if cur.Translation != "" {
+				line2 = cur.Translation
+			} else if activeLine+1 < len(s.lyrics) {
+				line2 = s.lyrics[activeLine+1].Text
+			}
+		}
+	} else if s.current != nil && len(s.lyrics) == 0 {
+		line1 = s.current.Name
+		if s.cfg.Lyric.DoubleLine {
+			line2 = s.current.Artist
+		}
+	}
+
+	ov := win32.OverlayState{
+		Line1:      line1,
+		Line2:      line2,
+		SweepRatio: sweep,
+		Locked:     s.cfg.Lyric.Locked,
+		DoubleLine: s.cfg.Lyric.DoubleLine,
+		Playing:    playing,
+	}
 
 	var curCopy *protocol.Track
 	if s.current != nil {
@@ -393,22 +504,28 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		userCopy = &u
 	}
 
+	s.audioMu.RLock()
+	sysVolPct := s.sysVolPct
+	sysMuted := s.sysMuted
+	spatialActive := s.spatialActive
+	s.audioMu.RUnlock()
+
 	actIdx := s.qm.ActiveIndex(s.cfg.PlayMode)
 	origIdx := s.qm.OrigIndexFor(curCopy, s.cfg.PlayMode)
 	cacheStats := s.player.CacheStats()
 	snap := protocol.PlayerSnapshot{
-		Playing:        playing,
-		PositionMs:     posMs,
-		DurationMs:     durMs,
-		Volume:         s.player.Volume(),
-		PlayMode:       s.cfg.PlayMode,
-		Quality:        s.cfg.Quality,
-		Current:        curCopy,
-		QueueIndex:     actIdx,
-		OrigQueueIndex: origIdx,
-		Lyrics:         s.lyrics,
-		ActiveLine:     activeLine,
-		WordProgress:   sweep,
+		Playing:             playing,
+		PositionMs:          posMs,
+		DurationMs:          durMs,
+		Volume:              s.player.Volume(),
+		PlayMode:            s.cfg.PlayMode,
+		Quality:             s.cfg.Quality,
+		Current:             curCopy,
+		QueueIndex:          actIdx,
+		OrigQueueIndex:      origIdx,
+		LyricsVer:           s.lyricsVer,
+		ActiveLine:          activeLine,
+		WordProgress:        sweep,
 		LyricEnabled:        s.cfg.Lyric.Enabled,
 		LyricLocked:         s.cfg.Lyric.Locked,
 		LyricWidth:          s.cfg.Lyric.Width,
@@ -419,12 +536,21 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		LyricNormalColor:    s.cfg.Lyric.NormalColor,
 		LyricSubColor:       s.cfg.Lyric.SubColor,
 		LyricOutlineColor:   s.cfg.Lyric.OutlineColor,
+		LyricOutlineEnabled: s.cfg.Lyric.OutlineEnabled,
+		LyricOutlineWidth:   s.cfg.Lyric.OutlineWidth,
 		DoubleLine:          s.cfg.Lyric.DoubleLine,
 		TripleClick:         s.cfg.Lyric.TripleClickControl,
 		OffsetMs:            s.cfg.Lyric.OffsetMs,
 		Theme:               s.cfg.Theme,
 		DisableHWAccel:      s.cfg.DisableHWAccel,
 		ProxyMode:           s.cfg.ProxyMode,
+		UIFontFamily:        s.cfg.UIFontFamily,
+		ShowClock:           s.cfg.ShowClock,
+		AudioDeviceID:       s.cfg.AudioDeviceID,
+		AudioEnhancements:   s.cfg.AudioEnhancements,
+		SystemVolumePercent: sysVolPct,
+		SystemMuted:         sysMuted,
+		SpatialAudioActive:  spatialActive,
 		CacheDir:            s.cfg.CacheDir,
 		CacheMaxMB:          s.cfg.CacheMaxMB,
 		CacheUsedBytes:      cacheStats.UsedBytes,
@@ -436,15 +562,18 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 		LikeVer:             s.likeVer,
 	}
 	if !lite {
+		if len(s.lyrics) > 0 {
+			snap.Lyrics = append([]protocol.LyricLine(nil), s.lyrics...)
+		}
 		snap.Queue = cloneTracks(s.qm.Active(s.cfg.PlayMode))
 		snap.OrigQueue = cloneTracks(s.qm.Orig())
 	}
-	return snap
+	return snap, ov
 }
 
 func (s *coreService) broadcastSnapshot() {
-	snap := s.buildSnapshot(true)
-	s.pushOverlay(snap)
+	snap, ov := s.buildSnapshotAndOverlay(true)
+	s.pushOverlayState(ov)
 	if s.smtcCtrl != nil {
 		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
 	}
@@ -452,8 +581,8 @@ func (s *coreService) broadcastSnapshot() {
 }
 
 func (s *coreService) broadcastFullSnapshot() {
-	snap := s.buildSnapshot(false)
-	s.pushOverlay(snap)
+	snap, ov := s.buildSnapshotAndOverlay(false)
+	s.pushOverlayState(ov)
 	if s.smtcCtrl != nil {
 		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
 	}
@@ -492,6 +621,7 @@ func (s *coreService) playAtIndex(idx int) {
 	tr.Liked = s.ncm.IsLiked(tr.ID)
 	s.current = &tr
 	s.lyrics = nil
+	s.lyricsVer++
 	s.statusNote = ""
 	quality := s.cfg.Quality
 	s.mu.Unlock()
@@ -507,11 +637,16 @@ func (s *coreService) playAtIndex(idx int) {
 			return
 		}
 		s.mu.Lock()
+		updated := false
 		if s.current != nil && s.current.ID == songID {
 			s.lyrics = lines
+			s.lyricsVer++
+			updated = true
 		}
 		s.mu.Unlock()
-		s.broadcastSnapshot()
+		if updated {
+			s.broadcastFullSnapshot()
+		}
 	}(tr.ID)
 
 	go func(track protocol.Track, qual string) {
@@ -708,6 +843,11 @@ func (s *coreService) routes() http.Handler {
 		writeJSON(w, http.StatusOK, win32.ListSystemFonts())
 	}))
 
+	mux.HandleFunc("/api/audio/status", auth(func(w http.ResponseWriter, r *http.Request) {
+		status, _ := s.refreshAudioEnv()
+		writeJSON(w, http.StatusOK, status)
+	}))
+
 	mux.HandleFunc("/api/state", auth(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.buildSnapshot(false))
 	}))
@@ -732,7 +872,7 @@ func (s *coreService) routes() http.Handler {
 			s.subMu.Unlock()
 		}()
 
-		writeSSE(w, flusher, s.buildSnapshot(true))
+		writeSSE(w, flusher, s.buildSnapshot(false))
 		for {
 			select {
 			case <-r.Context().Done():
@@ -1191,6 +1331,12 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		if c := strings.TrimSpace(req.LyricOutlineColor); c != "" {
 			s.cfg.Lyric.OutlineColor = c
 		}
+		if req.LyricOutlineEnabled != nil {
+			s.cfg.Lyric.OutlineEnabled = *req.LyricOutlineEnabled
+		}
+		if req.LyricOutlineWidth > 0 {
+			s.cfg.Lyric.OutlineWidth = req.LyricOutlineWidth
+		}
 		config.NormalizeLyricConfig(&s.cfg.Lyric)
 		cfg := s.cfg
 		s.mu.Unlock()
@@ -1231,17 +1377,80 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		netease.ApplyProxyMode(mode)
 		s.player.SetProxyMode(mode)
 		s.broadcastSnapshot()
+	case "set_ui_font":
+		if req.UIFontFamily != nil {
+			s.mu.Lock()
+			s.cfg.UIFontFamily = strings.TrimSpace(*req.UIFontFamily)
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_show_clock":
+		if req.ShowClock != nil {
+			s.mu.Lock()
+			s.cfg.ShowClock = *req.ShowClock
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.broadcastSnapshot()
+		}
+	case "set_audio_device":
+		devID := strings.TrimSpace(req.AudioDeviceID)
+		if devID == "" {
+			devID = "default"
+		}
+		s.mu.RLock()
+		enh := s.cfg.AudioEnhancements
+		s.mu.RUnlock()
+		if err := s.player.SetOutputConfig(devID, enh); err != nil {
+			return err
+		}
+		s.mu.Lock()
+		s.cfg.AudioDeviceID = devID
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		_, _ = s.refreshAudioEnv()
+		s.broadcastSnapshot()
+	case "set_audio_enhancements":
+		if req.AudioEnhancements != nil {
+			enh := *req.AudioEnhancements
+			s.mu.RLock()
+			devID := s.cfg.AudioDeviceID
+			s.mu.RUnlock()
+			if err := s.player.SetOutputConfig(devID, enh); err != nil {
+				return err
+			}
+			s.mu.Lock()
+			s.cfg.AudioEnhancements = enh
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			_, _ = s.refreshAudioEnv()
+			s.broadcastSnapshot()
+		}
+	case "open_sound_settings":
+		mode := req.Mode
+		go func() {
+			_ = win32.OpenSoundSettings(mode)
+		}()
 	case "set_cache_config":
 		s.mu.Lock()
 		nextCfg := s.cfg
 		s.mu.Unlock()
-		if strings.TrimSpace(req.CacheDir) != "" {
-			nextCfg.CacheDir = req.CacheDir
+		if trimmedDir := strings.TrimSpace(req.CacheDir); trimmedDir != "" {
+			nextCfg.CacheDir = trimmedDir
+		} else if req.CacheMaxMB == nil {
+			nextCfg.CacheDir = ""
 		}
 		if req.CacheMaxMB != nil {
 			nextCfg.CacheMaxMB = *req.CacheMaxMB
 		}
 		config.NormalizeCacheConfig(&nextCfg)
+		if err := os.MkdirAll(nextCfg.CacheDir, 0o755); err != nil {
+			return err
+		}
 		if err := s.player.ConfigureCache(nextCfg.CacheDir, nextCfg.CacheMaxMB, s.broadcastSnapshot); err != nil {
 			return err
 		}
@@ -1308,6 +1517,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 	if empty {
 		s.current = nil
 		s.lyrics = nil
+		s.lyricsVer++
 		s.statusNote = ""
 		s.mu.Unlock()
 		s.player.Stop()
@@ -1329,6 +1539,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 		}
 		s.current = tr
 		s.lyrics = nil
+		s.lyricsVer++
 		s.statusNote = ""
 		s.mu.Unlock()
 		s.player.Stop()
@@ -1348,6 +1559,7 @@ func (s *coreService) clearQueue() {
 	s.qm.Clear()
 	s.current = nil
 	s.lyrics = nil
+	s.lyricsVer++
 	s.statusNote = ""
 	s.mu.Unlock()
 	s.player.Stop()

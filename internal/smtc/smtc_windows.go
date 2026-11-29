@@ -346,6 +346,7 @@ func applyTrack(ctrl *media.SystemMediaTransportControls, tr *trackCmd) {
 	defer updater.Release()
 
 	_ = updater.ClearAll()
+	_ = updater.SetAppMediaId("MusicFox")
 	if tr.id == 0 && tr.title == "" {
 		_ = updater.Update()
 		return

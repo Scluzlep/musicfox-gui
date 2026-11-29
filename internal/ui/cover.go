@@ -57,7 +57,7 @@ func NewCoverManager(onInvalidate func()) *CoverManager {
 	m := &CoverManager{
 		cache:        make(map[string]*coverEntry),
 		order:        list.New(),
-		maxEntries:   32,
+		maxEntries:   24,
 		onInvalidate: onInvalidate,
 		proxyMode:    mode,
 		httpClient:   buildCoverHTTPClient(mode),

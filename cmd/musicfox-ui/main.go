@@ -15,11 +15,11 @@ import (
 )
 
 func main() {
-	debug.SetMemoryLimit(48 << 20)
-	debug.SetGCPercent(30)
+	debug.SetMemoryLimit(96 << 20)
+	debug.SetGCPercent(80)
 
 	win32.EnableDPIAwareness()
-	win32.SetAppUserModelID("MusicFox")
+	win32.SetAppUserModelID(win32.AppUserModelID)
 
 	cfg := config.LoadConfig()
 	if cfg.DisableHWAccel {
