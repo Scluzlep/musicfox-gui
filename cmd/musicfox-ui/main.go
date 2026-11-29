@@ -15,8 +15,8 @@ import (
 )
 
 func main() {
-	debug.SetMemoryLimit(96 << 20)
-	debug.SetGCPercent(80)
+	debug.SetMemoryLimit(52 << 20)
+	debug.SetGCPercent(35)
 
 	win32.EnableDPIAwareness()
 	win32.SetAppUserModelID(win32.AppUserModelID)

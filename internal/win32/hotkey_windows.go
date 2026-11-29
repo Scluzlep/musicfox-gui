@@ -106,6 +106,12 @@ func (h *hotkeyManager) registerAll(cfg config.Config) {
 	}
 }
 
+func (h *hotkeyManager) unregisterAll() {
+	for id := hotkeyIDTogglePlay; id <= hotkeyIDToggleLock; id++ {
+		_, _, _ = procUnregisterHotKey.Call(h.hwnd, uintptr(id))
+	}
+}
+
 func (h *hotkeyManager) handleHotKey(id int) {
 	switch id {
 	case hotkeyIDTogglePlay:

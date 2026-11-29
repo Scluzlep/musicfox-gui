@@ -27,7 +27,7 @@ import (
 const (
 	AppUserModelID = "MusicFox"
 	AppDisplayName = "MusicFox"
-	appVersion     = "1.1.1"
+	appVersion     = "2.0.0"
 	appPublisher   = "Scluzlep"
 
 	uninstallRegPath = `Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicFox`

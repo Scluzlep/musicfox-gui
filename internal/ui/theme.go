@@ -49,19 +49,19 @@ func lightPalette() ThemePalette {
 	return ThemePalette{
 		Dark:        false,
 		Bg:          color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF},
-		Card:        color.NRGBA{R: 0xF5, G: 0xF5, B: 0xF7, A: 0xFF},
-		CardHover:   color.NRGBA{R: 0xEA, G: 0xEA, B: 0xEF, A: 0xFF},
-		InputBg:     color.NRGBA{R: 0xF2, G: 0xF2, B: 0xF7, A: 0xFF},
-		Text:        color.NRGBA{R: 0x1E, G: 0x1E, B: 0x20, A: 0xFF},
-		Muted:       color.NRGBA{R: 0x7A, G: 0x7A, B: 0x80, A: 0xFF},
+		Card:        color.NRGBA{R: 0xF4, G: 0xF4, B: 0xF6, A: 0xFF},
+		CardHover:   color.NRGBA{R: 0xE8, G: 0xE8, B: 0xED, A: 0xFF},
+		InputBg:     color.NRGBA{R: 0xEC, G: 0xEC, B: 0xF0, A: 0xFF},
+		Text:        color.NRGBA{R: 0x11, G: 0x11, B: 0x14, A: 0xFF},
+		Muted:       color.NRGBA{R: 0x68, G: 0x68, B: 0x73, A: 0xFF},
 		Accent:      color.NRGBA{R: 0x33, G: 0x5E, B: 0xEA, A: 0xFF},
 		AccentSoft:  color.NRGBA{R: 0xEA, G: 0xEF, B: 0xFD, A: 0xFF},
 		AccentFg:    color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF},
-		Heart:       color.NRGBA{R: 0xEA, G: 0x33, B: 0x23, A: 0xFF},
+		Heart:       color.NRGBA{R: 0xEA, G: 0x33, B: 0x48, A: 0xFF},
 		BottomBar:   color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF},
-		Border:      color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 20},
-		Placeholder: color.NRGBA{R: 0xE5, G: 0xE5, B: 0xEA, A: 0xFF},
-		ModalScrim:  color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 96},
+		Border:      color.NRGBA{R: 11, G: 11, B: 13, A: 18},
+		Placeholder: color.NRGBA{R: 0xE4, G: 0xE4, B: 0xE8, A: 0xFF},
+		ModalScrim:  color.NRGBA{R: 0, G: 0, B: 0, A: 96},
 		Success:     color.NRGBA{R: 0x16, G: 0xA3, B: 0x4A, A: 0xFF},
 		Warning:     color.NRGBA{R: 0xD9, G: 0x77, B: 0x06, A: 0xFF},
 		Danger:      color.NRGBA{R: 0xDC, G: 0x26, B: 0x26, A: 0xFF},
@@ -71,20 +71,20 @@ func lightPalette() ThemePalette {
 func darkPalette() ThemePalette {
 	return ThemePalette{
 		Dark:        true,
-		Bg:          color.NRGBA{R: 0x22, G: 0x22, B: 0x22, A: 0xFF},
-		Card:        color.NRGBA{R: 0x2C, G: 0x2C, B: 0x2E, A: 0xFF},
-		CardHover:   color.NRGBA{R: 0x36, G: 0x36, B: 0x38, A: 0xFF},
-		InputBg:     color.NRGBA{R: 0x2C, G: 0x2C, B: 0x2E, A: 0xFF},
-		Text:        color.NRGBA{R: 0xF5, G: 0xF5, B: 0xF7, A: 0xFF},
-		Muted:       color.NRGBA{R: 0x98, G: 0x98, B: 0x9F, A: 0xFF},
-		Accent:      color.NRGBA{R: 0x33, G: 0x5E, B: 0xEA, A: 0xFF},
-		AccentSoft:  color.NRGBA{R: 0x33, G: 0x5E, B: 0xEA, A: 56},
+		Bg:          color.NRGBA{R: 0x12, G: 0x12, B: 0x15, A: 0xFF},
+		Card:        color.NRGBA{R: 0x1B, G: 0x1B, B: 0x1F, A: 0xFF},
+		CardHover:   color.NRGBA{R: 0x26, G: 0x26, B: 0x2C, A: 0xFF},
+		InputBg:     color.NRGBA{R: 0x23, G: 0x23, B: 0x29, A: 0xFF},
+		Text:        color.NRGBA{R: 0xF7, G: 0xF7, B: 0xF8, A: 0xFF},
+		Muted:       color.NRGBA{R: 0xA1, G: 0xA1, B: 0xAA, A: 0xFF},
+		Accent:      color.NRGBA{R: 0x4C, G: 0x74, B: 0xFF, A: 0xFF},
+		AccentSoft:  color.NRGBA{R: 76, G: 116, B: 255, A: 48},
 		AccentFg:    color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF},
-		Heart:       color.NRGBA{R: 0xFF, G: 0x45, B: 0x3A, A: 0xFF},
-		BottomBar:   color.NRGBA{R: 0x1C, G: 0x1C, B: 0x1E, A: 0xFF},
-		Border:      color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 23},
-		Placeholder: color.NRGBA{R: 0x3A, G: 0x3A, B: 0x3C, A: 0xFF},
-		ModalScrim:  color.NRGBA{R: 0x00, G: 0x00, B: 0x00, A: 158},
+		Heart:       color.NRGBA{R: 0xFF, G: 0x4D, B: 0x6A, A: 0xFF},
+		BottomBar:   color.NRGBA{R: 0x16, G: 0x16, B: 0x1A, A: 0xFF},
+		Border:      color.NRGBA{R: 255, G: 255, B: 255, A: 20},
+		Placeholder: color.NRGBA{R: 0x27, G: 0x27, B: 0x2D, A: 0xFF},
+		ModalScrim:  color.NRGBA{R: 0, G: 0, B: 0, A: 158},
 		Success:     color.NRGBA{R: 0x30, G: 0xD1, B: 0x58, A: 0xFF},
 		Warning:     color.NRGBA{R: 0xFF, G: 0x9F, B: 0x0A, A: 0xFF},
 		Danger:      color.NRGBA{R: 0xFF, G: 0x45, B: 0x3A, A: 0xFF},
@@ -92,10 +92,76 @@ func darkPalette() ThemePalette {
 }
 
 func paletteForTheme(theme string) ThemePalette {
-	if strings.EqualFold(strings.TrimSpace(theme), "dark") {
+	if resolveEffectiveDark(theme, win32.IsSystemDarkMode()) {
 		return darkPalette()
 	}
 	return lightPalette()
+}
+
+func resolveEffectiveDark(theme string, sysDark bool) bool {
+	switch strings.ToLower(strings.TrimSpace(theme)) {
+	case "dark":
+		return true
+	case "light":
+		return false
+	default:
+		return sysDark
+	}
+}
+
+func lerpUint8(a, b uint8, t float32) uint8 {
+	v := float32(a) + (float32(b)-float32(a))*t
+	if v <= 0 {
+		return 0
+	}
+	if v >= 255 {
+		return 255
+	}
+	return uint8(v + 0.5)
+}
+
+func lerpNRGBA(a, b color.NRGBA, t float32) color.NRGBA {
+	if t <= 0 {
+		return a
+	}
+	if t >= 1 {
+		return b
+	}
+	return color.NRGBA{
+		R: lerpUint8(a.R, b.R, t),
+		G: lerpUint8(a.G, b.G, t),
+		B: lerpUint8(a.B, b.B, t),
+		A: lerpUint8(a.A, b.A, t),
+	}
+}
+
+func lerpPalette(a, b ThemePalette, t float32) ThemePalette {
+	if t <= 0.001 {
+		return a
+	}
+	if t >= 0.999 {
+		return b
+	}
+	return ThemePalette{
+		Dark:        t >= 0.5,
+		Bg:          lerpNRGBA(a.Bg, b.Bg, t),
+		Card:        lerpNRGBA(a.Card, b.Card, t),
+		CardHover:   lerpNRGBA(a.CardHover, b.CardHover, t),
+		InputBg:     lerpNRGBA(a.InputBg, b.InputBg, t),
+		Text:        lerpNRGBA(a.Text, b.Text, t),
+		Muted:       lerpNRGBA(a.Muted, b.Muted, t),
+		Accent:      lerpNRGBA(a.Accent, b.Accent, t),
+		AccentSoft:  lerpNRGBA(a.AccentSoft, b.AccentSoft, t),
+		AccentFg:    lerpNRGBA(a.AccentFg, b.AccentFg, t),
+		Heart:       lerpNRGBA(a.Heart, b.Heart, t),
+		BottomBar:   lerpNRGBA(a.BottomBar, b.BottomBar, t),
+		Border:      lerpNRGBA(a.Border, b.Border, t),
+		Placeholder: lerpNRGBA(a.Placeholder, b.Placeholder, t),
+		ModalScrim:  lerpNRGBA(a.ModalScrim, b.ModalScrim, t),
+		Success:     lerpNRGBA(a.Success, b.Success, t),
+		Warning:     lerpNRGBA(a.Warning, b.Warning, t),
+		Danger:      lerpNRGBA(a.Danger, b.Danger, t),
+	}
 }
 
 type singleFontFace struct {
@@ -109,7 +175,6 @@ func (s singleFontFace) Face() *fontapi.Face {
 var (
 	defaultFontsOnce sync.Once
 	defaultRegFace   font.Face
-	defaultBoldFace  font.Face
 	defaultFontFiles []*os.File
 
 	customFontMu    sync.Mutex
@@ -143,7 +208,7 @@ func loadSingleFontFace(path string, faceIdx int) (font.Face, *os.File, bool) {
 	return singleFontFace{ft: ft}, f, true
 }
 
-func ensureDefaultFonts() (reg, bold font.Face) {
+func ensureDefaultFonts() font.Face {
 	defaultFontsOnce.Do(func() {
 		winDir := os.Getenv("WINDIR")
 		if winDir == "" {
@@ -165,53 +230,25 @@ func ensureDefaultFonts() (reg, bold font.Face) {
 				break
 			}
 		}
-		boldCandidates := []struct {
-			path string
-			idx  int
-		}{
-			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 1},
-			{filepath.Join(winDir, "Fonts", "msyhbd.ttc"), 0},
-		}
-		for _, c := range boldCandidates {
-			if face, f, ok := loadSingleFontFace(c.path, c.idx); ok {
-				defaultBoldFace = face
-				defaultFontFiles = append(defaultFontFiles, f)
-				break
-			}
-		}
-		if defaultBoldFace == nil {
-			defaultBoldFace = defaultRegFace
-		}
 	})
-	return defaultRegFace, defaultBoldFace
+	return defaultRegFace
 }
 
 func buildUIFontCollection(uiFontFamily string) ([]font.FontFace, []*os.File, bool) {
-	defReg, defBold := ensureDefaultFonts()
+	defReg := ensureDefaultFonts()
 	fam := strings.TrimSpace(uiFontFamily)
 	isDefault := fam == "" || strings.EqualFold(fam, "Microsoft YaHei UI")
 
 	var newCustomFiles []*os.File
 	regFace := defReg
-	boldFace := defBold
 	customLoaded := false
 
 	if !isDefault {
-		if regPath, regIdx, boldPath, boldIdx, ok := win32.ResolveFontFiles(fam); ok {
+		if regPath, regIdx, _, _, ok := win32.ResolveFontFiles(fam); ok {
 			if face, f, loaded := loadSingleFontFace(regPath, regIdx); loaded {
 				regFace = face
 				newCustomFiles = append(newCustomFiles, f)
 				customLoaded = true
-				if boldPath != "" && (!strings.EqualFold(boldPath, regPath) || boldIdx != regIdx) {
-					if bFace, bf, bLoaded := loadSingleFontFace(boldPath, boldIdx); bLoaded {
-						boldFace = bFace
-						newCustomFiles = append(newCustomFiles, bf)
-					} else {
-						boldFace = face
-					}
-				} else {
-					boldFace = face
-				}
 			}
 		}
 	}
@@ -219,31 +256,25 @@ func buildUIFontCollection(uiFontFamily string) ([]font.FontFace, []*os.File, bo
 	if regFace == nil {
 		return nil, newCustomFiles, false
 	}
-	if boldFace == nil {
-		boldFace = regFace
-	}
 
 	coll := []font.FontFace{
 		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Normal}, Face: regFace},
 		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Medium}, Face: regFace},
-		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.SemiBold}, Face: boldFace},
-		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Bold}, Face: boldFace},
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.SemiBold}, Face: regFace},
+		{Font: font.Font{Typeface: "MusicFoxUI", Weight: font.Bold}, Face: regFace},
 	}
 	if customLoaded && defReg != nil {
-		if defBold == nil {
-			defBold = defReg
-		}
 		coll = append(coll,
 			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Normal}, Face: defReg},
 			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Medium}, Face: defReg},
-			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.SemiBold}, Face: defBold},
-			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Bold}, Face: defBold},
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.SemiBold}, Face: defReg},
+			font.FontFace{Font: font.Font{Typeface: "MusicFoxFallback", Weight: font.Bold}, Face: defReg},
 		)
 	}
 	return coll, newCustomFiles, true
 }
 
-func applyUIFontToTheme(th *material.Theme, uiFontFamily string, manualSwitch bool) {
+func applyUIFontToTheme(th *material.Theme, uiFontFamily string) {
 	if th == nil {
 		return
 	}
@@ -267,19 +298,17 @@ func applyUIFontToTheme(th *material.Theme, uiFontFamily string, manualSwitch bo
 	for _, f := range oldCustomFiles {
 		_ = f.Close()
 	}
-	if manualSwitch {
-		runtime.GC()
-		debug.FreeOSMemory()
-	}
+	runtime.GC()
+	debug.FreeOSMemory()
 }
 
 func UpdateThemeFont(th *material.Theme, uiFontFamily string) {
-	applyUIFontToTheme(th, uiFontFamily, true)
+	applyUIFontToTheme(th, uiFontFamily)
 }
 
 func NewTheme(uiFontFamily string) *material.Theme {
 	th := material.NewTheme()
-	applyUIFontToTheme(th, uiFontFamily, false)
+	applyUIFontToTheme(th, uiFontFamily)
 	th.TextSize = 14
 	applyThemePalette(th, lightPalette())
 	return th

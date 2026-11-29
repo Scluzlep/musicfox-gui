@@ -21,13 +21,12 @@ import (
 )
 
 type coverEntry struct {
-	key       string
-	elem      *list.Element
-	op        paint.ImageOp
-	palette   [4]color.NRGBA
-	ambientOp paint.ImageOp
-	ready     bool
-	loading   bool
+	key     string
+	elem    *list.Element
+	op      paint.ImageOp
+	palette [4]color.NRGBA
+	ready   bool
+	loading bool
 }
 
 type CoverManager struct {
@@ -57,7 +56,7 @@ func NewCoverManager(onInvalidate func()) *CoverManager {
 	m := &CoverManager{
 		cache:        make(map[string]*coverEntry),
 		order:        list.New(),
-		maxEntries:   24,
+		maxEntries:   20,
 		onInvalidate: onInvalidate,
 		proxyMode:    mode,
 		httpClient:   buildCoverHTTPClient(mode),
@@ -98,12 +97,12 @@ func (m *CoverManager) SetProxyMode(mode string) {
 
 func coverBucketSize(sizeParam int) int {
 	if sizeParam > 0 && sizeParam <= 96 {
-		return 84
+		return 72
 	}
 	if sizeParam > 0 && sizeParam <= 240 {
-		return 180
+		return 160
 	}
-	return 320
+	return 280
 }
 
 func (m *CoverManager) Get(rawURL string, sizeParam int) (paint.ImageOp, [4]color.NRGBA, bool) {
@@ -230,10 +229,9 @@ func (m *CoverManager) fetch(client *http.Client, key, url string, bucket int, e
 	m.mu.Lock()
 	entry.op = imgOp
 	entry.palette = pal
-	entry.ambientOp = ambOp
 	entry.ready = true
 	entry.loading = false
-	if len(m.ambientCache) >= 12 {
+	if len(m.ambientCache) >= 6 {
 		clear(m.ambientCache)
 	}
 	m.ambientCache[pal] = ambOp
@@ -317,7 +315,7 @@ func (m *CoverManager) RenderFluidBackground(pal [4]color.NRGBA, _ float64) pain
 	op := buildAmbientOp(pal)
 
 	m.mu.Lock()
-	if len(m.ambientCache) >= 12 {
+	if len(m.ambientCache) >= 6 {
 		clear(m.ambientCache)
 	}
 	m.ambientCache[pal] = op

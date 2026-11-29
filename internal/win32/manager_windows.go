@@ -47,10 +47,11 @@ const (
 	wmDpiChanged      = 0x02E0
 	wmHotKey          = 0x0312
 	wmInput           = 0x00FF
-	wmAppUpdateLyric  = 0x8001
-	wmAppApplyConfig  = 0x8002
-	wmAppQuit         = 0x8003
-	wmTrayCallback    = 0x8010
+	wmAppUpdateLyric    = 0x8001
+	wmAppApplyConfig    = 0x8002
+	wmAppQuit           = 0x8003
+	wmAppSuspendHotkeys = 0x8004
+	wmTrayCallback      = 0x8010
 	maNoActivate      = 3
 	htClient          = 1
 	htTransparent     = ^uintptr(0) // -1
@@ -117,9 +118,10 @@ type Manager struct {
 	hwnd          uintptr
 	ready         chan error
 	done          chan struct{}
-	overlay       *lyricOverlay
-	hotkeys       *hotkeyManager
-	tray          *trayManager
+	overlay          *lyricOverlay
+	hotkeys          *hotkeyManager
+	hotkeysSuspended bool
+	tray             *trayManager
 	cursorArrow   uintptr
 	cursorSizeWE  uintptr
 	cursorSizeAll uintptr
@@ -223,6 +225,17 @@ func (m *Manager) UpdateLyric(st OverlayState) {
 	m.lastPostPlaying = st.Playing
 	m.mu.Unlock()
 	_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateLyric, 0, 0)
+}
+
+func (m *Manager) SetHotkeysSuspended(suspended bool) {
+	m.mu.Lock()
+	changed := m.hotkeysSuspended != suspended
+	m.hotkeysSuspended = suspended
+	hwnd := m.hwnd
+	m.mu.Unlock()
+	if changed && hwnd != 0 {
+		_, _, _ = procPostMessageW.Call(hwnd, wmAppSuspendHotkeys, 0, 0)
+	}
 }
 
 func (m *Manager) ApplyConfig(cfg config.Config) {
@@ -408,6 +421,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		m.mu.RLock()
 		cfg := m.cfg
 		st := m.state
+		susp := m.hotkeysSuspended
 		m.mu.RUnlock()
 		if (cfg.Lyric.Locked || !cfg.Lyric.Enabled) && m.dragging {
 			m.dragging = false
@@ -417,9 +431,24 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
 		m.overlay.applyConfig(cfg)
 		m.overlay.render(st)
-		m.hotkeys.registerAll(cfg)
+		if susp {
+			m.hotkeys.unregisterAll()
+		} else {
+			m.hotkeys.registerAll(cfg)
+		}
 		m.hotkeys.updateRawInput(cfg)
 		m.tray.updateConfig(cfg)
+		return 0
+	case wmAppSuspendHotkeys:
+		m.mu.RLock()
+		cfg := m.cfg
+		susp := m.hotkeysSuspended
+		m.mu.RUnlock()
+		if susp {
+			m.hotkeys.unregisterAll()
+		} else {
+			m.hotkeys.registerAll(cfg)
+		}
 		return 0
 	case wmDpiChanged:
 		m.mu.RLock()
@@ -438,7 +467,12 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		}
 		return 0
 	case wmHotKey:
-		m.hotkeys.handleHotKey(int(wParam))
+		m.mu.RLock()
+		susp := m.hotkeysSuspended
+		m.mu.RUnlock()
+		if !susp {
+			m.hotkeys.handleHotKey(int(wParam))
+		}
 		return 0
 	case wmInput:
 		x, y, w, h := m.overlay.winX, m.overlay.winY, m.overlay.winW, m.overlay.winH

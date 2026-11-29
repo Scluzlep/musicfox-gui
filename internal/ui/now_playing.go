@@ -28,25 +28,29 @@ var cnWeekdays = [7]string{"星期日", "星期一", "星期二", "星期三", "
 func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
 	now := gtx.Now
-	dt := now.Sub(a.lastAnimTime).Seconds()
-	if dt <= 0 || dt > 0.1 {
-		dt = 0.016
+	dt := a.frameDt
+	if dt <= 0 {
+		dt = now.Sub(a.lastAnimTime).Seconds()
+		if dt <= 0 || dt > 0.1 {
+			dt = 1.0 / 120.0
+		}
 	}
 	a.lastAnimTime = now
 
-	targetScale := float32(0.92)
+	targetScale := float32(0.93)
 	if snap.Playing {
 		targetScale = 1.0
 	}
-	diff := float64(targetScale - a.coverScale)
-	if math.Abs(diff) > 0.002 {
-		a.coverScale += float32(diff * math.Min(1.0, dt*12.0))
-		gtx.Execute(op.InvalidateCmd{At: now.Add(33 * time.Millisecond)})
-	} else {
+	if a.coverScale < 0.80 {
 		a.coverScale = targetScale
 	}
+	if expApproach(&a.coverScale, targetScale, dt, 9.0, 0.0015) {
+		a.widgetAnimating = true
+		gtx.Execute(op.InvalidateCmd{})
+	}
 
-	if snap.ShowClock {
+	isFullscreen := v.winMode == app.Fullscreen
+	if isFullscreen && snap.ShowClock {
 		nextMin := now.Truncate(time.Minute).Add(time.Minute)
 		if !nextMin.After(now) {
 			nextMin = now.Add(time.Minute)
@@ -87,7 +91,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 			return layout.Inset{Top: padY, Bottom: padY, Left: padX, Right: padX}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutNowPlayingTopBar(gtx, v, fgPrimary)
+						return a.layoutNowPlayingTopBar(gtx, v, padX, fgPrimary)
 					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -113,7 +117,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 								layout.Flexed(0.55, func(gtx layout.Context) layout.Dimensions {
 									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											if !snap.ShowClock {
+											if !isFullscreen || !snap.ShowClock {
 												return layout.Dimensions{}
 											}
 											return a.layoutNowPlayingClock(gtx, winWidthDp, fgPrimary, fgMuted)
@@ -167,118 +171,79 @@ func (a *App) layoutNowPlayingClock(gtx layout.Context, winWidthDp float32, fgPr
 	})
 }
 
-func (a *App) npPillButton(gtx layout.Context, clk *widget.Clickable, ic *widget.Icon, label string, active bool, fg color.NRGBA, onClick func()) layout.Dimensions {
-	if clk.Clicked(gtx) {
-		onClick()
-	}
-	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := color.NRGBA{R: 255, G: 255, B: 255, A: 28}
-			textCol := fg
-			if active {
-				bg = color.NRGBA{R: 51, G: 94, B: 234, A: 235}
-				if clk.Hovered() {
-					bg = color.NRGBA{R: 67, G: 109, B: 242, A: 245}
-				}
-				textCol = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-			} else if clk.Hovered() {
-				bg = color.NRGBA{R: 255, G: 255, B: 255, A: 52}
-			}
-			return drawBox(gtx, gtx.Dp(unit.Dp(18)), bg, color.NRGBA{R: 255, G: 255, B: 255, A: 30}, 1, false, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					var children []layout.FlexChild
-					if ic != nil {
-						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return drawIcon(gtx, ic, unit.Dp(16), textCol)
-						}))
-					}
-					if ic != nil && label != "" {
-						children = append(children, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
-					}
-					if label != "" {
-						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(12), label)
-							lbl.Color = textCol
-							lbl.Font.Weight = font.Medium
-							lbl.MaxLines = 1
-							return lbl.Layout(gtx)
-						}))
-					}
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
-				})
-			})
-		})
-	})
-}
-
-func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.NRGBA) layout.Dimensions {
+func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, padX unit.Dp, fg color.NRGBA) layout.Dimensions {
 	snap := v.snap
 	isFullscreen := v.winMode == app.Fullscreen
+	barW := gtx.Constraints.Max.X
+	fgIdle := color.NRGBA{R: 226, G: 232, B: 240, A: 205}
+	hoverBg := color.NRGBA{R: 255, G: 255, B: 255, A: 34}
+	activeCol := color.NRGBA{R: 112, G: 152, B: 255, A: 255}
+	npQualityAnchorX := gtx.Dp(padX) + barW - gtx.Dp(unit.Dp(198))
+
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.npPillButton(gtx, &a.btnNpCollapse, a.icons.ExpandMore, "收起", false, fg, func() {
+			return a.iconComponentButton(gtx, &a.btnNpCollapse, a.icons.ExpandMore, unit.Dp(24), fgIdle, fg, fg, hoverBg, false, false, func() {
 				a.showNowPlaying = false
 			})
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			return a.dragTitleSpacer(gtx, unit.Dp(34))
+			return a.dragTitleSpacer(gtx, unit.Dp(36))
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			var controls []layout.FlexChild
+			if isFullscreen {
+				controls = append(controls,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.iconComponentButton(gtx, &a.btnNpClock, a.icons.Schedule, unit.Dp(20), fgIdle, fg, activeCol, hoverBg, snap.ShowClock, snap.ShowClock, func() {
+							next := !snap.ShowClock
+							a.sendControl(protocol.ControlRequest{Action: "set_show_clock", ShowClock: &next})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				)
+			}
 			controls = append(controls,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.npPillButton(gtx, &a.btnNpClock, a.icons.Schedule, "时间", snap.ShowClock, fg, func() {
-						next := !snap.ShowClock
-						a.sendControl(protocol.ControlRequest{Action: "set_show_clock", ShowClock: &next})
-					})
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.npPillButton(gtx, &a.btnNpShowLyric, a.icons.Audiotrack, "桌面歌词", snap.LyricEnabled, fg, func() {
-						next := !snap.LyricEnabled
-						a.sendControl(protocol.ControlRequest{Action: "lyric_enabled", Enabled: &next})
-					})
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					ic := a.icons.Lock
-					txt := "歌词已锁定"
-					if !snap.LyricLocked {
-						ic = a.icons.LockOpen
-						txt = "歌词解锁中"
-					}
-					return a.npPillButton(gtx, &a.btnNpLock, ic, txt, !snap.LyricLocked, fg, func() {
-						a.sendControl(protocol.ControlRequest{Action: "lyric_lock"})
-					})
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return a.npPillButton(gtx, &a.btnNpQuality, nil, qualityLabel(snap.Quality), false, fg, func() {
-						next := nextQuality(snap.Quality)
-						a.sendControl(protocol.ControlRequest{Action: "quality", Quality: next})
-					})
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					ic := a.icons.Fullscreen
-					txt := "全屏 F12"
-					if isFullscreen {
-						ic = a.icons.FullscreenExit
-						txt = "退出全屏"
-					}
-					return a.npPillButton(gtx, &a.btnNpFullscreen, ic, txt, isFullscreen, fg, func() {
-						a.toggleFullscreen()
+					return a.lyricComponentButton(gtx, &a.btnNpShowLyric, fgIdle, fg, activeCol, hoverBg, snap.LyricEnabled, func() {
+						a.userToggleDesktopLyric()
 					})
 				}),
 			)
-			if !isFullscreen {
+			if snap.LyricEnabled {
 				controls = append(controls,
-					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutWindowControls(gtx, v.winMode, &a.btnNpWinMin, &a.btnNpWinMax, &a.btnNpWinClose, fg, color.NRGBA{R: 255, G: 255, B: 255, A: 36})
+						ic := a.icons.Lock
+						if !snap.LyricLocked {
+							ic = a.icons.LockOpen
+						}
+						return a.iconComponentButton(gtx, &a.btnNpLock, ic, unit.Dp(18), fgIdle, fg, activeCol, hoverBg, !snap.LyricLocked, false, func() {
+							a.sendControl(protocol.ControlRequest{Action: "lyric_lock"})
+						})
 					}),
 				)
 			}
+			controls = append(controls,
+				layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.qualityComponentButton(gtx, &a.btnNpQuality, qualityShort(snap.Quality), v.qualityMenuOpen && v.qualityMenuDown, fgIdle, fg, activeCol, hoverBg, func() {
+						a.toggleQualityMenu(true, npQualityAnchorX)
+					})
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.iconComponentButton(gtx, &a.btnNpQueue, a.icons.QueueMusic, unit.Dp(20), fgIdle, fg, activeCol, hoverBg, v.queueOpen, v.queueOpen, func() {
+						a.queueOpen = !a.queueOpen
+						if a.queueOpen {
+							a.refreshState()
+						}
+					})
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWindowControls(gtx, v.winMode, &a.btnNpFullscreen, &a.btnNpWinMin, &a.btnNpWinMax, &a.btnNpWinClose, fg, color.NRGBA{R: 255, G: 255, B: 255, A: 36})
+				}),
+			)
 			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, controls...)
 		}),
 	)
@@ -288,6 +253,8 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, v frameView, coverOp pain
 	snap := v.snap
 	leftW := gtx.Constraints.Max.X
 	stageH := gtx.Constraints.Max.Y
+	hoverBg := color.NRGBA{R: 255, G: 255, B: 255, A: 34}
+	activeCol := color.NRGBA{R: 112, G: 152, B: 255, A: 255}
 
 	maxCover := leftW - gtx.Dp(unit.Dp(40))
 	if hCap := int(float32(stageH) * 0.50); hCap > 0 && hCap < maxCover {
@@ -329,213 +296,189 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, v frameView, coverOp pain
 		}
 	}
 
-	return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			sz := image.Pt(maxCover, maxCover)
-			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				gtx.Constraints = layout.Exact(sz)
-				center := f32.Pt(float32(sz.X)/2, float32(sz.Y)/2)
-				tr := f32.AffineId().
-					Offset(center.Mul(-1)).
-					Scale(f32.Point{}, f32.Pt(a.coverScale, a.coverScale)).
-					Offset(center)
-				defer op.Affine(tr).Push(gtx.Ops).Pop()
-				radius := gtx.Dp(unit.Dp(16))
-				defer clip.UniformRRect(image.Rectangle{Max: sz}, radius).Push(gtx.Ops).Pop()
-				if coverReady {
-					widget.Image{Src: coverOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
-				} else {
-					fillRoundRect(gtx.Ops, sz, radius, color.NRGBA{R: 40, G: 44, B: 52, A: 220})
-					layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return drawIcon(gtx, a.icons.Audiotrack, unit.Dp(56), color.NRGBA{R: 255, G: 255, B: 255, A: 110})
-					})
+	gtx.Constraints.Min = gtx.Constraints.Max
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		gtx.Constraints.Min.Y = 0
+		gtx.Constraints.Min.X = leftW
+		gtx.Constraints.Max.X = leftW
+		return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				sz := image.Pt(maxCover, maxCover)
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints = layout.Exact(sz)
+					center := f32.Pt(float32(sz.X)/2, float32(sz.Y)/2)
+					tr := f32.AffineId().
+						Offset(center.Mul(-1)).
+						Scale(f32.Point{}, f32.Pt(a.coverScale, a.coverScale)).
+						Offset(center)
+					defer op.Affine(tr).Push(gtx.Ops).Pop()
+					radius := gtx.Dp(unit.Dp(16))
+					defer clip.UniformRRect(image.Rectangle{Max: sz}, radius).Push(gtx.Ops).Pop()
+					if coverReady {
+						widget.Image{Src: coverOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
+					} else {
+						fillRoundRect(gtx.Ops, sz, radius, color.NRGBA{R: 40, G: 44, B: 52, A: 220})
+						layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return drawIcon(gtx, a.icons.Audiotrack, unit.Dp(56), color.NRGBA{R: 255, G: 255, B: 255, A: 110})
+						})
+					}
+					strokeRoundRect(gtx.Ops, sz, radius, 1, color.NRGBA{R: 255, G: 255, B: 255, A: 36})
+					return layout.Dimensions{Size: sz}
+				})
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(22)}.Layout),
+			layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
+				title := "未在播放"
+				artist := "选择歌曲开始播放"
+				album := ""
+				liked := false
+				isCloud := false
+				if snap.Current != nil {
+					title = snap.Current.Name
+					artist = snap.Current.Artist
+					album = snap.Current.Album
+					liked = snap.Current.Liked
+					isCloud = snap.Current.IsCloud
 				}
-				strokeRoundRect(gtx.Ops, sz, radius, 1, color.NRGBA{R: 255, G: 255, B: 255, A: 36})
-				return layout.Dimensions{Size: sz}
-			})
-		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(22)}.Layout),
-		layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
-			title := "未在播放"
-			artist := "选择歌曲开始播放"
-			album := ""
-			liked := false
-			isCloud := false
-			if snap.Current != nil {
-				title = snap.Current.Name
-				artist = snap.Current.Artist
-				album = snap.Current.Album
-				liked = snap.Current.Liked
-				isCloud = snap.Current.IsCloud
-			}
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
-				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(21), title)
-							lbl.Font.Weight = font.Bold
-							lbl.Color = fgPrimary
-							lbl.MaxLines = 1
-							return lbl.Layout(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							sub := artist
-							if album != "" {
-								sub += " - " + album
-							}
-							if a.btnNpArtist.Clicked(gtx) && snap.Current != nil && artist != "" {
-								a.openArtistByName(artist)
-							}
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if !isCloud {
-										return layout.Dimensions{}
-									}
-									return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawIcon(gtx, a.icons.CloudQueue, unit.Dp(15), fgMuted)
-									})
-								}),
-								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-									return a.btnNpArtist.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										lbl := material.Label(a.th, unit.Sp(14), sub)
-										lbl.Color = fgMuted
-										if a.btnNpArtist.Hovered() && snap.Current != nil {
-											lbl.Color = fgPrimary
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Label(a.th, unit.Sp(21), title)
+								lbl.Font.Weight = font.Bold
+								lbl.Color = fgPrimary
+								lbl.MaxLines = 1
+								return lbl.Layout(gtx)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								sub := artist
+								if album != "" {
+									sub += " - " + album
+								}
+								if a.btnNpArtist.Clicked(gtx) && snap.Current != nil && artist != "" {
+									a.openArtistByName(artist)
+								}
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if !isCloud {
+											return layout.Dimensions{}
 										}
-										lbl.MaxLines = 1
-										return lbl.Layout(gtx)
-									})
-								}),
-							)
-						}),
-					)
-				}),
-				layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					ic := a.icons.FavoriteBorder
-					c := fgMuted
-					if liked {
-						ic = a.icons.Favorite
-						c = v.pal.Heart
-					}
-					if a.btnNpHeart.Clicked(gtx) {
-						a.sendControl(protocol.ControlRequest{Action: "like"})
-					}
-					return a.btnNpHeart.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return withPressScale(gtx, &a.btnNpHeart, func(gtx layout.Context) layout.Dimensions {
-							bg := color.NRGBA{}
-							if a.btnNpHeart.Hovered() {
-								bg = color.NRGBA{R: 255, G: 255, B: 255, A: 26}
-							}
-							return drawBox(gtx, gtx.Dp(unit.Dp(10)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-								return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawIcon(gtx, ic, unit.Dp(22), c)
-								})
-							})
-						})
-					})
-				}),
-			)
-		})),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
-		layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutSeekSlider(gtx, v, true, fgMuted)
-		})),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
-		layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
-			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if a.btnNpMode.Clicked(gtx) {
-							a.sendControl(protocol.ControlRequest{Action: "mode", Mode: nextMode(snap.PlayMode)})
-						}
-						return a.btnNpMode.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return withPressScale(gtx, &a.btnNpMode, func(gtx layout.Context) layout.Dimensions {
-								bg := color.NRGBA{}
-								if a.btnNpMode.Hovered() {
-									bg = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
-								}
-								return drawBox(gtx, gtx.Dp(unit.Dp(10)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawIcon(gtx, a.modeIcon(snap.PlayMode), unit.Dp(20), fgMuted)
-									})
-								})
-							})
-						})
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if a.btnNpPrev.Clicked(gtx) {
-							a.sendControl(protocol.ControlRequest{Action: "prev"})
-						}
-						return a.btnNpPrev.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return withPressScale(gtx, &a.btnNpPrev, func(gtx layout.Context) layout.Dimensions {
-								bg := color.NRGBA{}
-								if a.btnNpPrev.Hovered() {
-									bg = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
-								}
-								return drawBox(gtx, gtx.Dp(unit.Dp(12)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawIcon(gtx, a.icons.Prev, unit.Dp(26), fgPrimary)
-									})
-								})
-							})
-						})
+										return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawIcon(gtx, a.icons.CloudQueue, unit.Dp(15), fgMuted)
+										})
+									}),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return a.btnNpArtist.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											hover, _ := a.animState(&a.btnNpArtist)
+											lbl := material.Label(a.th, unit.Sp(14), sub)
+											lbl.Color = fgMuted
+											if snap.Current != nil {
+												lbl.Color = lerpNRGBA(fgMuted, fgPrimary, hover)
+											}
+											lbl.MaxLines = 1
+											return lbl.Layout(gtx)
+										})
+									}),
+								)
+							}),
+						)
 					}),
 					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						ic := a.icons.Play
-						if snap.Playing {
-							ic = a.icons.Pause
+						ic := a.icons.FavoriteBorder
+						idleCol := fgMuted
+						hoverCol := fgPrimary
+						if liked {
+							ic = a.icons.Favorite
+							idleCol = v.pal.Heart
+							hoverCol = v.pal.Heart
 						}
-						if a.btnNpPlay.Clicked(gtx) {
-							a.sendControl(protocol.ControlRequest{Action: "toggle"})
-						}
-						return a.btnNpPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return withPressScale(gtx, &a.btnNpPlay, func(gtx layout.Context) layout.Dimensions {
-								sz := image.Pt(gtx.Dp(unit.Dp(52)), gtx.Dp(unit.Dp(52)))
-								gtx.Constraints = layout.Exact(sz)
-								bg := color.NRGBA{R: 255, G: 255, B: 255, A: 245}
-								iconCol := color.NRGBA{R: 24, G: 24, B: 28, A: 255}
-								if a.btnNpPlay.Hovered() {
-									bg = v.pal.Accent
-									iconCol = v.pal.AccentFg
+						renderHeart := func(gtx layout.Context) layout.Dimensions {
+							return a.iconComponentButton(gtx, &a.btnNpHeart, ic, unit.Dp(22), idleCol, hoverCol, v.pal.Heart, hoverBg, liked, false, func() {
+								if snap.Current != nil {
+									a.sendControl(protocol.ControlRequest{Action: "like"})
 								}
-								fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
-								return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawIcon(gtx, ic, unit.Dp(28), iconCol)
-								})
 							})
-						})
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if a.btnNpNext.Clicked(gtx) {
-							a.sendControl(protocol.ControlRequest{Action: "next"})
 						}
-						return a.btnNpNext.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return withPressScale(gtx, &a.btnNpNext, func(gtx layout.Context) layout.Dimensions {
-								bg := color.NRGBA{}
-								if a.btnNpNext.Hovered() {
-									bg = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
-								}
-								return drawBox(gtx, gtx.Dp(unit.Dp(12)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return drawIcon(gtx, a.icons.Next, unit.Dp(26), fgPrimary)
-									})
-								})
-							})
-						})
-					}),
-					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return a.layoutVolumeSlider(gtx, v, 64, fgMuted, color.NRGBA{R: 255, G: 255, B: 255, A: 235}, &a.btnNpMute, &a.npVolScrollTag)
+						if a.heartPop > 0.001 {
+							popScale := float32(1.0 + 0.28*math.Sin(math.Pi*float64(a.heartPop)))
+							macro := op.Record(gtx.Ops)
+							dims := renderHeart(gtx)
+							call := macro.Stop()
+							center := f32.Pt(float32(dims.Size.X)/2, float32(dims.Size.Y)/2)
+							tr := f32.AffineId().
+								Offset(center.Mul(-1)).
+								Scale(f32.Point{}, f32.Pt(popScale, popScale)).
+								Offset(center)
+							defer op.Affine(tr).Push(gtx.Ops).Pop()
+							call.Add(gtx.Ops)
+							return dims
+						}
+						return renderHeart(gtx)
 					}),
 				)
-			})
-		})),
-	)
+			})),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
+				return a.layoutSeekSlider(gtx, v, true, fgMuted)
+			})),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+			layout.Rigid(constrainCtrl(func(gtx layout.Context) layout.Dimensions {
+				modeActive := snap.PlayMode != "" && snap.PlayMode != "list"
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.iconComponentButton(gtx, &a.btnNpMode, a.modeIcon(snap.PlayMode), unit.Dp(20), fgMuted, fgPrimary, activeCol, hoverBg, modeActive, modeActive, func() {
+								a.sendControl(protocol.ControlRequest{Action: "mode", Mode: nextMode(snap.PlayMode)})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.iconComponentButton(gtx, &a.btnNpPrev, a.icons.Prev, unit.Dp(26), fgPrimary, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, fgPrimary, hoverBg, false, false, func() {
+								a.sendControl(protocol.ControlRequest{Action: "prev"})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							ic := a.icons.Play
+							if snap.Playing {
+								ic = a.icons.Pause
+							}
+							if a.btnNpPlay.Clicked(gtx) {
+								a.sendControl(protocol.ControlRequest{Action: "toggle"})
+							}
+							return a.btnNpPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								hover, _ := a.animState(&a.btnNpPlay)
+								return a.withSpringScale(gtx, &a.btnNpPlay, 0.05, 0.08, func(gtx layout.Context) layout.Dimensions {
+									sz := image.Pt(gtx.Dp(unit.Dp(52)), gtx.Dp(unit.Dp(52)))
+									gtx.Constraints = layout.Exact(sz)
+									baseBg := color.NRGBA{R: 255, G: 255, B: 255, A: 245}
+									baseIcon := color.NRGBA{R: 24, G: 24, B: 28, A: 255}
+									bg := lerpNRGBA(baseBg, v.pal.Accent, hover)
+									iconCol := lerpNRGBA(baseIcon, v.pal.AccentFg, hover)
+									fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
+									return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return drawIcon(gtx, ic, unit.Dp(28), iconCol)
+									})
+								})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.iconComponentButton(gtx, &a.btnNpNext, a.icons.Next, unit.Dp(26), fgPrimary, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, fgPrimary, hoverBg, false, false, func() {
+								a.sendControl(protocol.ControlRequest{Action: "next"})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.layoutVolumeSlider(gtx, v, 64, fgMuted, color.NRGBA{R: 255, G: 255, B: 255, A: 235}, &a.btnNpMute, &a.npVolScrollTag)
+						}),
+					)
+				})
+			})),
+		)
+	})
 }
 
 func scaleColorAlpha(c color.NRGBA, alpha float32) color.NRGBA {
@@ -554,6 +497,7 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 	if len(snap.Lyrics) == 0 {
 		a.lastLyricCount = 0
 		a.lastLyricLine = -1
+		a.lyricScrollOffsetPx = 0
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(a.th, unit.Sp(17), "暂无滚动歌词")
 			lbl.Color = color.NRGBA{R: 255, G: 255, B: 255, A: 145}
@@ -565,16 +509,39 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 	}
 
 	didAutoScroll := false
+	springTarget := maxInt(0, snap.ActiveLine-2)
 	if snap.ActiveLine >= 0 && snap.ActiveLine != a.lastLyricLine {
+		prevFirst := a.lyricList.List.Position.First
+		prevOff := a.lyricList.List.Position.Offset
 		a.lastLyricLine = snap.ActiveLine
-		if now.Sub(a.manualScrollAt) > 4*time.Second {
-			target := snap.ActiveLine - 2
-			if target < 0 {
-				target = 0
+		a.lyricActiveFlash = 0
+		a.widgetAnimating = true
+		if now.Sub(a.manualScrollAt) > 3500*time.Millisecond {
+			target := maxInt(0, snap.ActiveLine-2)
+			estRowPx := maxInt(40, gtx.Dp(unit.Dp(58)))
+			deltaPx := (target-prevFirst)*estRowPx - prevOff
+			if deltaPx > 4*estRowPx {
+				deltaPx = 4 * estRowPx
+			} else if deltaPx < -4*estRowPx {
+				deltaPx = -4 * estRowPx
 			}
-			a.lyricList.List.ScrollTo(target)
+			a.lyricList.List.Position.First = target
+			a.lyricList.List.Position.Offset = -deltaPx
+			a.lyricList.List.Position.BeforeEnd = false
+			a.lyricScrollOffsetPx = float32(-deltaPx)
+			springTarget = target
 			didAutoScroll = true
 		}
+	}
+
+	appliedSpringOffset := false
+	springOff := 0
+	if !didAutoScroll && snap.ActiveLine >= 0 && now.Sub(a.manualScrollAt) > 3500*time.Millisecond && math.Abs(float64(a.lyricScrollOffsetPx)) > 0.35 {
+		springOff = int(math.Round(float64(a.lyricScrollOffsetPx)))
+		a.lyricList.List.Position.First = springTarget
+		a.lyricList.List.Position.Offset = springOff
+		a.lyricList.List.Position.BeforeEnd = false
+		appliedSpringOffset = true
 	}
 
 	baseSp := unit.Sp(19)
@@ -596,8 +563,13 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 	sameCount := a.lastLyricCount == len(snap.Lyrics)
 	a.lastLyricCount = len(snap.Lyrics)
 	posBefore := a.lyricList.List.Position
+	prependedH := 0
 
 	ls := material.List(a.th, &a.lyricList)
+	ls.AnchorStrategy = material.Overlay
+	ls.Track.Color = color.NRGBA{}
+	ls.Indicator.Color = color.NRGBA{R: 255, G: 255, B: 255, A: 48}
+	ls.Indicator.HoverColor = color.NRGBA{R: 255, G: 255, B: 255, A: 96}
 	dims := ls.Layout(gtx, len(snap.Lyrics), func(gtx layout.Context, idx int) layout.Dimensions {
 		line := snap.Lyrics[idx]
 		isActive := idx == snap.ActiveLine
@@ -622,73 +594,112 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			a.sendControl(protocol.ControlRequest{Action: "seek", Position: line.StartMs})
 		}
 
-		return centerConstrainedX(gtx, unit.Dp(660), func(gtx layout.Context) layout.Dimensions {
+		rowDims := centerConstrainedX(gtx, unit.Dp(660), func(gtx layout.Context) layout.Dimensions {
 			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				hover, _ := a.animState(clk)
 				padV := unit.Dp(10)
 				if isActive {
 					padV = unit.Dp(14)
+				} else if hover > 0.01 {
+					alpha = alpha + (0.88-alpha)*hover
 				}
-				if !isActive && clk.Hovered() {
-					alpha = 0.88
-				}
-				return layout.Stack{Alignment: layout.W}.Layout(gtx,
-					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-						if isActive {
-							fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), color.NRGBA{R: 255, G: 255, B: 255, A: 20})
-						} else if clk.Hovered() {
-							fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), color.NRGBA{R: 255, G: 255, B: 255, A: 10})
-						}
-						return layout.Dimensions{Size: gtx.Constraints.Min}
-					}),
-					layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.X = gtx.Constraints.Max.X
-						return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if isActive && len(line.Words) > 0 {
-										return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, activeSp, alpha)
-									}
-									sz := baseSp
-									w := font.Medium
-									c := scaleColorAlpha(color.NRGBA{R: 245, G: 245, B: 247, A: 255}, alpha)
-									if isActive {
-										sz = activeSp
-										w = font.Bold
-										c = scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, alpha)
-									}
-									lbl := material.Label(a.th, sz, line.Text)
-									lbl.Font.Weight = w
-									lbl.Color = c
-									return lbl.Layout(gtx)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if line.Translation == "" {
-										return layout.Dimensions{}
-									}
-									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										subSize := subSp
-										if isActive {
-											subSize = activeSubSp
+
+				renderLine := func(gtx layout.Context) layout.Dimensions {
+					return layout.Stack{Alignment: layout.W}.Layout(gtx,
+						layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+							if !isActive && hover > 0.01 {
+								insetL := gtx.Dp(unit.Dp(8))
+								insetR := gtx.Dp(unit.Dp(12))
+								boxW := gtx.Constraints.Min.X - insetL - insetR
+								if boxW > 0 && gtx.Constraints.Min.Y > 0 {
+									tStack := op.Offset(image.Pt(insetL, 0)).Push(gtx.Ops)
+									fillRoundRect(gtx.Ops, image.Pt(boxW, gtx.Constraints.Min.Y), gtx.Dp(unit.Dp(10)), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 10}, hover))
+									tStack.Pop()
+								}
+							}
+							return layout.Dimensions{Size: gtx.Constraints.Min}
+						}),
+						layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+							gtx.Constraints.Min.X = gtx.Constraints.Max.X
+							return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if isActive && len(line.Words) > 0 {
+											return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, activeSp, alpha)
 										}
-										lbl := material.Label(a.th, subSize, line.Translation)
-										lbl.Color = scaleColorAlpha(color.NRGBA{R: 226, G: 232, B: 240, A: 225}, alpha)
+										sz := baseSp
+										w := font.Medium
+										c := scaleColorAlpha(color.NRGBA{R: 245, G: 245, B: 247, A: 255}, alpha)
+										if isActive {
+											sz = activeSp
+											w = font.Bold
+											c = scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, alpha)
+										}
+										lbl := material.Label(a.th, sz, line.Text)
+										lbl.Font.Weight = w
+										lbl.Color = c
 										return lbl.Layout(gtx)
-									})
-								}),
-							)
-						})
-					}),
-				)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if line.Translation == "" {
+											return layout.Dimensions{}
+										}
+										return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											subSize := subSp
+											if isActive {
+												subSize = activeSubSp
+											}
+											lbl := material.Label(a.th, subSize, line.Translation)
+											lbl.Color = scaleColorAlpha(color.NRGBA{R: 226, G: 232, B: 240, A: 225}, alpha)
+											return lbl.Layout(gtx)
+										})
+									}),
+								)
+							})
+						}),
+					)
+				}
+
+				if isActive && a.lyricActiveFlash > 0.001 && a.lyricActiveFlash < 0.999 {
+					bloom := float32(1.0 + 0.022*math.Sin(math.Pi*float64(a.lyricActiveFlash)))
+					macro := op.Record(gtx.Ops)
+					d := renderLine(gtx)
+					call := macro.Stop()
+					if d.Size.X > 0 && d.Size.Y > 0 {
+						center := f32.Pt(float32(d.Size.X)/2, float32(d.Size.Y)/2)
+						tr := f32.AffineId().
+							Offset(center.Mul(-1)).
+							Scale(f32.Point{}, f32.Pt(bloom, bloom)).
+							Offset(center)
+						defer op.Affine(tr).Push(gtx.Ops).Pop()
+					}
+					call.Add(gtx.Ops)
+					return d
+				}
+				return renderLine(gtx)
 			})
 		})
+		if appliedSpringOffset && idx < springTarget {
+			prependedH += rowDims.Size.Y
+		}
+		return rowDims
 	})
 
 	posAfter := a.lyricList.List.Position
+	manualWheelMidSpring := false
+	if appliedSpringOffset && springOff < 0 && posAfter.First+posAfter.Count < len(snap.Lyrics) {
+		expectedOff := springOff + prependedH
+		if expectedOff >= 0 && math.Abs(float64(posAfter.Offset-expectedOff)) > 4 {
+			manualWheelMidSpring = true
+		}
+	}
 	if a.lyricList.List.Dragging() ||
 		a.lyricList.Scrollbar.Dragging() ||
 		a.lyricList.Scrollbar.ScrollDistance() != 0 ||
-		(!didAutoScroll && sameCount && (posAfter.First != posBefore.First || posAfter.Offset != posBefore.Offset)) {
+		manualWheelMidSpring ||
+		(!didAutoScroll && !appliedSpringOffset && sameCount && (posAfter.First != posBefore.First || posAfter.Offset != posBefore.Offset)) {
 		a.manualScrollAt = now
+		a.lyricScrollOffsetPx = 0
 	}
 	return dims
 }

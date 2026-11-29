@@ -58,7 +58,7 @@ type Config struct {
 	Quality           string        `json:"quality"`
 	Volume            float64       `json:"volume"`
 	PlayMode          string        `json:"play_mode"`        // list | single | shuffle
-	Theme             string        `json:"theme"`            // "light" (default) | "dark"
+	Theme             string        `json:"theme"`            // "system" (default) | "light" | "dark"
 	DisableHWAccel    bool          `json:"disable_hw_accel"` // false (default) | true
 	ProxyMode         string        `json:"proxy_mode"`       // "direct" (default) | "system"
 	UIFontFamily      string        `json:"ui_font_family"`
@@ -176,7 +176,7 @@ func DefaultConfig() Config {
 		Quality:           "exhigh",
 		Volume:            0.8,
 		PlayMode:          "list",
-		Theme:             "light",
+		Theme:             "system",
 		DisableHWAccel:    false,
 		ProxyMode:         "direct",
 		UIFontFamily:      "",
@@ -234,9 +234,7 @@ func LoadConfig() Config {
 	if cfg.PlayMode == "" {
 		cfg.PlayMode = "list"
 	}
-	if cfg.Theme != "light" && cfg.Theme != "dark" {
-		cfg.Theme = "light"
-	}
+	cfg.Theme = NormalizeTheme(cfg.Theme)
 	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
 		cfg.ProxyMode = "direct"
 	}
@@ -265,6 +263,18 @@ func LoadConfig() Config {
 		_ = SaveConfig(cfg)
 	}
 	return cfg
+}
+
+// NormalizeTheme returns "light", "dark", or "system" (default fallback).
+func NormalizeTheme(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "light":
+		return "light"
+	case "dark":
+		return "dark"
+	default:
+		return "system"
+	}
 }
 
 // NormalizeCacheConfig normalizes audio cache directory and size limit to canonical absolute paths.

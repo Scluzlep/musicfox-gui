@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,7 @@ import (
 	"gioui.org/op"
 	"gioui.org/unit"
 
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 )
 
@@ -547,4 +549,408 @@ func TestNewThemeAndUpdateThemeFont(t *testing.T) {
 	}
 	a.renderFrame(g4k)
 	r4k.Frame(&ops4k)
+}
+
+func TestSystemThemeResolutionLerpPaletteAndSettings(t *testing.T) {
+	// 1. resolveEffectiveDark across system/light/dark modes.
+	for _, sysTheme := range []string{"system", "", "auto", " SYSTEM "} {
+		if resolveEffectiveDark(sysTheme, false) {
+			t.Fatalf("resolveEffectiveDark(%q, false) = true, want false", sysTheme)
+		}
+		if !resolveEffectiveDark(sysTheme, true) {
+			t.Fatalf("resolveEffectiveDark(%q, true) = false, want true", sysTheme)
+		}
+	}
+	if resolveEffectiveDark("light", true) || resolveEffectiveDark(" LIGHT ", false) {
+		t.Fatalf("expected explicit light theme to always resolve Dark=false")
+	}
+	if !resolveEffectiveDark("dark", false) || !resolveEffectiveDark(" Dark ", true) {
+		t.Fatalf("expected explicit dark theme to always resolve Dark=true")
+	}
+
+	// 2. lerpPalette endpoints and midpoint interpolation.
+	lp := lightPalette()
+	dp := darkPalette()
+	if got := lerpPalette(lp, dp, 0); got.Dark || got.Bg != (color.NRGBA{R: 0xFF, G: 0xFF, B: 0xFF, A: 0xFF}) {
+		t.Fatalf("unexpected lerpPalette t=0: %+v", got)
+	}
+	if got := lerpPalette(lp, dp, 1); !got.Dark || got.Bg != (color.NRGBA{R: 0x12, G: 0x12, B: 0x15, A: 0xFF}) {
+		t.Fatalf("unexpected lerpPalette t=1: %+v", got)
+	}
+	mid := lerpPalette(lp, dp, 0.5)
+	if !mid.Dark || mid.Bg.R <= dp.Bg.R || mid.Bg.R >= lp.Bg.R {
+		t.Fatalf("expected midpoint palette Bg.R between %d and %d, got %d", dp.Bg.R, lp.Bg.R, mid.Bg.R)
+	}
+
+	// 3. System theme live tracking & Settings "跟随系统 | 浅色 | 深色" buttons.
+	themeCh := make(chan string, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil && cr.Action == "set_theme" {
+			themeCh <- cr.Theme
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.snap.Theme = "system"
+	a.sysDark = false
+	a.themeMixReady = false
+	if v := a.snapshotView(); v.pal.Dark {
+		t.Fatalf("expected system+sysDark=false to start in light palette")
+	}
+
+	// Flip OS dark mode -> smooth interpolation settles at dark palette.
+	a.sysDark = true
+	var r input.Router
+	now := time.Now()
+	for i := 0; i < 30; i++ {
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+	}
+	if a.themeMix < 0.99 || !a.snapshotView().pal.Dark {
+		t.Fatalf("expected system+sysDark=true to settle at dark palette, themeMix=%.3f", a.themeMix)
+	}
+
+	// Render Settings view and verify all 3 appearance pills ("跟随系统 | 浅色 | 深色") are laid out and clickable.
+	a.navHistory = []navEntry{{kind: routeSettings}}
+	a.navIdx = 0
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.btnThemeSystem] == nil || a.widgetAnims[&a.btnThemeLight] == nil || a.widgetAnims[&a.btnThemeDark] == nil {
+		t.Fatalf("expected Settings view to render 跟随系统, 浅色, and 深色 theme buttons")
+	}
+
+	for _, tc := range []struct {
+		click func()
+		want  string
+	}{
+		{a.btnThemeLight.Click, "light"},
+		{a.btnThemeDark.Click, "dark"},
+		{a.btnThemeSystem.Click, "system"},
+	} {
+		tc.click()
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+		select {
+		case got := <-themeCh:
+			if got != tc.want {
+				t.Fatalf("expected set_theme %q, got %q", tc.want, got)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for set_theme %q", tc.want)
+		}
+	}
+}
+
+func TestFullscreenDesktopLyricAutoHideAndRestore(t *testing.T) {
+	lyricCh := make(chan bool, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil && cr.Action == "lyric_enabled" && cr.Enabled != nil {
+			lyricCh <- *cr.Enabled
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	waitLyric := func(want bool) {
+		t.Helper()
+		select {
+		case got := <-lyricCh:
+			if got != want {
+				t.Fatalf("expected lyric_enabled=%v, got %v", want, got)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for lyric_enabled=%v", want)
+		}
+	}
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.snap.LyricEnabled = true
+
+	// Enter Fullscreen -> auto-hides desktop lyric.
+	a.toggleFullscreen()
+	if a.winMode != app.Fullscreen || a.snap.LyricEnabled {
+		t.Fatalf("expected Fullscreen to auto-disable LyricEnabled, mode=%v lyric=%v", a.winMode, a.snap.LyricEnabled)
+	}
+	waitLyric(false)
+
+	// Exit Fullscreen -> restores LyricEnabled=true.
+	a.toggleFullscreen()
+	if a.winMode != app.Windowed || !a.snap.LyricEnabled {
+		t.Fatalf("expected exiting Fullscreen to restore LyricEnabled=true, mode=%v lyric=%v", a.winMode, a.snap.LyricEnabled)
+	}
+	waitLyric(true)
+
+	// Re-enter Fullscreen -> auto-hides again, then manual user toggle inside Fullscreen overrides saved state.
+	a.toggleFullscreen()
+	waitLyric(false)
+	a.userToggleDesktopLyric() // user manually enables in Fullscreen
+	waitLyric(true)
+	a.userToggleDesktopLyric() // user manually disables in Fullscreen
+	waitLyric(false)
+
+	// Exit Fullscreen -> manual false must be kept (no restore to pre-fullscreen true).
+	a.toggleFullscreen()
+	if a.winMode != app.Windowed || a.snap.LyricEnabled {
+		t.Fatalf("expected manual toggle in Fullscreen to override saved state, got mode=%v lyric=%v", a.winMode, a.snap.LyricEnabled)
+	}
+	select {
+	case unexpected := <-lyricCh:
+		t.Fatalf("expected no lyric restore IPC after manual override, got %v", unexpected)
+	case <-time.After(60 * time.Millisecond):
+	}
+}
+
+func TestHotkeyRecordingLifecycleAndSuspendIPC(t *testing.T) {
+	reqCh := make(chan protocol.ControlRequest, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil {
+			reqCh <- cr
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	waitAction := func(wantAction string) protocol.ControlRequest {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case cr := <-reqCh:
+				if cr.Action == wantAction {
+					return cr
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for control action %q", wantAction)
+			}
+		}
+	}
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+
+	// Start recording -> sends suspend_hotkeys enabled=true.
+	a.setRecordingAction("toggle_play")
+	if a.recordingAction != "toggle_play" {
+		t.Fatalf("expected recordingAction=toggle_play, got %q", a.recordingAction)
+	}
+	if cr := waitAction("suspend_hotkeys"); cr.Enabled == nil || !*cr.Enabled {
+		t.Fatalf("expected suspend_hotkeys enabled=true, got %+v", cr)
+	}
+
+	// Escape cancels recording -> sends suspend_hotkeys enabled=false.
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.recordingAction != "" {
+		t.Fatalf("expected Escape to clear recordingAction, got %q", a.recordingAction)
+	}
+	if cr := waitAction("suspend_hotkeys"); cr.Enabled == nil || *cr.Enabled {
+		t.Fatalf("expected Escape to send suspend_hotkeys enabled=false, got %+v", cr)
+	}
+
+	// Direct setRecordingAction("") also sends suspend_hotkeys enabled=false.
+	a.setRecordingAction("next_track")
+	if cr := waitAction("suspend_hotkeys"); cr.Enabled == nil || !*cr.Enabled {
+		t.Fatalf("expected suspend_hotkeys enabled=true, got %+v", cr)
+	}
+	a.setRecordingAction("")
+	if cr := waitAction("suspend_hotkeys"); cr.Enabled == nil || *cr.Enabled {
+		t.Fatalf("expected setRecordingAction(\"\") to send suspend_hotkeys enabled=false, got %+v", cr)
+	}
+
+	// Recording valid shortcut sends set_hotkey and clears recordingAction.
+	a.setRecordingAction("like_track")
+	_ = waitAction("suspend_hotkeys")
+	r.Queue(key.Event{Name: "L", Modifiers: key.ModCtrl | key.ModAlt, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.recordingAction != "" {
+		t.Fatalf("expected valid shortcut capture to clear recordingAction, got %q", a.recordingAction)
+	}
+	hkReq := waitAction("set_hotkey")
+	if hkReq.HotkeyAction != "like_track" || hkReq.Hotkey == nil || hkReq.Hotkey.VK != 'L' || hkReq.Hotkey.Modifiers != (config.ModControl|config.ModAlt) {
+		t.Fatalf("unexpected set_hotkey payload: %+v", hkReq)
+	}
+}
+
+func TestQualityMenuUpwardDownwardEscAndQueueOverNowPlaying(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.snap.Queue = []protocol.Track{{ID: 1, Name: "Song 1", Artist: "Artist 1"}}
+	a.snap.Current = &a.snap.Queue[0]
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+
+	// 1. BottomBar quality button opens UPWARD quality popup.
+	a.btnMiniQuality.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if !a.qualityMenuOpen || a.qualityMenuDown {
+		t.Fatalf("expected BottomBar quality click to open upward popup, open=%v down=%v", a.qualityMenuOpen, a.qualityMenuDown)
+	}
+	for i := 0; i < 15; i++ {
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+	}
+	for i := range a.qualityMenuClicks {
+		if a.widgetAnims[&a.qualityMenuClicks[i]] == nil {
+			t.Fatalf("expected quality tier %d to be laid out in upward popup", i)
+		}
+	}
+
+	// Escape dismisses upward quality menu.
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.qualityMenuOpen {
+		t.Fatalf("expected Escape to dismiss upward quality menu")
+	}
+
+	// 2. Open NowPlaying, open QueueDrawer over NowPlaying, and open DOWNWARD quality popup.
+	a.showNowPlaying = true
+	a.npAnim = 1
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+
+	a.btnNpQueue.Click()
+	a.btnNpQuality.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if !a.queueOpen {
+		t.Fatalf("expected NowPlaying queue button to open QueueDrawer over NowPlaying")
+	}
+	if !a.qualityMenuOpen || !a.qualityMenuDown {
+		t.Fatalf("expected NowPlaying quality button to open downward popup, open=%v down=%v", a.qualityMenuOpen, a.qualityMenuDown)
+	}
+
+	clear(a.widgetAnims)
+	for i := 0; i < 15; i++ {
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+	}
+	if a.widgetAnims[&a.btnQueueClose] == nil || a.widgetAnims[&a.btnQueueClear] == nil {
+		t.Fatalf("expected QueueDrawer controls to render cleanly over NowPlaying")
+	}
+
+	// Esc priority: 1st Esc closes qualityMenuOpen -> 2nd Esc closes queueOpen -> 3rd Esc closes NowPlaying.
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.qualityMenuOpen || !a.queueOpen || !a.showNowPlaying {
+		t.Fatalf("expected 1st Esc to close only qualityMenuOpen, got qm=%v queue=%v np=%v", a.qualityMenuOpen, a.queueOpen, a.showNowPlaying)
+	}
+
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.queueOpen || !a.showNowPlaying {
+		t.Fatalf("expected 2nd Esc to close QueueDrawer while keeping NowPlaying open, got queue=%v np=%v", a.queueOpen, a.showNowPlaying)
+	}
+
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.showNowPlaying {
+		t.Fatalf("expected 3rd Esc to collapse NowPlaying")
+	}
+}
+
+func TestConditionalLyricLockAndFullscreenClock(t *testing.T) {
+	a := newHeadlessTestApp()
+	lyrics := make([]protocol.LyricLine, 30)
+	for i := range lyrics {
+		lyrics[i] = protocol.LyricLine{StartMs: int64(i * 3000), Text: fmt.Sprintf("Lyric line %d", i)}
+	}
+	a.snap.Lyrics = lyrics
+	a.snap.Current = &protocol.Track{ID: 1, Name: "Track", Artist: "Artist", DurationMs: 180000}
+
+	var r input.Router
+	now := time.Now()
+
+	// 1. Main workspace BottomBar: Lock hidden when LyricEnabled == false, shown when LyricEnabled == true.
+	a.snap.LyricEnabled = false
+	clear(a.widgetAnims)
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.btnMiniLyric] == nil {
+		t.Fatalf("expected BottomBar 词 button to always render")
+	}
+	if a.widgetAnims[&a.btnMiniLock] != nil {
+		t.Fatalf("expected BottomBar Lock button to be hidden when LyricEnabled == false")
+	}
+
+	a.snap.LyricEnabled = true
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.btnMiniLock] == nil {
+		t.Fatalf("expected BottomBar Lock button to render when LyricEnabled == true")
+	}
+
+	// 2. NowPlaying Windowed: Lock follows LyricEnabled; Clock button & Clock header NEVER render in Windowed.
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.winMode = app.Windowed
+	a.snap.LyricEnabled = false
+	a.snap.ShowClock = false
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	winNoClockPos := a.lyricList.List.Position
+	if a.widgetAnims[&a.btnNpLock] != nil {
+		t.Fatalf("expected NowPlaying Lock button hidden when LyricEnabled == false")
+	}
+	if a.widgetAnims[&a.btnNpClock] != nil {
+		t.Fatalf("expected NowPlaying Clock toggle hidden in Windowed mode")
+	}
+
+	a.snap.ShowClock = true
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	winWithClockFlagPos := a.lyricList.List.Position
+	if a.widgetAnims[&a.btnNpClock] != nil {
+		t.Fatalf("expected NowPlaying Clock toggle to remain hidden in Windowed mode even when ShowClock=true")
+	}
+	if winWithClockFlagPos.Count != winNoClockPos.Count || winWithClockFlagPos.OffsetLast != winNoClockPos.OffsetLast {
+		t.Fatalf("expected Clock header not to render in Windowed mode: pos changed from %+v to %+v", winNoClockPos, winWithClockFlagPos)
+	}
+
+	// 3. NowPlaying Fullscreen: Clock toggle appears, and Clock header renders ONLY when ShowClock == true.
+	a.winMode = app.Fullscreen
+	a.snap.LyricEnabled = true
+	a.snap.ShowClock = false
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	fsNoClockPos := a.lyricList.List.Position
+	if a.widgetAnims[&a.btnNpLock] == nil {
+		t.Fatalf("expected NowPlaying Lock button visible when LyricEnabled == true")
+	}
+	if a.widgetAnims[&a.btnNpClock] == nil {
+		t.Fatalf("expected NowPlaying Clock toggle visible in Fullscreen mode")
+	}
+
+	a.snap.ShowClock = true
+	clear(a.widgetAnims)
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	fsWithClockPos := a.lyricList.List.Position
+	if fsWithClockPos.Count == fsNoClockPos.Count && fsWithClockPos.OffsetLast == fsNoClockPos.OffsetLast {
+		t.Fatalf("expected Clock header to occupy vertical space in Fullscreen when ShowClock=true, pos=%+v", fsWithClockPos)
+	}
 }

@@ -68,17 +68,21 @@ func (a *App) layoutMainWorkspace(gtx layout.Context, v frameView) layout.Dimens
 			return a.layoutTopBar(gtx, v)
 		}),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-			defer clip.Rect{Max: gtx.Constraints.Max}.Push(gtx.Ops).Pop()
+			sz := gtx.Constraints.Max
+			defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
 			if v.routeAnim < 0.999 {
-				e := easeOutCubic(v.routeAnim)
-				dx := int(math.Round(float64(1-e) * float64(gtx.Dp(unit.Dp(26))) * float64(v.routeAnimDir)))
+				e := easeOutQuart(v.routeAnim)
+				dx := float32(gtx.Dp(unit.Dp(18))) * (1 - e) * float32(v.routeAnimDir)
 				if v.routeAnimDir == 0 {
 					dx = 0
 				}
-				tStack := op.Offset(image.Pt(dx, 0)).Push(gtx.Ops)
-				opAlpha := paint.PushOpacity(gtx.Ops, 0.20+0.80*e)
-				defer tStack.Pop()
-				defer opAlpha.Pop()
+				scale := float32(0.992) + 0.008*e
+				center := f32.Pt(float32(sz.X)/2, float32(sz.Y)/2)
+				tr := f32.AffineId().
+					Offset(center.Mul(-1)).
+					Scale(f32.Point{}, f32.Pt(scale, scale)).
+					Offset(center.Add(f32.Pt(dx, 0)))
+				defer op.Affine(tr).Push(gtx.Ops).Pop()
 			}
 			return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(8), Left: unit.Dp(28), Right: unit.Dp(28)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				switch v.route {
@@ -127,7 +131,7 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 	gtx.Constraints.Max.Y = h
 	paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect{Max: gtx.Constraints.Max}.Op())
 
-	tabs := []struct {
+	tabs := [4]struct {
 		title string
 		kind  routeKind
 	}{
@@ -139,17 +143,27 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			sz := gtx.Constraints.Max
+			defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+			system.ActionInputOp(system.ActionMove).Add(gtx.Ops)
+			return layout.Dimensions{Size: sz}
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								canBack := a.navIdx > 0
-								col := v.pal.Text
+								idleCol := v.pal.Text
+								hoverCol := v.pal.Accent
+								hoverBg := v.pal.CardHover
 								if !canBack {
-									col = color.NRGBA{R: v.pal.Muted.R, G: v.pal.Muted.G, B: v.pal.Muted.B, A: 95}
+									idleCol = color.NRGBA{R: v.pal.Muted.R, G: v.pal.Muted.G, B: v.pal.Muted.B, A: 95}
+									hoverCol = idleCol
+									hoverBg = color.NRGBA{}
 								}
-								return a.iconButton(gtx, v.pal, &a.btnNavBack, a.icons.ChevronLeft, unit.Dp(22), col, false, func() {
+								return a.iconComponentButton(gtx, &a.btnNavBack, a.icons.ChevronLeft, unit.Dp(22), idleCol, hoverCol, v.pal.Accent, hoverBg, false, false, func() {
 									if canBack {
 										a.goBack()
 									}
@@ -158,11 +172,15 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 							layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								canFwd := a.navIdx+1 < len(a.navHistory)
-								col := v.pal.Text
+								idleCol := v.pal.Text
+								hoverCol := v.pal.Accent
+								hoverBg := v.pal.CardHover
 								if !canFwd {
-									col = color.NRGBA{R: v.pal.Muted.R, G: v.pal.Muted.G, B: v.pal.Muted.B, A: 95}
+									idleCol = color.NRGBA{R: v.pal.Muted.R, G: v.pal.Muted.G, B: v.pal.Muted.B, A: 95}
+									hoverCol = idleCol
+									hoverBg = color.NRGBA{}
 								}
-								return a.iconButton(gtx, v.pal, &a.btnNavForward, a.icons.ChevronRight, unit.Dp(22), col, false, func() {
+								return a.iconComponentButton(gtx, &a.btnNavForward, a.icons.ChevronRight, unit.Dp(22), idleCol, hoverCol, v.pal.Accent, hoverBg, false, false, func() {
 									if canFwd {
 										a.goForward()
 									}
@@ -170,15 +188,19 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								gtx.Constraints.Min = image.Point{}
 								if a.btnBrandHome.Clicked(gtx) {
 									a.navigateTo(navEntry{kind: routeHome})
 								}
 								return a.btnBrandHome.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									lbl := material.Label(a.th, unit.Sp(17), "MusicFox")
-									lbl.Font.Weight = font.Bold
-									lbl.Color = v.pal.Text
-									lbl.MaxLines = 1
-									return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+									gtx.Constraints.Min = image.Point{}
+									return a.withSpringScale(gtx, &a.btnBrandHome, 0.02, 0.05, func(gtx layout.Context) layout.Dimensions {
+										lbl := material.Label(a.th, unit.Sp(17), "MusicFox")
+										lbl.Font.Weight = font.Bold
+										lbl.Color = v.pal.Text
+										lbl.MaxLines = 1
+										return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+									})
 								})
 							}),
 						)
@@ -187,21 +209,7 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 						return a.dragTitleSpacer(gtx, unit.Dp(54))
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						var items []layout.FlexChild
-						for i, t := range tabs {
-							idx := i
-							tab := t
-							active := v.route == tab.kind
-							if idx > 0 {
-								items = append(items, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
-							}
-							items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.topNavButton(gtx, v.pal, &a.topNavClicks[idx], tab.title, active, func() {
-									a.navigateTo(navEntry{kind: tab.kind})
-								})
-							}))
-						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, items...)
+						return a.layoutTopNavTabs(gtx, v, tabs)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return a.dragTitleSpacer(gtx, unit.Dp(54))
@@ -262,34 +270,13 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								col := v.pal.Muted
-								if v.route == routeSettings {
-									col = v.pal.Accent
-								}
-								return a.iconButton(gtx, v.pal, &a.btnTopSettings, a.icons.Settings, unit.Dp(20), col, v.route == routeSettings, func() {
+								return a.iconComponentButton(gtx, &a.btnTopSettings, a.icons.Settings, unit.Dp(20), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, v.route == routeSettings, true, func() {
 									a.navigateTo(navEntry{kind: routeSettings})
 								})
 							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								isFull := v.winMode == app.Fullscreen
-								ic := a.icons.Fullscreen
-								col := v.pal.Muted
-								if isFull {
-									ic = a.icons.FullscreenExit
-									col = v.pal.Accent
-								}
-								return a.iconButton(gtx, v.pal, &a.btnTopFullscreen, ic, unit.Dp(20), col, isFull, func() {
-									a.toggleFullscreen()
-								})
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if v.winMode == app.Fullscreen {
-									return layout.Dimensions{}
-								}
-								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return a.layoutWindowControls(gtx, v.winMode, &a.btnWinMin, &a.btnWinMax, &a.btnWinClose, v.pal.Text, v.pal.CardHover)
-								})
+								return a.layoutWindowControls(gtx, v.winMode, &a.btnTopFullscreen, &a.btnWinMin, &a.btnWinMax, &a.btnWinClose, v.pal.Text, v.pal.CardHover)
 							}),
 						)
 					}),
@@ -305,28 +292,103 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 	)
 }
 
+func (a *App) layoutTopNavTabs(gtx layout.Context, v frameView, tabs [4]struct {
+	title string
+	kind  routeKind
+}) layout.Dimensions {
+	gapPx := gtx.Dp(unit.Dp(8))
+	var calls [4]op.CallOp
+	var dims [4]layout.Dimensions
+	var xPos [4]int
+
+	curX := 0
+	maxH := 0
+	activeIdx := -1
+	for i, t := range tabs {
+		idx := i
+		tab := t
+		active := v.route == tab.kind
+		if active {
+			activeIdx = idx
+		}
+		if idx > 0 {
+			curX += gapPx
+		}
+		xPos[idx] = curX
+		c := gtx
+		c.Constraints.Min = image.Point{}
+		macro := op.Record(c.Ops)
+		d := a.topNavButton(c, v.pal, &a.topNavClicks[idx], tab.title, active, func() {
+			a.navigateTo(navEntry{kind: tab.kind})
+		})
+		calls[idx] = macro.Stop()
+		dims[idx] = d
+		curX += d.Size.X
+		if d.Size.Y > maxH {
+			maxH = d.Size.Y
+		}
+	}
+
+	for i := range tabs {
+		offY := (maxH - dims[i].Size.Y) / 2
+		tStack := op.Offset(image.Pt(xPos[i], offY)).Push(gtx.Ops)
+		calls[i].Add(gtx.Ops)
+		tStack.Pop()
+	}
+
+	if activeIdx >= 0 {
+		indW := float32(gtx.Dp(unit.Dp(20)))
+		if indW < 14 {
+			indW = 14
+		}
+		tabCenterX := float32(xPos[activeIdx]) + float32(dims[activeIdx].Size.X)/2
+		targetX := tabCenterX - indW/2
+		dt := a.frameDt
+		if dt <= 0 {
+			dt = 1.0 / 120.0
+		}
+		if !a.navIndReady {
+			a.navIndX = targetX
+			a.navIndW = indW
+			a.navIndReady = true
+		} else {
+			if expApproach(&a.navIndX, targetX, dt, 20.0, 0.12) {
+				a.widgetAnimating = true
+			}
+			a.navIndW = indW
+		}
+		indH := gtx.Dp(unit.Dp(3))
+		if indH < 2 {
+			indH = 2
+		}
+		indR := gtx.Dp(unit.Dp(2))
+		indX := int(math.Round(float64(a.navIndX)))
+		indY := maxH - indH - gtx.Dp(unit.Dp(1))
+		tStack := op.Offset(image.Pt(indX, indY)).Push(gtx.Ops)
+		fillRoundRect(gtx.Ops, image.Pt(int(math.Round(float64(indW))), indH), indR, v.pal.Accent)
+		tStack.Pop()
+	}
+
+	return layout.Dimensions{Size: image.Pt(curX, maxH)}
+}
+
 func (a *App) topNavButton(gtx layout.Context, pal ThemePalette, clk *widget.Clickable, title string, active bool, onClick func()) layout.Dimensions {
-	if clk.Clicked(gtx) {
+	if clk.Clicked(gtx) && onClick != nil {
 		onClick()
 	}
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := color.NRGBA{}
-			fg := pal.Text
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.03, 0.06, func(gtx layout.Context) layout.Dimensions {
+			fg := lerpNRGBA(pal.Muted, pal.Text, hover)
 			if active {
-				bg = pal.AccentSoft
 				fg = pal.Accent
-			} else if clk.Hovered() {
-				bg = pal.Card
 			}
-			return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					lbl := material.Label(a.th, unit.Sp(15), title)
-					lbl.Font.Weight = font.Bold
-					lbl.Color = fg
-					lbl.MaxLines = 1
-					return lbl.Layout(gtx)
-				})
+			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(9), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				lbl := material.Label(a.th, unit.Sp(15), title)
+				lbl.Font.Weight = font.Bold
+				lbl.Color = fg
+				lbl.MaxLines = 1
+				return lbl.Layout(gtx)
 			})
 		})
 	})
@@ -345,7 +407,7 @@ func (a *App) layoutHomeView(gtx layout.Context, v frameView) layout.Dimensions 
 
 	var sections []layout.Widget
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
-		return a.sectionTitle(gtx, v.pal, "For You", nil, "")
+		return a.sectionTitle(gtx, v.pal, "为你推荐", nil, "")
 	})
 	sections = append(sections, func(gtx layout.Context) layout.Dimensions {
 		return a.layoutHomeForYou(gtx, v)
@@ -451,13 +513,11 @@ func (a *App) layoutHomeForYou(gtx layout.Context, v frameView) layout.Dimension
 							layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.btnHomeDailyPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return withPressScale(gtx, &a.btnHomeDailyPlay, func(gtx layout.Context) layout.Dimensions {
+									hover, _ := a.animState(&a.btnHomeDailyPlay)
+									return a.withSpringScale(gtx, &a.btnHomeDailyPlay, 0.05, 0.08, func(gtx layout.Context) layout.Dimensions {
 										sz := image.Pt(gtx.Dp(unit.Dp(44)), gtx.Dp(unit.Dp(44)))
 										gtx.Constraints = layout.Exact(sz)
-										bg := color.NRGBA{R: 255, G: 255, B: 255, A: 235}
-										if a.btnHomeDailyPlay.Hovered() {
-											bg = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-										}
+										bg := lerpNRGBA(color.NRGBA{R: 255, G: 255, B: 255, A: 235}, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, hover)
 										fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
 										return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 											return drawIcon(gtx, a.icons.Play, unit.Dp(24), v.pal.Accent)
@@ -538,13 +598,12 @@ func (a *App) layoutHomeForYou(gtx layout.Context, v frameView) layout.Dimension
 												}
 											}
 											return a.btnHomeFMPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												return withPressScale(gtx, &a.btnHomeFMPlay, func(gtx layout.Context) layout.Dimensions {
+												hover, _ := a.animState(&a.btnHomeFMPlay)
+												return a.withSpringScale(gtx, &a.btnHomeFMPlay, 0.05, 0.08, func(gtx layout.Context) layout.Dimensions {
 													sz := image.Pt(gtx.Dp(unit.Dp(38)), gtx.Dp(unit.Dp(38)))
 													gtx.Constraints = layout.Exact(sz)
-													bg := v.pal.Accent
-													if a.btnHomeFMPlay.Hovered() {
-														bg.A = 230
-													}
+													bright := lerpNRGBA(v.pal.Accent, color.NRGBA{R: 255, G: 255, B: 255, A: v.pal.Accent.A}, 0.14)
+													bg := lerpNRGBA(v.pal.Accent, bright, hover)
 													fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
 													ic := a.icons.Play
 													if isPlayingFM {
@@ -777,13 +836,12 @@ func (a *App) layoutLibraryHero(gtx layout.Context, v frameView) layout.Dimensio
 						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return a.btnLibLikedPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return withPressScale(gtx, &a.btnLibLikedPlay, func(gtx layout.Context) layout.Dimensions {
+								hover, _ := a.animState(&a.btnLibLikedPlay)
+								return a.withSpringScale(gtx, &a.btnLibLikedPlay, 0.05, 0.08, func(gtx layout.Context) layout.Dimensions {
 									sz := image.Pt(gtx.Dp(unit.Dp(42)), gtx.Dp(unit.Dp(42)))
 									gtx.Constraints = layout.Exact(sz)
-									bg := v.pal.Accent
-									if a.btnLibLikedPlay.Hovered() {
-										bg.A = 230
-									}
+									bright := lerpNRGBA(v.pal.Accent, color.NRGBA{R: 255, G: 255, B: 255, A: v.pal.Accent.A}, 0.14)
+									bg := lerpNRGBA(v.pal.Accent, bright, hover)
 									fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
 									return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return drawIcon(gtx, a.icons.Play, unit.Dp(22), v.pal.AccentFg)
@@ -842,14 +900,11 @@ func (a *App) quickTrackTile(gtx layout.Context, v frameView, list []protocol.Tr
 	}
 	isCur := v.snap.Current != nil && v.snap.Current.ID == tr.ID
 	dims := clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := color.NRGBA{}
+		hover, press := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.01, 0.03, func(gtx layout.Context) layout.Dimensions {
+			bg := scaleColorAlpha(lerpNRGBA(v.pal.Card, v.pal.CardHover, press), hover)
 			if isCur {
 				bg = v.pal.AccentSoft
-			} else if clk.Pressed() {
-				bg = v.pal.CardHover
-			} else if clk.Hovered() {
-				bg = v.pal.Card
 			}
 			return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(8), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1332,20 +1387,26 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 		},
 		func(gtx layout.Context) layout.Dimensions {
 			return a.settingsCard(gtx, v.pal, "常规", func(gtx layout.Context) layout.Dimensions {
-				isDark := strings.EqualFold(snap.Theme, "dark")
+				normTheme := config.NormalizeTheme(snap.Theme)
 				showRelaunch := snap.DisableHWAccel != v.bootDisableHWAccel || v.hwAccelToggled
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return a.settingsRow(gtx, v.pal, "外观", func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.pillButton(gtx, v.pal, &a.btnThemeLight, "浅色", !isDark, func() {
+									return a.pillButton(gtx, v.pal, &a.btnThemeSystem, "跟随系统", normTheme == "system", func() {
+										a.sendControl(protocol.ControlRequest{Action: "set_theme", Theme: "system"})
+									})
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.pillButton(gtx, v.pal, &a.btnThemeLight, "浅色", normTheme == "light", func() {
 										a.sendControl(protocol.ControlRequest{Action: "set_theme", Theme: "light"})
 									})
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.pillButton(gtx, v.pal, &a.btnThemeDark, "深色", isDark, func() {
+									return a.pillButton(gtx, v.pal, &a.btnThemeDark, "深色", normTheme == "dark", func() {
 										a.sendControl(protocol.ControlRequest{Action: "set_theme", Theme: "dark"})
 									})
 								}),
@@ -1411,7 +1472,7 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						uiFam := strings.TrimSpace(snap.UIFontFamily)
 						hasCustom := uiFam != "" && !strings.EqualFold(uiFam, "Microsoft YaHei UI")
-						dispFam := "默认 (Microsoft YaHei UI)"
+						dispFam := "Microsoft YaHei UI"
 						if hasCustom {
 							dispFam = uiFam
 						}
@@ -1509,9 +1570,9 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 							}
 							return a.pillButton(gtx, v.pal, &a.hotkeyClicks[idx], label, recording, func() {
 								if a.recordingAction == r.action {
-									a.recordingAction = ""
+									a.setRecordingAction("")
 								} else {
-									a.recordingAction = r.action
+									a.setRecordingAction(r.action)
 									gtx.Execute(key.FocusCmd{Tag: nil})
 								}
 							})
@@ -1546,20 +1607,31 @@ func (a *App) settingsCard(gtx layout.Context, pal ThemePalette, title string, c
 	return a.settingsCardWithHeaderExtra(gtx, pal, title, nil, content)
 }
 
+func cleanAudioDeviceName(name string) string {
+	s := strings.TrimSpace(name)
+	if strings.HasPrefix(strings.ToUpper(s), "WASAPI:") {
+		s = strings.TrimSpace(s[len("WASAPI:"):])
+	}
+	if s == "" {
+		return "系统默认输出设备"
+	}
+	return s
+}
+
 func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
 	devs := v.audioDevices
 	if len(devs) == 0 {
-		devs = []protocol.AudioDevice{{ID: "default", Name: "WASAPI: 系统默认输出设备", IsDefault: true}}
+		devs = []protocol.AudioDevice{{ID: "default", Name: "系统默认输出设备", IsDefault: true}}
 	}
 	activeID := strings.TrimSpace(snap.AudioDeviceID)
 	if activeID == "" {
 		activeID = "default"
 	}
-	activeName := "WASAPI: 系统默认输出设备"
+	activeName := "系统默认输出设备"
 	for _, d := range devs {
 		if d.ID == activeID {
-			activeName = d.Name
+			activeName = cleanAudioDeviceName(d.Name)
 			break
 		}
 	}
@@ -1568,7 +1640,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 	}
 
 	return a.settingsCardWithHeaderExtra(gtx, v.pal, "声音与输出", func(gtx layout.Context) layout.Dimensions {
-		return a.iconButton(gtx, v.pal, &a.btnAudioRefresh, a.icons.Refresh, unit.Dp(17), v.pal.Muted, false, func() {
+		return a.iconComponentButton(gtx, &a.btnAudioRefresh, a.icons.Refresh, unit.Dp(17), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, false, false, func() {
 			a.refreshAudioStatus()
 		})
 	}, func(gtx layout.Context) layout.Dimensions {
@@ -1604,6 +1676,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 								idx := i
 								d := dev
 								sel := d.ID == activeID
+								dispName := cleanAudioDeviceName(d.Name)
 								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									clk := &a.audioDeviceClicks[idx]
 									if clk.Clicked(gtx) {
@@ -1614,18 +1687,17 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 										})
 									}
 									return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-											bg := color.NRGBA{}
+										hover, _ := a.animState(clk)
+										return a.withSpringScale(gtx, clk, 0.01, 0.03, func(gtx layout.Context) layout.Dimensions {
+											bg := scaleColorAlpha(v.pal.CardHover, hover)
 											fg := v.pal.Text
 											if sel {
 												bg = v.pal.AccentSoft
 												fg = v.pal.Accent
-											} else if clk.Hovered() {
-												bg = v.pal.CardHover
 											}
 											return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
 												return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-													lbl := material.Label(a.th, unit.Sp(13), d.Name)
+													lbl := material.Label(a.th, unit.Sp(13), dispName)
 													lbl.Color = fg
 													if sel {
 														lbl.Font.Weight = font.SemiBold
@@ -1663,7 +1735,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 		spatialStatus := "未开启"
 		spatialCol := v.pal.Muted
 		if snap.SpatialAudioActive {
-			spatialStatus = "已开启 (可能影响声音效果)"
+			spatialStatus = "已开启"
 			spatialCol = v.pal.Success
 		}
 
@@ -1671,16 +1743,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.settingsRow(gtx, v.pal, "系统音量", func(gtx layout.Context) layout.Dimensions {
-					hint := ""
-					hintCol := v.pal.Muted
-					if sysKnown {
-						hint = "(正常)"
-						if volWarn {
-							hint = "(低于30%可能影响收听体验)"
-							hintCol = color.NRGBA{R: 234, G: 138, B: 22, A: 255}
-						}
-					}
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					volChildren := []layout.FlexChild{
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							lbl := material.Label(a.th, unit.Sp(13), volText)
 							lbl.Font.Weight = font.SemiBold
@@ -1688,14 +1751,19 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 							lbl.MaxLines = 1
 							return lbl.Layout(gtx)
 						}),
-						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(12), hint)
-							lbl.Color = hintCol
-							lbl.MaxLines = 1
-							return lbl.Layout(gtx)
-						}),
-					)
+					}
+					if sysKnown && volWarn {
+						volChildren = append(volChildren,
+							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Label(a.th, unit.Sp(12), "(低于30%可能影响收听体验)")
+								lbl.Color = v.pal.Warning
+								lbl.MaxLines = 1
+								return lbl.Layout(gtx)
+							}),
+						)
+					}
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, volChildren...)
 				})
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
@@ -1711,7 +1779,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 						}),
 						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.pillButton(gtx, v.pal, &a.btnSpatialAudioInfo, "了解系统空间音效 >", false, func() {
+							return a.pillButton(gtx, v.pal, &a.btnSpatialAudioInfo, "空间音效设置", false, func() {
 								a.sendControl(protocol.ControlRequest{Action: "open_sound_settings", Mode: "spatial"})
 							})
 						}),
@@ -1724,7 +1792,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 					return a.layoutWrappedRow(gtx, unit.Dp(8), unit.Dp(6), 3, func(gtx layout.Context, idx int) layout.Dimensions {
 						switch idx {
 						case 0:
-							return a.pillButton(gtx, v.pal, &a.btnAudioEnhOn, "开启 (可能影响声音效果)", snap.AudioEnhancements, func() {
+							return a.pillButton(gtx, v.pal, &a.btnAudioEnhOn, "开启", snap.AudioEnhancements, func() {
 								next := true
 								a.sendControl(protocol.ControlRequest{Action: "set_audio_enhancements", AudioEnhancements: &next})
 							})
@@ -1734,7 +1802,7 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 								a.sendControl(protocol.ControlRequest{Action: "set_audio_enhancements", AudioEnhancements: &next})
 							})
 						default:
-							return a.pillButton(gtx, v.pal, &a.btnAudioEnhInfo, "了解系统音频增强 >", false, func() {
+							return a.pillButton(gtx, v.pal, &a.btnAudioEnhInfo, "音频增强设置", false, func() {
 								a.sendControl(protocol.ControlRequest{Action: "open_sound_settings", Mode: "properties"})
 							})
 						}
@@ -1775,11 +1843,21 @@ func (a *App) settingsCardWithHeaderExtra(gtx layout.Context, pal ThemePalette, 
 }
 
 func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensions {
-	e := easeOutCubic(v.queueAnim)
+	e := easeOutQuart(v.queueAnim)
 	if e <= 0.001 {
 		a.lastQueueOpen = false
 		return layout.Dimensions{}
 	}
+	inNP := v.npAnim > 0.5
+	pal := v.pal
+	panelBg := pal.Bg
+	bottomInset := unit.Dp(64)
+	if inNP {
+		pal = darkPalette()
+		panelBg = color.NRGBA{R: 0x18, G: 0x18, B: 0x1D, A: 0xFF}
+		bottomInset = 0
+	}
+
 	isShuffle := v.snap.PlayMode == "shuffle"
 	if !isShuffle {
 		a.queueShowOrig = false
@@ -1799,7 +1877,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 	justOpened := v.queueOpen && !a.lastQueueOpen
 	a.lastQueueOpen = v.queueOpen
 
-	return layout.Inset{Bottom: unit.Dp(64)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	return layout.Inset{Bottom: bottomInset}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				if v.queueOpen && a.btnQueueScrim.Clicked(gtx) {
@@ -1807,7 +1885,11 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 				}
 				return a.btnQueueScrim.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					sz := gtx.Constraints.Max
-					scrimA := uint8(math.Round(72 * float64(e)))
+					baseScrim := 72.0
+					if inNP {
+						baseScrim = 110.0
+					}
+					scrimA := uint8(math.Round(baseScrim * float64(e)))
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 0, G: 0, B: 0, A: scrimA}, clip.Rect{Max: sz}.Op())
 					return layout.Dimensions{Size: sz}
 				})
@@ -1820,8 +1902,8 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 
 				gtx.Constraints.Min = image.Pt(w, gtx.Constraints.Max.Y)
 				gtx.Constraints.Max = image.Pt(w, gtx.Constraints.Max.Y)
-				paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect{Max: gtx.Constraints.Max}.Op())
-				paint.FillShape(gtx.Ops, v.pal.Border, clip.Rect{Max: image.Pt(1, gtx.Constraints.Max.Y)}.Op())
+				paint.FillShape(gtx.Ops, panelBg, clip.Rect{Max: gtx.Constraints.Max}.Op())
+				paint.FillShape(gtx.Ops, pal.Border, clip.Rect{Max: image.Pt(1, gtx.Constraints.Max.Y)}.Op())
 
 				return layout.Inset{Top: unit.Dp(18), Bottom: unit.Dp(12), Left: unit.Dp(18), Right: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
@@ -1832,13 +1914,13 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											lbl := material.Label(a.th, unit.Sp(18), "即将播放")
 											lbl.Font.Weight = font.Bold
-											lbl.Color = v.pal.Text
+											lbl.Color = pal.Text
 											return lbl.Layout(gtx)
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											lbl := material.Label(a.th, unit.Sp(12), fmt.Sprintf("%d 首", len(displayList)))
-											lbl.Color = v.pal.Muted
+											lbl.Color = pal.Muted
 											return lbl.Layout(gtx)
 										}),
 									)
@@ -1850,13 +1932,13 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 												return layout.Dimensions{}
 											}
 											return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												return a.pillButton(gtx, v.pal, &a.btnQueueClear, "清空", false, func() {
+												return a.pillButton(gtx, pal, &a.btnQueueClear, "清空", false, func() {
 													a.sendControl(protocol.ControlRequest{Action: "clear_queue"})
 												})
 											})
 										}),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return a.iconButton(gtx, v.pal, &a.btnQueueClose, a.icons.Clear, unit.Dp(20), v.pal.Muted, false, func() {
+											return a.iconComponentButton(gtx, &a.btnQueueClose, a.icons.Clear, unit.Dp(20), pal.Muted, pal.Text, pal.Accent, pal.CardHover, false, false, func() {
 												a.queueOpen = false
 											})
 										}),
@@ -1871,13 +1953,13 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 							return layout.Inset{Top: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return a.pillButton(gtx, v.pal, &a.btnQueueOrderShuf, "随机顺序", !showingOrig, func() {
+										return a.pillButton(gtx, pal, &a.btnQueueOrderShuf, "随机顺序", !showingOrig, func() {
 											a.queueShowOrig = false
 										})
 									}),
 									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return a.pillButton(gtx, v.pal, &a.btnQueueOrderOrig, "原始顺序", showingOrig, func() {
+										return a.pillButton(gtx, pal, &a.btnQueueOrderOrig, "原始顺序", showingOrig, func() {
 											a.queueShowOrig = true
 										})
 									}),
@@ -1887,7 +1969,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 							if len(displayList) == 0 {
-								return a.centerMsg(gtx, v.pal, "播放队列为空")
+								return a.centerMsg(gtx, pal, "播放队列为空")
 							}
 							if len(a.queueRowClicks) != len(displayList) {
 								a.queueRowClicks = make([]queueRowWidgets, len(displayList))
@@ -1941,11 +2023,15 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 								if removeIdx >= 0 && rw.removeBtn.Clicked(gtx) {
 									a.sendControl(protocol.ControlRequest{Action: "remove_queue_index", Index: removeIdx})
 								}
-								bg := color.NRGBA{}
+								playHover, _ := a.animState(&rw.playBtn)
+								remHover, _ := a.animState(&rw.removeBtn)
+								rowHover := playHover
+								if remHover > rowHover {
+									rowHover = remHover
+								}
+								bg := scaleColorAlpha(pal.CardHover, rowHover)
 								if isCur {
-									bg = v.pal.AccentSoft
-								} else if rw.playBtn.Hovered() || rw.removeBtn.Hovered() {
-									bg = v.pal.Card
+									bg = pal.AccentSoft
 								}
 								dims := layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
@@ -1955,7 +2041,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 													return rw.playBtn.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 														return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																return a.coverBox(gtx, v.pal, tr.PicURL, 38, 6, 96)
+																return a.coverBox(gtx, pal, tr.PicURL, 38, 6, 96)
 															}),
 															layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 															layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -1963,16 +2049,16 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 																		lbl := material.Label(a.th, unit.Sp(13), tr.Name)
 																		lbl.Font.Weight = font.SemiBold
-																		lbl.Color = v.pal.Text
+																		lbl.Color = pal.Text
 																		if isCur {
-																			lbl.Color = v.pal.Accent
+																			lbl.Color = pal.Accent
 																		}
 																		lbl.MaxLines = 1
 																		return lbl.Layout(gtx)
 																	}),
 																	layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 																		lbl := material.Label(a.th, unit.Sp(11), tr.Artist)
-																		lbl.Color = v.pal.Muted
+																		lbl.Color = pal.Muted
 																		lbl.MaxLines = 1
 																		return lbl.Layout(gtx)
 																	}),
@@ -1985,7 +2071,7 @@ func (a *App) layoutQueueDrawer(gtx layout.Context, v frameView) layout.Dimensio
 													if removeIdx < 0 {
 														return layout.Dimensions{}
 													}
-													return a.iconButton(gtx, v.pal, &rw.removeBtn, a.icons.Clear, unit.Dp(16), v.pal.Muted, false, func() {})
+													return a.iconButton(gtx, pal, &rw.removeBtn, a.icons.Clear, unit.Dp(16), pal.Muted, false, func() {})
 												}),
 											)
 										})
@@ -2174,6 +2260,7 @@ func (a *App) layoutTrackTable(gtx layout.Context, v frameView, tracks []protoco
 
 func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
+	winW := gtx.Constraints.Max.X
 	h := gtx.Dp(unit.Dp(64))
 	gtx.Constraints.Min.Y = h
 	gtx.Constraints.Max.Y = h
@@ -2184,6 +2271,7 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 			return layout.Inset{Top: unit.Dp(5), Left: unit.Dp(18), Right: unit.Dp(18)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Flexed(0.33, func(gtx layout.Context) layout.Dimensions {
+						leftW := gtx.Constraints.Max.X
 						var picURL string
 						title := "未在播放"
 						artist := "MusicFox"
@@ -2203,28 +2291,56 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.btnMiniCover.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return a.coverBox(gtx, v.pal, picURL, 44, 6, 96)
+									hover, _ := a.animState(&a.btnMiniCover)
+									return a.withSpringScale(gtx, &a.btnMiniCover, 0.02, 0.06, func(gtx layout.Context) layout.Dimensions {
+										dims := a.coverBox(gtx, v.pal, picURL, 44, 6, 96)
+										if hover > 0.01 {
+											sz := dims.Size
+											r := gtx.Dp(unit.Dp(6))
+											fillRoundRect(gtx.Ops, sz, r, color.NRGBA{R: 0, G: 0, B: 0, A: uint8(math.Round(135 * float64(hover)))})
+											offY := int(math.Round(float64((1 - hover) * float32(gtx.Dp(unit.Dp(4))))))
+											cStack := clip.UniformRRect(image.Rectangle{Max: sz}, r).Push(gtx.Ops)
+											tStack := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
+											icGtx := gtx
+											icGtx.Constraints = layout.Exact(sz)
+											layout.Center.Layout(icGtx, func(gtx layout.Context) layout.Dimensions {
+												return drawIcon(gtx, a.icons.ExpandLess, unit.Dp(20), color.NRGBA{R: 255, G: 255, B: 255, A: uint8(math.Round(255 * float64(hover)))})
+											})
+											tStack.Pop()
+											cStack.Pop()
+										}
+										return dims
+									})
 								})
 							}),
 							layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								maxTextW := leftW - gtx.Dp(unit.Dp(44+10+6+32+8))
+								if maxTextW < 40 {
+									maxTextW = 40
+								}
+								gtx.Constraints.Max.X = maxTextW
+								gtx.Constraints.Min.X = 0
 								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return a.btnMiniTitle.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-											gtx.Constraints.Min.X = gtx.Constraints.Max.X
+											gtx.Constraints.Min.X = 0
+											hover, _ := a.animState(&a.btnMiniTitle)
 											lbl := material.Label(a.th, unit.Sp(14), title)
 											lbl.Font.Weight = font.SemiBold
-											lbl.Color = v.pal.Text
+											lbl.Color = lerpNRGBA(v.pal.Text, v.pal.Accent, hover*0.35)
 											lbl.MaxLines = 1
 											return lbl.Layout(gtx)
 										})
 									}),
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return a.btnMiniArtist.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											gtx.Constraints.Min.X = 0
+											hover, _ := a.animState(&a.btnMiniArtist)
 											lbl := material.Label(a.th, unit.Sp(12), artist)
 											lbl.Color = v.pal.Muted
-											if a.btnMiniArtist.Hovered() && snap.Current != nil {
-												lbl.Color = v.pal.Accent
+											if snap.Current != nil {
+												lbl.Color = lerpNRGBA(v.pal.Muted, v.pal.Accent, hover)
 											}
 											lbl.MaxLines = 1
 											return lbl.Layout(gtx)
@@ -2232,109 +2348,145 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 									}),
 								)
 							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if snap.Current == nil {
-									return layout.Dimensions{}
-								}
 								ic := a.icons.FavoriteBorder
-								col := v.pal.Muted
+								idleCol := v.pal.Muted
+								hoverCol := v.pal.Text
 								if liked {
 									ic = a.icons.Favorite
-									col = v.pal.Heart
+									idleCol = v.pal.Heart
+									hoverCol = v.pal.Heart
 								}
-								return a.iconButton(gtx, v.pal, &a.btnMiniHeart, ic, unit.Dp(18), col, false, func() {
-									a.sendControl(protocol.ControlRequest{Action: "like"})
-								})
+								renderHeart := func(gtx layout.Context) layout.Dimensions {
+									return a.iconComponentButton(gtx, &a.btnMiniHeart, ic, unit.Dp(19), idleCol, hoverCol, v.pal.Heart, v.pal.CardHover, liked, false, func() {
+										if snap.Current != nil {
+											a.sendControl(protocol.ControlRequest{Action: "like"})
+										}
+									})
+								}
+								if a.heartPop > 0.001 {
+									popScale := float32(1.0 + 0.28*math.Sin(math.Pi*float64(a.heartPop)))
+									macro := op.Record(gtx.Ops)
+									dims := renderHeart(gtx)
+									call := macro.Stop()
+									center := f32.Pt(float32(dims.Size.X)/2, float32(dims.Size.Y)/2)
+									tr := f32.AffineId().
+										Offset(center.Mul(-1)).
+										Scale(f32.Point{}, f32.Pt(popScale, popScale)).
+										Offset(center)
+									defer op.Affine(tr).Push(gtx.Ops).Pop()
+									call.Add(gtx.Ops)
+									return dims
+								}
+								return renderHeart(gtx)
 							}),
 						)
 					}),
 					layout.Flexed(0.34, func(gtx layout.Context) layout.Dimensions {
-						return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.iconButton(gtx, v.pal, &a.btnMiniMode, a.modeIcon(snap.PlayMode), unit.Dp(19), v.pal.Muted, false, func() {
-										a.sendControl(protocol.ControlRequest{Action: "mode", Mode: nextMode(snap.PlayMode)})
-									})
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.iconButton(gtx, v.pal, &a.btnMiniPrev, a.icons.Prev, unit.Dp(24), v.pal.Text, false, func() {
-										a.sendControl(protocol.ControlRequest{Action: "prev"})
-									})
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if a.btnMiniPlay.Clicked(gtx) {
-										a.sendControl(protocol.ControlRequest{Action: "toggle"})
-									}
-									return a.btnMiniPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										return withPressScale(gtx, &a.btnMiniPlay, func(gtx layout.Context) layout.Dimensions {
-											sz := image.Pt(gtx.Dp(unit.Dp(40)), gtx.Dp(unit.Dp(40)))
-											gtx.Constraints = layout.Exact(sz)
-											bg := v.pal.Accent
-											if a.btnMiniPlay.Hovered() {
-												bg.A = 235
-											}
-											fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
-											ic := a.icons.Play
-											if snap.Playing {
-												ic = a.icons.Pause
-											}
-											return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-												return drawIcon(gtx, ic, unit.Dp(22), v.pal.AccentFg)
+						gtx.Constraints.Min.X = gtx.Constraints.Max.X
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									modeActive := snap.PlayMode != "" && snap.PlayMode != "list"
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.iconComponentButton(gtx, &a.btnMiniMode, a.modeIcon(snap.PlayMode), unit.Dp(19), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, modeActive, modeActive, func() {
+												a.sendControl(protocol.ControlRequest{Action: "mode", Mode: nextMode(snap.PlayMode)})
 											})
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.iconComponentButton(gtx, &a.btnMiniPrev, a.icons.Prev, unit.Dp(24), v.pal.Text, v.pal.Accent, v.pal.Accent, v.pal.CardHover, false, false, func() {
+												a.sendControl(protocol.ControlRequest{Action: "prev"})
+											})
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									)
+								})
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if a.btnMiniPlay.Clicked(gtx) {
+									a.sendControl(protocol.ControlRequest{Action: "toggle"})
+								}
+								return a.btnMiniPlay.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									hover, _ := a.animState(&a.btnMiniPlay)
+									return a.withSpringScale(gtx, &a.btnMiniPlay, 0.05, 0.08, func(gtx layout.Context) layout.Dimensions {
+										sz := image.Pt(gtx.Dp(unit.Dp(40)), gtx.Dp(unit.Dp(40)))
+										gtx.Constraints = layout.Exact(sz)
+										bright := lerpNRGBA(v.pal.Accent, color.NRGBA{R: 255, G: 255, B: 255, A: v.pal.Accent.A}, 0.14)
+										bg := lerpNRGBA(v.pal.Accent, bright, hover)
+										fillRoundRect(gtx.Ops, sz, sz.X/2, bg)
+										ic := a.icons.Play
+										if snap.Playing {
+											ic = a.icons.Pause
+										}
+										return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return drawIcon(gtx, ic, unit.Dp(22), v.pal.AccentFg)
 										})
 									})
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.iconButton(gtx, v.pal, &a.btnMiniNext, a.icons.Next, unit.Dp(24), v.pal.Text, false, func() {
-										a.sendControl(protocol.ControlRequest{Action: "next"})
-									})
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									ic := a.icons.Lock
-									col := v.pal.Muted
-									if !snap.LyricLocked {
-										ic = a.icons.LockOpen
-										col = v.pal.Accent
+								})
+							}),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									children := []layout.FlexChild{
+										layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.iconComponentButton(gtx, &a.btnMiniNext, a.icons.Next, unit.Dp(24), v.pal.Text, v.pal.Accent, v.pal.Accent, v.pal.CardHover, false, false, func() {
+												a.sendControl(protocol.ControlRequest{Action: "next"})
+											})
+										}),
+										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.lyricComponentButton(gtx, &a.btnMiniLyric, v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, snap.LyricEnabled, func() {
+												a.userToggleDesktopLyric()
+											})
+										}),
 									}
-									return a.iconButton(gtx, v.pal, &a.btnMiniLock, ic, unit.Dp(18), col, !snap.LyricLocked, func() {
-										a.sendControl(protocol.ControlRequest{Action: "lyric_lock"})
-									})
-								}),
-							)
-						})
+									if snap.LyricEnabled {
+										children = append(children,
+											layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												ic := a.icons.Lock
+												if !snap.LyricLocked {
+													ic = a.icons.LockOpen
+												}
+												return a.iconComponentButton(gtx, &a.btnMiniLock, ic, unit.Dp(17), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, !snap.LyricLocked, false, func() {
+													a.sendControl(protocol.ControlRequest{Action: "lyric_lock"})
+												})
+											}),
+										)
+									}
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
+								})
+							}),
+						)
 					}),
 					layout.Flexed(0.33, func(gtx layout.Context) layout.Dimensions {
+						anchorX := winW - gtx.Dp(unit.Dp(248))
 						return layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.pillButton(gtx, v.pal, &a.btnMiniQuality, qualityShort(snap.Quality), false, func() {
-										a.sendControl(protocol.ControlRequest{Action: "quality", Quality: nextQuality(snap.Quality)})
+									return a.qualityComponentButton(gtx, &a.btnMiniQuality, qualityShort(snap.Quality), v.qualityMenuOpen && !v.qualityMenuDown, v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, func() {
+										a.toggleQualityMenu(false, anchorX)
 									})
 								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									col := v.pal.Muted
-									if v.queueOpen {
-										col = v.pal.Accent
-									}
-									return a.iconButton(gtx, v.pal, &a.btnMiniQueue, a.icons.QueueMusic, unit.Dp(20), col, v.queueOpen, func() {
+									return a.iconComponentButton(gtx, &a.btnMiniQueue, a.icons.QueueMusic, unit.Dp(20), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, v.queueOpen, v.queueOpen, func() {
 										a.queueOpen = !a.queueOpen
 										if a.queueOpen {
 											a.refreshState()
 										}
 									})
 								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return a.layoutVolumeSlider(gtx, v, 76, v.pal.Muted, v.pal.Accent, &a.btnMiniMute, &a.miniVolScrollTag)
 								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return a.iconButton(gtx, v.pal, &a.btnMiniExpand, a.icons.ExpandLess, unit.Dp(22), v.pal.Muted, false, func() {
+									return a.iconComponentButton(gtx, &a.btnMiniExpand, a.icons.ExpandLess, unit.Dp(22), v.pal.Muted, v.pal.Text, v.pal.Accent, v.pal.CardHover, false, false, func() {
 										a.showNowPlaying = true
 									})
 								}),
@@ -2353,17 +2505,50 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 }
 
 func (a *App) layoutBottomEdgeProgress(gtx layout.Context, v frameView) layout.Dimensions {
+	for {
+		ev, ok := gtx.Event(pointer.Filter{
+			Target: &a.seekHoverTag,
+			Kinds:  pointer.Enter | pointer.Leave,
+		})
+		if !ok {
+			break
+		}
+		if pe, ok := ev.(pointer.Event); ok {
+			switch pe.Kind {
+			case pointer.Enter:
+				a.seekHover = true
+			case pointer.Leave:
+				a.seekHover = false
+			}
+		}
+	}
+
 	snap := v.snap
 	a.updateSeekFloat(gtx, snap)
+
+	dt := a.frameDt
+	if dt <= 0 {
+		dt = 1.0 / 120.0
+	}
+	var barTarget float32
+	if a.seekHover || a.seekFloat.Dragging() {
+		barTarget = 1
+	}
+	if expApproach(&a.seekBarAnim, barTarget, dt, 18.0, 0.004) {
+		a.widgetAnimating = true
+	}
+
 	w := gtx.Constraints.Max.X
-	hitH := gtx.Dp(unit.Dp(10))
-	barH := gtx.Dp(unit.Dp(3))
-	if a.seekFloat.Dragging() {
-		barH = gtx.Dp(unit.Dp(4))
+	hitH := gtx.Dp(unit.Dp(12))
+	minBar := float32(gtx.Dp(unit.Dp(3)))
+	maxBar := float32(gtx.Dp(unit.Dp(5)))
+	barH := int(math.Round(float64(minBar + (maxBar-minBar)*a.seekBarAnim)))
+	if barH < 1 {
+		barH = 1
 	}
 
 	paint.FillShape(gtx.Ops, v.pal.Border, clip.Rect{Max: image.Pt(w, barH)}.Op())
-	fillW := int(a.seekFloat.Value * float32(w))
+	fillW := int(math.Round(float64(a.seekFloat.Value * float32(w))))
 	if fillW < 0 {
 		fillW = 0
 	}
@@ -2373,15 +2558,31 @@ func (a *App) layoutBottomEdgeProgress(gtx layout.Context, v frameView) layout.D
 	if fillW > 0 {
 		paint.FillShape(gtx.Ops, v.pal.Accent, clip.Rect{Max: image.Pt(fillW, barH)}.Op())
 	}
-	if a.seekFloat.Dragging() && fillW >= 0 {
-		r := gtx.Dp(unit.Dp(5))
-		thumb := image.Rect(fillW-r, barH/2-r, fillW+r, barH/2+r)
-		paint.FillShape(gtx.Ops, v.pal.Accent, clip.Ellipse(thumb).Op(gtx.Ops))
+	if a.seekBarAnim > 0.02 && fillW >= 0 {
+		r := int(math.Round(float64(float32(gtx.Dp(unit.Dp(5.5))) * a.seekBarAnim)))
+		if r >= 1 {
+			cx := fillW
+			if cx < r {
+				cx = r
+			}
+			if w > r && cx > w-r {
+				cx = w - r
+			}
+			cy := barH / 2
+			thumb := image.Rect(cx-r, cy-r, cx+r, cy+r)
+			paint.FillShape(gtx.Ops, v.pal.Accent, clip.Ellipse(thumb).Op(gtx.Ops))
+		}
 	}
 
 	gtx.Constraints.Min = image.Pt(w, hitH)
 	gtx.Constraints.Max = image.Pt(w, hitH)
-	return a.seekFloat.Layout(gtx, layout.Horizontal, 0)
+	dims := a.seekFloat.Layout(gtx, layout.Horizontal, 0)
+	if w > 0 && hitH > 0 {
+		defer clip.Rect{Max: image.Pt(w, hitH)}.Push(gtx.Ops).Pop()
+		defer pointer.PassOp{}.Push(gtx.Ops).Pop()
+		event.Op(gtx.Ops, &a.seekHoverTag)
+	}
+	return dims
 }
 
 func (a *App) updateSeekFloat(gtx layout.Context, snap protocol.PlayerSnapshot) {
@@ -2562,15 +2763,12 @@ func (a *App) layoutVolumeSlider(gtx layout.Context, v frameView, dpWidth int, i
 				return drawIcon(gtx, volIc, unit.Dp(18), iconCol)
 			}
 			return muteClk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return withPressScale(gtx, muteClk, func(gtx layout.Context) layout.Dimensions {
-					bg := color.NRGBA{}
-					col := iconCol
-					if muteClk.Hovered() {
-						bg = color.NRGBA{R: iconCol.R, G: iconCol.G, B: iconCol.B, A: 32}
-					}
-					return drawBox(gtx, gtx.Dp(unit.Dp(6)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+				hover, _ := a.animState(muteClk)
+				return a.withSpringScale(gtx, muteClk, 0.04, 0.08, func(gtx layout.Context) layout.Dimensions {
+					bg := scaleColorAlpha(color.NRGBA{R: iconCol.R, G: iconCol.G, B: iconCol.B, A: 34}, hover)
+					return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return drawIcon(gtx, volIc, unit.Dp(18), col)
+							return drawIcon(gtx, volIc, unit.Dp(18), iconCol)
 						})
 					})
 				})
@@ -2730,44 +2928,69 @@ func (a *App) squareCard(gtx layout.Context, pal ThemePalette, clk, delClk *widg
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							sz := image.Pt(w, w)
-							gtx.Constraints = layout.Exact(sz)
-							r := gtx.Dp(unit.Dp(radiusDp))
-							if r > sz.X/2 {
-								r = sz.X / 2
-							}
-							defer clip.UniformRRect(image.Rectangle{Max: sz}, r).Push(gtx.Ops).Pop()
-							if op, _, ok := a.covers.Get(coverURL, 220); ok {
-								widget.Image{Src: op, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
-							} else {
-								fillRoundRect(gtx.Ops, sz, r, pal.Placeholder)
-								layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return drawIcon(gtx, a.icons.Audiotrack, unit.Dp(32), pal.Muted)
-								})
-							}
-							if clk.Pressed() {
-								paint.FillShape(gtx.Ops, color.NRGBA{R: 0, G: 0, B: 0, A: 52}, clip.Rect{Max: sz}.Op())
-							} else if clk.Hovered() {
-								paint.FillShape(gtx.Ops, color.NRGBA{R: 0, G: 0, B: 0, A: 28}, clip.Rect{Max: sz}.Op())
-							}
-							return layout.Dimensions{Size: sz}
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(14), title)
-							lbl.Font.Weight = font.SemiBold
-							lbl.Color = pal.Text
-							if clk.Hovered() {
-								lbl.Color = pal.Accent
-							}
-							lbl.MaxLines = 1
-							return lbl.Layout(gtx)
-						}),
-					)
-				})
+				hover, press := a.animState(clk)
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						sz := image.Pt(w, w)
+						gtx.Constraints = layout.Exact(sz)
+						r := gtx.Dp(unit.Dp(radiusDp))
+						if r > sz.X/2 {
+							r = sz.X / 2
+						}
+
+						coverScale := float32(1.0) + 0.024*hover*(1-press) - 0.03*press
+						if math.Abs(float64(coverScale-1.0)) >= 0.001 {
+							center := f32.Pt(float32(sz.X)/2, float32(sz.Y)/2)
+							tr := f32.AffineId().
+								Offset(center.Mul(-1)).
+								Scale(f32.Point{}, f32.Pt(coverScale, coverScale)).
+								Offset(center)
+							defer op.Affine(tr).Push(gtx.Ops).Pop()
+						}
+
+						clipStack := clip.UniformRRect(image.Rectangle{Max: sz}, r).Push(gtx.Ops)
+						if imgOp, _, ok := a.covers.Get(coverURL, 220); ok {
+							widget.Image{Src: imgOp, Fit: widget.Cover, Position: layout.Center}.Layout(gtx)
+						} else {
+							fillRoundRect(gtx.Ops, sz, r, pal.Placeholder)
+							layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawIcon(gtx, a.icons.Audiotrack, unit.Dp(32), pal.Muted)
+							})
+						}
+						if hover > 0.01 || press > 0.01 {
+							veilA := uint8(math.Round(float64(18*hover + 26*press)))
+							paint.FillShape(gtx.Ops, color.NRGBA{R: 0, G: 0, B: 0, A: veilA}, clip.Rect{Max: sz}.Op())
+						}
+						clipStack.Pop()
+
+						if hover > 0.01 {
+							btnPx := gtx.Dp(unit.Dp(34))
+							margin := gtx.Dp(unit.Dp(10))
+							slideY := int(math.Round(float64((1 - hover) * float32(gtx.Dp(unit.Dp(4))))))
+							bx := sz.X - btnPx - margin
+							by := sz.Y - btnPx - margin + slideY
+							tStack := op.Offset(image.Pt(bx, by)).Push(gtx.Ops)
+							btnSz := image.Pt(btnPx, btnPx)
+							btnBg := scaleColorAlpha(color.NRGBA{R: pal.Accent.R, G: pal.Accent.G, B: pal.Accent.B, A: 232}, hover)
+							fillRoundRect(gtx.Ops, btnSz, btnPx/2, btnBg)
+							icGtx := gtx
+							icGtx.Constraints = layout.Exact(btnSz)
+							layout.Center.Layout(icGtx, func(gtx layout.Context) layout.Dimensions {
+								return drawIcon(gtx, a.icons.Play, unit.Dp(20), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, hover))
+							})
+							tStack.Pop()
+						}
+						return layout.Dimensions{Size: sz}
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Label(a.th, unit.Sp(14), title)
+						lbl.Font.Weight = font.SemiBold
+						lbl.Color = lerpNRGBA(pal.Text, pal.Accent, hover)
+						lbl.MaxLines = 1
+						return lbl.Layout(gtx)
+					}),
+				)
 			})
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2813,8 +3036,44 @@ func (a *App) coverBox(gtx layout.Context, pal ThemePalette, url string, dpSize,
 	return layout.Dimensions{Size: sz}
 }
 
-func withPressScale(gtx layout.Context, clk *widget.Clickable, content layout.Widget) layout.Dimensions {
-	if clk == nil || !clk.Pressed() {
+func (a *App) animState(clk *widget.Clickable) (hover, press float32) {
+	if clk == nil {
+		return 0, 0
+	}
+	if a.widgetAnims == nil {
+		a.widgetAnims = make(map[*widget.Clickable]*widgetAnim)
+	}
+	st := a.widgetAnims[clk]
+	if st == nil {
+		st = &widgetAnim{}
+		a.widgetAnims[clk] = st
+	}
+	dt := a.frameDt
+	if dt <= 0 {
+		dt = 1.0 / 120.0
+	}
+	var hTarget, pTarget float32
+	if clk.Hovered() {
+		hTarget = 1
+	}
+	if clk.Pressed() {
+		pTarget = 1
+	}
+	hStep := expApproach(&st.hover, hTarget, dt, 18.0, 0.004)
+	pStep := expApproach(&st.press, pTarget, dt, 28.0, 0.004)
+	if hStep || pStep {
+		a.widgetAnimating = true
+	}
+	return st.hover, st.press
+}
+
+func (a *App) withSpringScale(gtx layout.Context, clk *widget.Clickable, hoverUp, pressDown float32, content layout.Widget) layout.Dimensions {
+	if clk == nil {
+		return content(gtx)
+	}
+	hover, press := a.animState(clk)
+	scale := float32(1.0) + hoverUp*hover*(1.0-press) - pressDown*press
+	if math.Abs(float64(scale-1.0)) < 0.001 {
 		return content(gtx)
 	}
 	macro := op.Record(gtx.Ops)
@@ -2824,7 +3083,7 @@ func withPressScale(gtx layout.Context, clk *widget.Clickable, content layout.Wi
 		center := f32.Pt(float32(dims.Size.X)/2, float32(dims.Size.Y)/2)
 		tr := f32.AffineId().
 			Offset(center.Mul(-1)).
-			Scale(f32.Point{}, f32.Pt(0.94, 0.94)).
+			Scale(f32.Point{}, f32.Pt(scale, scale)).
 			Offset(center)
 		defer op.Affine(tr).Push(gtx.Ops).Pop()
 	}
@@ -2832,24 +3091,150 @@ func withPressScale(gtx layout.Context, clk *widget.Clickable, content layout.Wi
 	return dims
 }
 
-func (a *App) pillButton(gtx layout.Context, pal ThemePalette, clk *widget.Clickable, text string, active bool, onClick func()) layout.Dimensions {
-	if clk.Clicked(gtx) {
+func (a *App) iconComponentButton(gtx layout.Context, clk *widget.Clickable, ic *widget.Icon, dp unit.Dp, idleCol, hoverCol, activeCol, hoverBg color.NRGBA, active, showDot bool, onClick func()) layout.Dimensions {
+	if clk.Clicked(gtx) && onClick != nil {
 		onClick()
 	}
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := pal.Card
-			fg := pal.Text
-			if active {
-				bg = pal.Accent
-				if clk.Hovered() {
-					bg.A = 230
-				}
-				fg = pal.AccentFg
-			} else if clk.Hovered() {
-				bg = pal.CardHover
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.04, 0.08, func(gtx layout.Context) layout.Dimensions {
+			boxDp := unit.Dp(30)
+			if dp > 24 {
+				boxDp = dp + 8
 			}
-			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+			px := gtx.Dp(boxDp)
+			sz := image.Pt(px, px)
+			gtx.Constraints = layout.Exact(sz)
+			if hover > 0.01 && hoverBg.A > 0 {
+				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, hover))
+			}
+			col := lerpNRGBA(idleCol, hoverCol, hover)
+			if active {
+				bright := lerpNRGBA(activeCol, color.NRGBA{R: 255, G: 255, B: 255, A: activeCol.A}, 0.18)
+				col = lerpNRGBA(activeCol, bright, hover)
+			}
+			layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return drawIcon(gtx, ic, dp, col)
+			})
+			if showDot && active {
+				dotD := gtx.Dp(unit.Dp(4))
+				if dotD < 3 {
+					dotD = 3
+				}
+				dotX := (sz.X - dotD) / 2
+				dotY := sz.Y - gtx.Dp(unit.Dp(4))
+				if dotY+dotD > sz.Y {
+					dotY = sz.Y - dotD
+				}
+				dotRect := image.Rect(dotX, dotY, dotX+dotD, dotY+dotD)
+				paint.FillShape(gtx.Ops, activeCol, clip.Ellipse(dotRect).Op(gtx.Ops))
+			}
+			return layout.Dimensions{Size: sz}
+		})
+	})
+}
+
+func (a *App) lyricComponentButton(gtx layout.Context, clk *widget.Clickable, idleCol, hoverCol, activeCol, hoverBg color.NRGBA, active bool, onClick func()) layout.Dimensions {
+	if clk.Clicked(gtx) && onClick != nil {
+		onClick()
+	}
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.04, 0.08, func(gtx layout.Context) layout.Dimensions {
+			px := gtx.Dp(unit.Dp(28))
+			sz := image.Pt(px, px)
+			gtx.Constraints = layout.Exact(sz)
+			if hover > 0.01 && hoverBg.A > 0 {
+				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, hover))
+			}
+			col := lerpNRGBA(idleCol, hoverCol, hover)
+			if active {
+				bright := lerpNRGBA(activeCol, color.NRGBA{R: 255, G: 255, B: 255, A: activeCol.A}, 0.18)
+				col = lerpNRGBA(activeCol, bright, hover)
+			}
+			layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: unit.Dp(1)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					lbl := material.Label(a.th, unit.Sp(14), "词")
+					lbl.Font.Weight = font.Bold
+					lbl.Color = col
+					lbl.MaxLines = 1
+					return lbl.Layout(gtx)
+				})
+			})
+			if active {
+				dotD := gtx.Dp(unit.Dp(4))
+				if dotD < 3 {
+					dotD = 3
+				}
+				dotX := (sz.X - dotD) / 2
+				dotY := sz.Y - dotD
+				dotRect := image.Rect(dotX, dotY, dotX+dotD, dotY+dotD)
+				paint.FillShape(gtx.Ops, activeCol, clip.Ellipse(dotRect).Op(gtx.Ops))
+			}
+			return layout.Dimensions{Size: sz}
+		})
+	})
+}
+
+func (a *App) qualityComponentButton(gtx layout.Context, clk *widget.Clickable, text string, open bool, idleCol, hoverCol, activeCol, hoverBg color.NRGBA, onClick func()) layout.Dimensions {
+	if clk.Clicked(gtx) && onClick != nil {
+		onClick()
+	}
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.03, 0.07, func(gtx layout.Context) layout.Dimensions {
+			h := gtx.Dp(unit.Dp(28))
+			padX := gtx.Dp(unit.Dp(6))
+			col := lerpNRGBA(idleCol, hoverCol, hover)
+			if open {
+				col = activeCol
+			}
+			c := gtx
+			c.Constraints.Min = image.Point{}
+			macro := op.Record(c.Ops)
+			lbl := material.Label(a.th, unit.Sp(11), text)
+			lbl.Font.Weight = font.Bold
+			lbl.Color = col
+			lbl.MaxLines = 1
+			lblDims := lbl.Layout(c)
+			call := macro.Stop()
+
+			sz := image.Pt(lblDims.Size.X+padX*2, h)
+			bgAlpha := hover
+			if open {
+				bgAlpha = 1
+			}
+			if bgAlpha > 0.01 && hoverBg.A > 0 {
+				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, bgAlpha))
+			}
+			offY := (h - lblDims.Size.Y) / 2
+			tStack := op.Offset(image.Pt(padX, offY)).Push(gtx.Ops)
+			call.Add(gtx.Ops)
+			tStack.Pop()
+			return layout.Dimensions{Size: sz}
+		})
+	})
+}
+
+func (a *App) pillButton(gtx layout.Context, pal ThemePalette, clk *widget.Clickable, text string, active bool, onClick func()) layout.Dimensions {
+	if clk.Clicked(gtx) && onClick != nil {
+		onClick()
+	}
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.02, 0.06, func(gtx layout.Context) layout.Dimensions {
+			bg := lerpNRGBA(pal.InputBg, pal.CardHover, hover)
+			fg := pal.Text
+			border := pal.Border
+			borderW := float32(1)
+			if active {
+				activeHover := lerpNRGBA(pal.Accent, color.NRGBA{R: 255, G: 255, B: 255, A: pal.Accent.A}, 0.14)
+				bg = lerpNRGBA(pal.Accent, activeHover, hover)
+				fg = pal.AccentFg
+				border = color.NRGBA{}
+				borderW = 0
+			}
+			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, border, borderW, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					lbl := material.Label(a.th, unit.Sp(13), text)
 					lbl.Color = fg
@@ -2865,23 +3250,24 @@ func (a *App) pillButton(gtx layout.Context, pal ThemePalette, clk *widget.Click
 }
 
 func (a *App) pillIconButton(gtx layout.Context, pal ThemePalette, clk *widget.Clickable, ic *widget.Icon, text string, active bool, onClick func()) layout.Dimensions {
-	if clk.Clicked(gtx) {
+	if clk.Clicked(gtx) && onClick != nil {
 		onClick()
 	}
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := pal.Card
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.02, 0.06, func(gtx layout.Context) layout.Dimensions {
+			bg := lerpNRGBA(pal.InputBg, pal.CardHover, hover)
 			fg := pal.Text
+			border := pal.Border
+			borderW := float32(1)
 			if active {
-				bg = pal.Accent
-				if clk.Hovered() {
-					bg.A = 230
-				}
+				activeHover := lerpNRGBA(pal.Accent, color.NRGBA{R: 255, G: 255, B: 255, A: pal.Accent.A}, 0.14)
+				bg = lerpNRGBA(pal.Accent, activeHover, hover)
 				fg = pal.AccentFg
-			} else if clk.Hovered() {
-				bg = pal.CardHover
+				border = color.NRGBA{}
+				borderW = 0
 			}
-			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+			return drawBox(gtx, gtx.Dp(unit.Dp(16)), bg, border, borderW, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(12), Right: unit.Dp(13)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -2905,21 +3291,17 @@ func (a *App) pillIconButton(gtx layout.Context, pal ThemePalette, clk *widget.C
 }
 
 func (a *App) iconButton(gtx layout.Context, pal ThemePalette, clk *widget.Clickable, ic *widget.Icon, dp unit.Dp, col color.NRGBA, active bool, onClick func()) layout.Dimensions {
-	if clk.Clicked(gtx) {
+	if clk.Clicked(gtx) && onClick != nil {
 		onClick()
 	}
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := color.NRGBA{}
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.04, 0.08, func(gtx layout.Context) layout.Dimensions {
+			bg := scaleColorAlpha(pal.CardHover, hover)
 			if active {
-				bg = pal.AccentSoft
-				if clk.Hovered() {
-					bg = pal.CardHover
-				}
-			} else if clk.Hovered() {
-				bg = pal.Card
+				bg = lerpNRGBA(pal.AccentSoft, pal.CardHover, hover)
 			}
-			return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+			return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return drawIcon(gtx, ic, dp, col)
 				})
@@ -3044,7 +3426,6 @@ func (a *App) centerLoginPrompt(gtx layout.Context, pal ThemePalette, txt string
 }
 
 func (a *App) layoutQRModal(gtx layout.Context, v frameView) layout.Dimensions {
-	paint.FillShape(gtx.Ops, v.pal.ModalScrim, clip.Rect{Max: gtx.Constraints.Max}.Op())
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return drawBox(gtx, gtx.Dp(unit.Dp(16)), v.pal.Bg, v.pal.Border, 1, false, func(gtx layout.Context) layout.Dimensions {
 			return layout.Inset{Top: unit.Dp(24), Bottom: unit.Dp(24), Left: unit.Dp(32), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -3098,7 +3479,6 @@ func (a *App) layoutCreatePlaylistModal(gtx layout.Context, v frameView) layout.
 			a.createPlaylist(a.createPlEditor.Text(), a.createPlPrivate)
 		}
 	}
-	paint.FillShape(gtx.Ops, v.pal.ModalScrim, clip.Rect{Max: gtx.Constraints.Max}.Op())
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		w := gtx.Dp(unit.Dp(360))
 		gtx.Constraints.Max.X = w
@@ -3159,7 +3539,6 @@ func (a *App) layoutAddPlaylistModal(gtx layout.Context, v frameView) layout.Dim
 	if a.addTargetTrack == nil {
 		return layout.Dimensions{}
 	}
-	paint.FillShape(gtx.Ops, v.pal.ModalScrim, clip.Rect{Max: gtx.Constraints.Max}.Op())
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		w := gtx.Dp(unit.Dp(360))
 		h := gtx.Dp(unit.Dp(400))
@@ -3827,16 +4206,15 @@ func (a *App) colorSwatchButton(gtx layout.Context, pal ThemePalette, clk *widge
 	r, g, b := config.ParseHexColor(hex, 56, 189, 248)
 	dotCol := color.NRGBA{R: r, G: g, B: b, A: 255}
 	return material.Clickable(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
-			bg := pal.Card
+		hover, _ := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.02, 0.06, func(gtx layout.Context) layout.Dimensions {
+			bg := lerpNRGBA(pal.InputBg, pal.CardHover, hover)
 			fg := pal.Text
 			border := pal.Border
 			if active {
 				bg = pal.AccentSoft
 				fg = pal.Accent
 				border = pal.Accent
-			} else if clk.Hovered() {
-				bg = pal.CardHover
 			}
 			return drawBox(gtx, gtx.Dp(unit.Dp(15)), bg, border, 1, false, func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Top: unit.Dp(5), Bottom: unit.Dp(5), Left: unit.Dp(9), Right: unit.Dp(11)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -3910,7 +4288,6 @@ func (a *App) layoutFontPickerModal(gtx layout.Context, v frameView) layout.Dime
 		}
 	}
 
-	paint.FillShape(gtx.Ops, v.pal.ModalScrim, clip.Rect{Max: gtx.Constraints.Max}.Op())
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		w := gtx.Dp(unit.Dp(420))
 		h := gtx.Dp(unit.Dp(500))
@@ -3990,19 +4367,19 @@ func (a *App) layoutFontPickerModal(gtx layout.Context, v frameView) layout.Dime
 						return ls.Layout(gtx, len(v.filteredFonts), func(gtx layout.Context, i int) layout.Dimensions {
 							fam := v.filteredFonts[i]
 							active := strings.EqualFold(fam, curFamily)
-							if a.fontPickerClicks[i].Clicked(gtx) {
+							clk := &a.fontPickerClicks[i]
+							if clk.Clicked(gtx) {
 								applySelectedFont(fam)
 							}
 							return layout.Inset{Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return material.Clickable(gtx, &a.fontPickerClicks[i], func(gtx layout.Context) layout.Dimensions {
-									return withPressScale(gtx, &a.fontPickerClicks[i], func(gtx layout.Context) layout.Dimensions {
-										bg := color.NRGBA{}
+								return material.Clickable(gtx, clk, func(gtx layout.Context) layout.Dimensions {
+									hover, _ := a.animState(clk)
+									return a.withSpringScale(gtx, clk, 0.01, 0.03, func(gtx layout.Context) layout.Dimensions {
+										bg := scaleColorAlpha(v.pal.CardHover, hover)
 										fg := v.pal.Text
 										if active {
 											bg = v.pal.AccentSoft
 											fg = v.pal.Accent
-										} else if a.fontPickerClicks[i].Hovered() {
-											bg = v.pal.CardHover
 										}
 										return drawBox(gtx, gtx.Dp(unit.Dp(8)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
 											return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -4089,8 +4466,18 @@ func (a *App) dragTitleSpacer(gtx layout.Context, minH unit.Dp) layout.Dimension
 	return layout.Dimensions{Size: sz}
 }
 
-func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg color.NRGBA) layout.Dimensions {
+func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg color.NRGBA) layout.Dimensions {
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			fullKind := 4
+			if mode == app.Fullscreen {
+				fullKind = 5
+			}
+			return a.drawWinControlButton(gtx, fullClk, fullKind, fg, hoverBg, func() {
+				a.toggleFullscreen()
+			})
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return a.drawWinControlButton(gtx, minClk, 0, fg, hoverBg, func() {
 				a.minimizeWindow()
@@ -4116,29 +4503,30 @@ func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, minC
 }
 
 func (a *App) drawWinControlButton(gtx layout.Context, clk *widget.Clickable, kind int, fg, hoverBg color.NRGBA, onClick func()) layout.Dimensions {
+	if clk == nil {
+		return layout.Dimensions{}
+	}
 	if clk.Clicked(gtx) && onClick != nil {
 		onClick()
 	}
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return withPressScale(gtx, clk, func(gtx layout.Context) layout.Dimensions {
+		hover, press := a.animState(clk)
+		return a.withSpringScale(gtx, clk, 0.02, 0.06, func(gtx layout.Context) layout.Dimensions {
 			sz := image.Pt(gtx.Dp(unit.Dp(32)), gtx.Dp(unit.Dp(28)))
 			gtx.Constraints = layout.Exact(sz)
-			bg := color.NRGBA{}
+			alpha := hover
+			if press > alpha {
+				alpha = press
+			}
+			bg := scaleColorAlpha(hoverBg, alpha)
 			glyphCol := fg
-			if clk.Pressed() {
-				bg = hoverBg
-				if kind == 3 {
-					bg = color.NRGBA{R: 190, G: 18, B: 60, A: 255}
-					glyphCol = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-				}
-			} else if clk.Hovered() {
-				bg = hoverBg
-				if kind == 3 {
-					glyphCol = color.NRGBA{R: 255, G: 255, B: 255, A: 255}
-				}
+			if kind == 3 && alpha > 0.01 {
+				closeBg := lerpNRGBA(color.NRGBA{R: 225, G: 29, B: 72, A: 245}, color.NRGBA{R: 190, G: 18, B: 60, A: 255}, press)
+				bg = scaleColorAlpha(closeBg, alpha)
+				glyphCol = lerpNRGBA(fg, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, alpha)
 			}
 			if bg.A > 0 {
-				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(6)), bg)
+				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), bg)
 			}
 			cx := float32(sz.X) / 2
 			cy := float32(sz.Y) / 2
@@ -4185,6 +4573,46 @@ func (a *App) drawWinControlButton(gtx layout.Context, clk *widget.Clickable, ki
 				p.LineTo(f32.Pt(cx+s, cy+s))
 				p.MoveTo(f32.Pt(cx+s, cy-s))
 				p.LineTo(f32.Pt(cx-s, cy+s))
+				paint.FillShape(gtx.Ops, glyphCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
+			case 4: // Fullscreen outward L-corners
+				arm := float32(gtx.Dp(unit.Dp(3.2)))
+				if arm < 3 {
+					arm = 3
+				}
+				var p clip.Path
+				p.Begin(gtx.Ops)
+				p.MoveTo(f32.Pt(cx-s, cy-s+arm))
+				p.LineTo(f32.Pt(cx-s, cy-s))
+				p.LineTo(f32.Pt(cx-s+arm, cy-s))
+				p.MoveTo(f32.Pt(cx+s-arm, cy-s))
+				p.LineTo(f32.Pt(cx+s, cy-s))
+				p.LineTo(f32.Pt(cx+s, cy-s+arm))
+				p.MoveTo(f32.Pt(cx+s, cy+s-arm))
+				p.LineTo(f32.Pt(cx+s, cy+s))
+				p.LineTo(f32.Pt(cx+s-arm, cy+s))
+				p.MoveTo(f32.Pt(cx-s+arm, cy+s))
+				p.LineTo(f32.Pt(cx-s, cy+s))
+				p.LineTo(f32.Pt(cx-s, cy+s-arm))
+				paint.FillShape(gtx.Ops, glyphCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
+			case 5: // Exit Fullscreen inward L-corners
+				g := float32(gtx.Dp(unit.Dp(1.6)))
+				if g < 1.5 {
+					g = 1.5
+				}
+				var p clip.Path
+				p.Begin(gtx.Ops)
+				p.MoveTo(f32.Pt(cx-s, cy-g))
+				p.LineTo(f32.Pt(cx-g, cy-g))
+				p.LineTo(f32.Pt(cx-g, cy-s))
+				p.MoveTo(f32.Pt(cx+g, cy-s))
+				p.LineTo(f32.Pt(cx+g, cy-g))
+				p.LineTo(f32.Pt(cx+s, cy-g))
+				p.MoveTo(f32.Pt(cx+s, cy+g))
+				p.LineTo(f32.Pt(cx+g, cy+g))
+				p.LineTo(f32.Pt(cx+g, cy+s))
+				p.MoveTo(f32.Pt(cx-g, cy+s))
+				p.LineTo(f32.Pt(cx-g, cy+g))
+				p.LineTo(f32.Pt(cx-s, cy+g))
 				paint.FillShape(gtx.Ops, glyphCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
 			}
 			return layout.Dimensions{Size: sz}
@@ -4283,7 +4711,7 @@ func (a *App) layoutTrackContextMenu(gtx layout.Context, v frameView) layout.Dim
 		})
 	}
 
-	e := easeOutCubic(v.ctxMenuAnim)
+	e := easeOutQuart(v.ctxMenuAnim)
 	if e <= 0.01 {
 		e = 0.01
 	}
@@ -4341,7 +4769,9 @@ func (a *App) layoutTrackContextMenu(gtx layout.Context, v frameView) layout.Dim
 			tStack := op.Offset(image.Pt(posX, posY+popOffY)).Push(gtx.Ops)
 			defer tStack.Pop()
 			if e < 0.999 {
-				defer paint.PushOpacity(gtx.Ops, e).Pop()
+				scale := float32(0.92) + 0.08*e
+				tr := f32.AffineId().Scale(f32.Point{}, f32.Pt(scale, scale))
+				defer op.Affine(tr).Push(gtx.Ops).Pop()
 			}
 			gtx.Constraints.Min = image.Pt(menuW, 0)
 			gtx.Constraints.Max = image.Pt(menuW, gtx.Constraints.Max.Y)
@@ -4357,13 +4787,11 @@ func (a *App) layoutTrackContextMenu(gtx layout.Context, v frameView) layout.Dim
 								it.action()
 							}
 							return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								bg := color.NRGBA{}
+								hover, _ := a.animState(clk)
+								bg := scaleColorAlpha(v.pal.CardHover, hover)
 								fg := v.pal.Text
 								if it.danger {
 									fg = v.pal.Danger
-								}
-								if clk.Hovered() {
-									bg = v.pal.CardHover
 								}
 								return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -4387,6 +4815,155 @@ func (a *App) layoutTrackContextMenu(gtx layout.Context, v frameView) layout.Dim
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 				})
 			})
+		}),
+	)
+}
+
+func (a *App) layoutQualityMenu(gtx layout.Context, v frameView) layout.Dimensions {
+	if v.qualityMenuAnim <= 0.001 {
+		return layout.Dimensions{}
+	}
+	if v.qualityMenuOpen && a.btnQualityMenuBg.Clicked(gtx) {
+		a.qualityMenuOpen = false
+	}
+
+	inNP := v.npAnim > 0.5
+	cardBg := v.pal.Bg
+	cardBorder := v.pal.Border
+	textCol := v.pal.Text
+	hoverRowBg := v.pal.CardHover
+	activeRowBg := v.pal.AccentSoft
+	activeCol := v.pal.Accent
+	if inNP {
+		npPal := darkPalette()
+		cardBg = color.NRGBA{R: 26, G: 28, B: 34, A: 246}
+		cardBorder = color.NRGBA{R: 255, G: 255, B: 255, A: 30}
+		textCol = color.NRGBA{R: 247, G: 247, B: 248, A: 255}
+		hoverRowBg = color.NRGBA{R: 255, G: 255, B: 255, A: 24}
+		activeRowBg = npPal.AccentSoft
+		activeCol = npPal.Accent
+	}
+
+	menuW := gtx.Dp(unit.Dp(148))
+	maxX := gtx.Constraints.Max.X
+	maxY := gtx.Constraints.Max.Y
+	minPad := gtx.Dp(unit.Dp(8))
+
+	c := gtx
+	c.Constraints.Min = image.Pt(menuW, 0)
+	c.Constraints.Max = image.Pt(menuW, maxY)
+	macro := op.Record(c.Ops)
+	menuDims := drawBox(c, c.Dp(unit.Dp(10)), cardBg, cardBorder, 1, true, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(6), Left: unit.Dp(6), Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			rows := make([]layout.FlexChild, 0, len(qualityTiers))
+			for i := len(qualityTiers) - 1; i >= 0; i-- {
+				idx := i
+				tier := qualityTiers[idx]
+				rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					clk := &a.qualityMenuClicks[idx]
+					if v.qualityMenuOpen && clk.Clicked(gtx) {
+						a.qualityMenuOpen = false
+						a.sendControl(protocol.ControlRequest{Action: "quality", Quality: tier.id})
+					}
+					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						hover, _ := a.animState(clk)
+						return a.withSpringScale(gtx, clk, 0.015, 0.04, func(gtx layout.Context) layout.Dimensions {
+							isActive := strings.EqualFold(v.snap.Quality, tier.id)
+							bg := scaleColorAlpha(hoverRowBg, hover)
+							fg := textCol
+							weight := font.Medium
+							if isActive {
+								bg = activeRowBg
+								fg = activeCol
+								weight = font.SemiBold
+							}
+							return drawBox(gtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+										layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Label(a.th, unit.Sp(13), tier.name)
+											lbl.Font.Weight = weight
+											lbl.Color = fg
+											lbl.MaxLines = 1
+											return lbl.Layout(gtx)
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if !isActive {
+												return layout.Dimensions{}
+											}
+											dotD := gtx.Dp(unit.Dp(5))
+											if dotD < 4 {
+												dotD = 4
+											}
+											sz := image.Pt(dotD, dotD)
+											paint.FillShape(gtx.Ops, activeCol, clip.Ellipse(image.Rectangle{Max: sz}).Op(gtx.Ops))
+											return layout.Dimensions{Size: sz}
+										}),
+									)
+								})
+							})
+						})
+					})
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+	menuCall := macro.Stop()
+
+	menuH := menuDims.Size.Y
+	posX := a.qualityMenuCenterX - menuW/2
+	if posX > maxX-menuW-minPad {
+		posX = maxX - menuW - minPad
+	}
+	if posX < minPad {
+		posX = minPad
+	}
+
+	e := easeOutQuart(v.qualityMenuAnim)
+	if e < 0.01 {
+		e = 0.01
+	}
+	slidePx := int(math.Round(float64((1 - e) * float32(gtx.Dp(unit.Dp(12))))))
+	scale := float32(0.93) + 0.07*e
+
+	var posY int
+	var pivot f32.Point
+	if !v.qualityMenuDown {
+		posY = maxY - gtx.Dp(unit.Dp(68)) - menuH + slidePx
+		pivot = f32.Pt(float32(menuW)/2, float32(menuH))
+	} else {
+		posY = gtx.Dp(unit.Dp(54)) - slidePx
+		pivot = f32.Pt(float32(menuW)/2, 0)
+	}
+	if posY > maxY-menuH-minPad {
+		posY = maxY - menuH - minPad
+	}
+	if posY < minPad {
+		posY = minPad
+	}
+
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if !v.qualityMenuOpen {
+				return layout.Dimensions{}
+			}
+			return a.btnQualityMenuBg.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Dimensions{Size: gtx.Constraints.Max}
+			})
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			tStack := op.Offset(image.Pt(posX, posY)).Push(gtx.Ops)
+			defer tStack.Pop()
+			if e < 0.999 {
+				tr := f32.AffineId().
+					Offset(pivot.Mul(-1)).
+					Scale(f32.Point{}, f32.Pt(scale, scale)).
+					Offset(pivot)
+				defer op.Affine(tr).Push(gtx.Ops).Pop()
+			}
+			menuCall.Add(gtx.Ops)
+			return layout.Dimensions{Size: gtx.Constraints.Max}
 		}),
 	)
 }

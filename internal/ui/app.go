@@ -18,6 +18,7 @@ import (
 	"unicode"
 
 	"gioui.org/app"
+	"gioui.org/f32"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/pointer"
@@ -138,8 +139,15 @@ type frameView struct {
 	routeAnimDir            int
 	npAnim                  float32
 	queueAnim               float32
+	qualityMenuOpen         bool
+	qualityMenuDown         bool
+	qualityMenuAnim         float32
 	ctxMenuAnim             float32
 	modalAnim               float32
+}
+
+type widgetAnim struct {
+	hover, press float32
 }
 
 type trackRowWidgets struct {
@@ -203,27 +211,36 @@ type App struct {
 	queueOpen      bool
 
 	// Top bar & window chrome widgets
-	winMode           app.WindowMode
-	preFullscreenMode app.WindowMode
-	restoreW          unit.Dp
-	restoreH          unit.Dp
-	lastPxPerDp       float32
-	btnNavBack        widget.Clickable
-	btnNavForward     widget.Clickable
-	btnBrandHome      widget.Clickable
-	topNavClicks      [4]widget.Clickable
-	searchEditor      widget.Editor
-	btnSearchIcon     widget.Clickable
-	btnUserBadge      widget.Clickable
-	btnLogout         widget.Clickable
-	btnTopSettings    widget.Clickable
-	btnTopFullscreen  widget.Clickable
-	btnWinMin         widget.Clickable
-	btnWinMax         widget.Clickable
-	btnWinClose       widget.Clickable
-	btnNpWinMin       widget.Clickable
-	btnNpWinMax       widget.Clickable
-	btnNpWinClose     widget.Clickable
+	winMode                   app.WindowMode
+	preFullscreenMode         app.WindowMode
+	preFullscreenLyricSaved   bool
+	preFullscreenLyricEnabled bool
+	lastWinSize               image.Point
+	restoreW                  unit.Dp
+	restoreH                  unit.Dp
+	lastPxPerDp               float32
+	sysDark                   bool
+	themeMix                  float32
+	themeMixReady             bool
+	navIndX                   float32
+	navIndW                   float32
+	navIndReady               bool
+	btnNavBack                widget.Clickable
+	btnNavForward             widget.Clickable
+	btnBrandHome              widget.Clickable
+	topNavClicks              [4]widget.Clickable
+	searchEditor              widget.Editor
+	btnSearchIcon             widget.Clickable
+	btnUserBadge              widget.Clickable
+	btnLogout                 widget.Clickable
+	btnTopSettings            widget.Clickable
+	btnTopFullscreen          widget.Clickable
+	btnWinMin                 widget.Clickable
+	btnWinMax                 widget.Clickable
+	btnWinClose               widget.Clickable
+	btnNpWinMin               widget.Clickable
+	btnNpWinMax               widget.Clickable
+	btnNpWinClose             widget.Clickable
 
 	// Home view state
 	homeLoaded         bool
@@ -328,24 +345,37 @@ type App struct {
 	lastQueueOpen      bool
 	lastQueueCenterKey string
 
-	// Context menu & transition animations
-	rootPtrTag    byte
-	lastPtrPos    image.Point
-	ctxMenu       *trackMenuTarget
-	ctxMenuPos    image.Point
-	btnCtxMenuBg  widget.Clickable
-	ctxMenuBgTag  byte
-	ctxMenuClicks [4]widget.Clickable
-	uiAnimTime    time.Time
-	routeAnim     float32
-	routeAnimDir  int
-	npAnim        float32
-	queueAnim     float32
-	ctxMenuAnim   float32
-	modalAnim     float32
+	// Context menu, quality popup & transition animations
+	rootPtrTag         byte
+	lastPtrPos         image.Point
+	ctxMenu            *trackMenuTarget
+	ctxMenuPos         image.Point
+	btnCtxMenuBg       widget.Clickable
+	ctxMenuBgTag       byte
+	ctxMenuClicks      [4]widget.Clickable
+	qualityMenuOpen    bool
+	qualityMenuDown    bool
+	qualityMenuCenterX int
+	qualityMenuAnim    float32
+	qualityMenuClicks  [8]widget.Clickable
+	btnQualityMenuBg   widget.Clickable
+	widgetAnims        map[*widget.Clickable]*widgetAnim
+	frameDt            float64
+	widgetAnimating    bool
+	heartPop           float32
+	lastLikedID        int64
+	lastLikedVal       bool
+	uiAnimTime         time.Time
+	routeAnim          float32
+	routeAnimDir       int
+	npAnim             float32
+	queueAnim          float32
+	ctxMenuAnim        float32
+	modalAnim          float32
 
 	// Settings state
 	settingsList    widget.List
+	btnThemeSystem  widget.Clickable
 	btnThemeLight   widget.Clickable
 	btnThemeDark    widget.Clickable
 	btnHWAccelOn    widget.Clickable
@@ -457,6 +487,9 @@ type App struct {
 	seekFloat        widget.Float
 	seeking          bool
 	seekPreview      float32
+	seekHoverTag     byte
+	seekHover        bool
+	seekBarAnim      float32
 	volFloat         widget.Float
 	volDragging      bool
 	volLastSentAt    time.Time
@@ -476,6 +509,7 @@ type App struct {
 	btnMiniPrev    widget.Clickable
 	btnMiniPlay    widget.Clickable
 	btnMiniNext    widget.Clickable
+	btnMiniLyric   widget.Clickable
 	btnMiniLock    widget.Clickable
 	btnMiniQuality widget.Clickable
 	btnMiniQueue   widget.Clickable
@@ -485,6 +519,7 @@ type App struct {
 	btnNpShowLyric  widget.Clickable
 	btnNpLock       widget.Clickable
 	btnNpQuality    widget.Clickable
+	btnNpQueue      widget.Clickable
 	btnNpClock      widget.Clickable
 	btnNpFullscreen widget.Clickable
 	btnNpArtist     widget.Clickable
@@ -494,11 +529,13 @@ type App struct {
 	btnNpPlay       widget.Clickable
 	btnNpNext       widget.Clickable
 
-	lyricList      widget.List
-	lyricClicks    []widget.Clickable
-	lastLyricLine  int
-	lastLyricCount int
-	manualScrollAt time.Time
+	lyricList           widget.List
+	lyricClicks         []widget.Clickable
+	lastLyricLine       int
+	lastLyricCount      int
+	manualScrollAt      time.Time
+	lyricScrollOffsetPx float32
+	lyricActiveFlash    float32
 
 	coverScale   float32
 	lastAnimTime time.Time
@@ -518,6 +555,11 @@ func Run(client *protocol.Client) {
 		preMuteVol := cfg.Volume
 		if preMuteVol <= 0.01 {
 			preMuteVol = 0.5
+		}
+		sysDark := win32.IsSystemDarkMode()
+		initThemeMix := float32(0)
+		if resolveEffectiveDark(cfg.Theme, sysDark) {
+			initThemeMix = 1
 		}
 		a := &App{
 			win:                w,
@@ -559,19 +601,25 @@ func Run(client *protocol.Client) {
 			navIdx:              0,
 			exploreCategory:     "全部",
 			searchType:          1,
-			coverScale:          0.92,
+			coverScale:          0.93,
 			preFullscreenMode:   app.Windowed,
 			restoreW:            unit.Dp(1120),
 			restoreH:            unit.Dp(740),
 			lastPxPerDp:         1.0,
+			sysDark:             sysDark,
+			themeMix:            initThemeMix,
+			themeMixReady:       true,
+			widgetAnims:         make(map[*widget.Clickable]*widgetAnim),
 			preMuteVol:          preMuteVol,
 			fontPickerTarget:    "lyric",
 			lastAnimTime:        time.Now(),
 			uiAnimTime:          time.Now(),
 			routeAnim:           1,
+			lyricActiveFlash:    1,
 			lastLyricLine:       -1,
 			lastSyncedHexTarget: -1,
 		}
+		applyThemePalette(a.th, lerpPalette(lightPalette(), darkPalette(), a.themeMix))
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
 		a.createPlEditor.SingleLine = true
@@ -607,17 +655,55 @@ func Run(client *protocol.Client) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go a.subscribeLoop(ctx)
+		go func() {
+			ticker := time.NewTicker(1500 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					cur := win32.IsSystemDarkMode()
+					a.mu.Lock()
+					changed := cur != a.sysDark
+					if changed {
+						a.sysDark = cur
+					}
+					isSysTheme := config.NormalizeTheme(a.snap.Theme) == "system"
+					a.mu.Unlock()
+					if changed && isSysTheme {
+						w.Invalidate()
+					}
+				}
+			}
+		}()
 		a.ensureHomeLoaded()
 
 		var ops op.Ops
 		for {
 			ev := w.Event()
 			switch e := ev.(type) {
+			case *app.ClosingEvent:
+				a.unsuspendHotkeysSyncIfRecording()
+				a.setRecordingAction("")
+				a.restoreFullscreenLyricIfNeeded(true)
 			case app.DestroyEvent:
+				a.unsuspendHotkeysSyncIfRecording()
+				a.setRecordingAction("")
+				a.restoreFullscreenLyricIfNeeded(true)
 				os.Exit(0)
 			case app.ConfigEvent:
+				if !e.Config.Focused && a.recordingAction != "" {
+					a.setRecordingAction("")
+				}
+				curSysDark := win32.IsSystemDarkMode()
 				a.mu.Lock()
+				modeChanged := e.Config.Mode != a.winMode
+				sizeChanged := e.Config.Size != a.lastWinSize
+				darkChanged := curSysDark != a.sysDark
 				a.winMode = e.Config.Mode
+				a.lastWinSize = e.Config.Size
+				a.sysDark = curSysDark
 				if e.Config.Mode == app.Windowed && e.Config.Size.X > 0 && e.Config.Size.Y > 0 {
 					pxPerDp := a.lastPxPerDp
 					if pxPerDp <= 0 {
@@ -627,7 +713,9 @@ func Run(client *protocol.Client) {
 					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
 				}
 				a.mu.Unlock()
-				w.Invalidate()
+				if modeChanged || sizeChanged || darkChanged {
+					w.Invalidate()
+				}
 			case app.FrameEvent:
 				if e.Metric.PxPerDp > 0 {
 					a.mu.Lock()
@@ -683,7 +771,9 @@ func (a *App) triggerRouteAnim(dir int) {
 func (a *App) navigateTo(entry navEntry) {
 	a.showNowPlaying = false
 	a.queueOpen = false
+	a.qualityMenuOpen = false
 	a.ctxMenu = nil
+	a.setRecordingAction("")
 	cur := a.currentEntry()
 	if sameNavEntry(cur, entry) {
 		a.loadRouteData(entry)
@@ -719,7 +809,9 @@ func (a *App) goBack() {
 	}
 	a.navIdx--
 	a.showNowPlaying = false
+	a.qualityMenuOpen = false
 	a.ctxMenu = nil
+	a.setRecordingAction("")
 	a.triggerRouteAnim(-1)
 	a.loadRouteData(a.currentEntry())
 }
@@ -730,7 +822,9 @@ func (a *App) goForward() {
 	}
 	a.navIdx++
 	a.showNowPlaying = false
+	a.qualityMenuOpen = false
 	a.ctxMenu = nil
+	a.setRecordingAction("")
 	a.triggerRouteAnim(1)
 	a.loadRouteData(a.currentEntry())
 }
@@ -849,7 +943,15 @@ func (a *App) refreshAudioStatus() {
 func (a *App) snapshotView() frameView {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	pal := paletteForTheme(a.snap.Theme)
+	if !a.themeMixReady {
+		if resolveEffectiveDark(a.snap.Theme, a.sysDark) {
+			a.themeMix = 1
+		} else {
+			a.themeMix = 0
+		}
+		a.themeMixReady = true
+	}
+	pal := lerpPalette(lightPalette(), darkPalette(), a.themeMix)
 	return frameView{
 		pal:                     pal,
 		snap:                    a.snap,
@@ -921,6 +1023,9 @@ func (a *App) snapshotView() frameView {
 		routeAnimDir:            a.routeAnimDir,
 		npAnim:                  a.npAnim,
 		queueAnim:               a.queueAnim,
+		qualityMenuOpen:         a.qualityMenuOpen,
+		qualityMenuDown:         a.qualityMenuDown,
+		qualityMenuAnim:         a.qualityMenuAnim,
 		ctxMenuAnim:             a.ctxMenuAnim,
 		modalAnim:               a.modalAnim,
 	}
@@ -940,9 +1045,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				continue
 			}
 			if ke.Name == key.NameEscape {
-				a.recordingAction = ""
-				a.invalidate()
-				continue
+				a.setRecordingAction("")
+				break
 			}
 			if mods, vk, label, valid := gioKeyToWin32(ke); valid {
 				action := a.recordingAction
@@ -957,23 +1061,33 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 					},
 				})
 				a.invalidate()
+				break
 			}
 		}
 		return
 	}
 
-	for {
-		ev, ok := gtx.Event(
-			key.Filter{Name: key.NameEscape},
-			key.Filter{Name: key.NameF1},
-			key.Filter{Name: key.NameF2},
-			key.Filter{Name: key.NameF3},
-			key.Filter{Name: key.NameF4},
-			key.Filter{Name: key.NameF5},
-			key.Filter{Name: key.NameF6},
-			key.Filter{Name: key.NameF11},
-			key.Filter{Name: key.NameF12},
+	filters := []event.Filter{
+		key.Filter{Name: key.NameEscape},
+		key.Filter{Name: key.NameF1},
+		key.Filter{Name: key.NameF2},
+		key.Filter{Name: key.NameF3},
+		key.Filter{Name: key.NameF4},
+		key.Filter{Name: key.NameF5},
+		key.Filter{Name: key.NameF6},
+		key.Filter{Name: key.NameF7},
+		key.Filter{Name: key.NameF8},
+		key.Filter{Name: key.NameF11},
+		key.Filter{Name: key.NameF12},
+	}
+	if a.currentEntry().kind == routeSettings && !a.showNowPlaying && !a.fontPickerVisible {
+		filters = append(filters,
+			key.Filter{Name: key.NamePageDown},
+			key.Filter{Name: key.NamePageUp},
 		)
+	}
+	for {
+		ev, ok := gtx.Event(filters...)
 		if !ok {
 			break
 		}
@@ -988,6 +1102,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			isFullscreen := a.winMode == app.Fullscreen
 			a.mu.Unlock()
 			switch {
+			case a.qualityMenuOpen:
+				a.qualityMenuOpen = false
 			case a.ctxMenu != nil:
 				a.ctxMenu = nil
 			case qrOpen:
@@ -1016,10 +1132,41 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		case key.NameF5:
 			a.navigateTo(navEntry{kind: routeSettings})
 		case key.NameF6:
+			a.qualityMenuOpen = false
 			a.queueOpen = false
 			a.showNowPlaying = !a.showNowPlaying
+		case key.NameF7:
+			if a.showNowPlaying {
+				pxPerDp := gtx.Metric.PxPerDp
+				if pxPerDp <= 0 {
+					pxPerDp = 1
+				}
+				winWidthDp := float32(gtx.Constraints.Max.X) / pxPerDp
+				padX := unit.Dp(32)
+				if winWidthDp >= 1400 {
+					padX = unit.Dp(48)
+				}
+				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(padX)-gtx.Dp(unit.Dp(198)))
+			} else {
+				a.toggleQualityMenu(false, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(248)))
+			}
+		case key.NameF8:
+			a.queueOpen = !a.queueOpen
+			if a.queueOpen {
+				a.refreshState()
+			}
 		case key.NameF11, key.NameF12:
 			a.toggleFullscreen()
+		case key.NamePageDown:
+			if a.currentEntry().kind == routeSettings {
+				a.settingsList.List.Position.First = 6
+				a.settingsList.List.Position.Offset = 0
+			}
+		case key.NamePageUp:
+			if a.currentEntry().kind == routeSettings {
+				a.settingsList.List.Position.First = 0
+				a.settingsList.List.Position.Offset = 0
+			}
 		}
 	}
 }
@@ -1214,39 +1361,78 @@ func (a *App) renderFrame(gtx layout.Context) {
 
 	now := gtx.Now
 	dt := now.Sub(a.uiAnimTime).Seconds()
-	if a.uiAnimTime.IsZero() || dt <= 0 || dt > 0.05 {
+	if a.uiAnimTime.IsZero() || dt <= 0 {
+		dt = 1.0 / 120.0
+	} else if dt > 0.08 {
 		dt = 0.016
 	}
 	a.uiAnimTime = now
+	a.frameDt = dt
+	a.widgetAnimating = false
+	if a.widgetAnims == nil {
+		a.widgetAnims = make(map[*widget.Clickable]*widgetAnim)
+	} else if len(a.widgetAnims) > 512 {
+		clear(a.widgetAnims)
+	}
 
 	a.mu.Lock()
+	themeName := a.snap.Theme
+	sysDark := a.sysDark
 	qrVisibleNow := a.qrVisible
+	curTrack := a.snap.Current
 	a.mu.Unlock()
 
-	animating := stepAnim(&a.routeAnim, 1.0, dt, 0.19)
+	wantDark := resolveEffectiveDark(themeName, sysDark)
+	targetMix := float32(0)
+	if wantDark {
+		targetMix = 1
+	}
+	if !a.themeMixReady {
+		a.themeMix = targetMix
+		a.themeMixReady = true
+	}
+	animating := expApproach(&a.themeMix, targetMix, dt, 14.0, 0.003)
+
+	if curTrack != nil {
+		if curTrack.ID == a.lastLikedID && !a.lastLikedVal && curTrack.Liked {
+			a.heartPop = 1.0
+		}
+		a.lastLikedID = curTrack.ID
+		a.lastLikedVal = curTrack.Liked
+	} else {
+		a.lastLikedID = 0
+		a.lastLikedVal = false
+	}
+	animating = stepAnim(&a.heartPop, 0, dt, 0.32) || animating
+
+	animating = expApproach(&a.routeAnim, 1.0, dt, 16.0, 0.002) || animating
 	npTarget := float32(0)
 	if a.showNowPlaying {
 		npTarget = 1
 	}
-	animating = stepAnim(&a.npAnim, npTarget, dt, 0.24) || animating
+	animating = expApproach(&a.npAnim, npTarget, dt, 14.0, 0.002) || animating
 	qTarget := float32(0)
-	if a.queueOpen && !a.showNowPlaying {
+	if a.queueOpen {
 		qTarget = 1
 	}
-	animating = stepAnim(&a.queueAnim, qTarget, dt, 0.20) || animating
+	animating = expApproach(&a.queueAnim, qTarget, dt, 16.0, 0.002) || animating
+	qmTarget := float32(0)
+	if a.qualityMenuOpen {
+		qmTarget = 1
+	}
+	animating = expApproach(&a.qualityMenuAnim, qmTarget, dt, 20.0, 0.003) || animating
 	ctxTarget := float32(0)
 	if a.ctxMenu != nil {
 		ctxTarget = 1
 	}
-	animating = stepAnim(&a.ctxMenuAnim, ctxTarget, dt, 0.14) || animating
+	animating = expApproach(&a.ctxMenuAnim, ctxTarget, dt, 20.0, 0.003) || animating
 	modalTarget := float32(0)
 	if qrVisibleNow || a.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil {
 		modalTarget = 1
 	}
-	animating = stepAnim(&a.modalAnim, modalTarget, dt, 0.15) || animating
-	if animating {
-		gtx.Execute(op.InvalidateCmd{At: now.Add(16 * time.Millisecond)})
-	}
+	animating = expApproach(&a.modalAnim, modalTarget, dt, 18.0, 0.003) || animating
+	animating = expApproach(&a.lyricScrollOffsetPx, 0, dt, 11.5, 0.4) || animating
+	animating = expApproach(&a.lyricActiveFlash, 1.0, dt, 14.0, 0.004) || animating
 
 	v := a.snapshotView()
 	a.mu.Lock()
@@ -1271,38 +1457,59 @@ func (a *App) renderFrame(gtx layout.Context) {
 			return a.layoutMainWorkspace(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if v.queueAnim <= 0.001 || v.npAnim >= 0.999 {
+			if v.npAnim <= 0.001 {
+				return layout.Dimensions{}
+			}
+			if v.npAnim >= 0.999 {
+				return a.layoutNowPlaying(gtx, v)
+			}
+			sz := gtx.Constraints.Max
+			e := easeOutQuint(v.npAnim)
+			paint.FillShape(gtx.Ops, color.NRGBA{R: 6, G: 7, B: 10, A: uint8(165 * e)}, clip.Rect{Max: sz}.Op())
+			scale := 0.97 + 0.03*e
+			yOff := float32(sz.Y) * (1 - e)
+			center := f32.Pt(float32(sz.X)*0.5, float32(sz.Y)*0.5)
+			tr := f32.AffineId().
+				Scale(center, f32.Pt(scale, scale)).
+				Offset(f32.Pt(0, yOff))
+			tStack := op.Affine(tr).Push(gtx.Ops)
+			dims := a.layoutNowPlaying(gtx, v)
+			tStack.Pop()
+			return dims
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if v.queueAnim <= 0.001 {
 				return layout.Dimensions{}
 			}
 			return a.layoutQueueDrawer(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if v.npAnim <= 0.001 {
+			if v.qualityMenuAnim <= 0.001 {
 				return layout.Dimensions{}
 			}
-			e := easeOutCubic(v.npAnim)
-			if e >= 0.999 {
-				return a.layoutNowPlaying(gtx, v)
-			}
-			yOff := int(math.Round(float64(1-e) * float64(gtx.Constraints.Max.Y)))
-			tStack := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
-			opAlpha := paint.PushOpacity(gtx.Ops, 0.35+0.65*e)
-			dims := a.layoutNowPlaying(gtx, v)
-			opAlpha.Pop()
-			tStack.Pop()
-			return dims
+			return a.layoutQualityMenu(gtx, v)
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			modalOpen := v.qrVisible || v.fontPickerVisible || a.createPlVisible || a.addTargetTrack != nil
 			if !modalOpen {
 				return layout.Dimensions{}
 			}
-			e := easeOutCubic(v.modalAnim)
+			sz := gtx.Constraints.Max
+			e := easeOutQuart(v.modalAnim)
 			if e <= 0.01 {
 				e = 0.01
 			}
+			scrim := v.pal.ModalScrim
+			scrim.A = uint8(float32(scrim.A) * e)
+			paint.FillShape(gtx.Ops, scrim, clip.Rect{Max: sz}.Op())
 			if e < 0.999 {
-				defer paint.PushOpacity(gtx.Ops, e).Pop()
+				scale := 0.93 + 0.07*e
+				yOff := (1 - e) * float32(gtx.Dp(unit.Dp(10)))
+				center := f32.Pt(float32(sz.X)*0.5, float32(sz.Y)*0.5)
+				tr := f32.AffineId().
+					Scale(center, f32.Pt(scale, scale)).
+					Offset(f32.Pt(0, yOff))
+				defer op.Affine(tr).Push(gtx.Ops).Pop()
 			}
 			if v.qrVisible {
 				return a.layoutQRModal(gtx, v)
@@ -1355,6 +1562,10 @@ func (a *App) renderFrame(gtx layout.Context) {
 			return layout.Dimensions{Size: sz}
 		}),
 	)
+
+	if animating || a.widgetAnimating {
+		gtx.Execute(op.InvalidateCmd{})
+	}
 }
 
 func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
@@ -1803,7 +2014,95 @@ func (a *App) toggleMaximizeWindow() {
 	}
 }
 
+func (a *App) setRecordingAction(action string) {
+	was := a.recordingAction != ""
+	now := action != ""
+	if a.recordingAction == action {
+		return
+	}
+	a.recordingAction = action
+	if !was && now {
+		en := true
+		a.sendControl(protocol.ControlRequest{Action: "suspend_hotkeys", Enabled: &en})
+	}
+	if was && !now {
+		en := false
+		a.sendControl(protocol.ControlRequest{Action: "suspend_hotkeys", Enabled: &en})
+	}
+	a.invalidate()
+}
+
+func (a *App) unsuspendHotkeysSyncIfRecording() {
+	if a.recordingAction == "" {
+		return
+	}
+	a.recordingAction = ""
+	if a.client != nil {
+		en := false
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = a.client.Control(ctx, protocol.ControlRequest{Action: "suspend_hotkeys", Enabled: &en})
+		cancel()
+	}
+}
+
+func (a *App) userToggleDesktopLyric() {
+	a.mu.Lock()
+	a.preFullscreenLyricSaved = false
+	next := !a.snap.LyricEnabled
+	a.snap.LyricEnabled = next
+	a.mu.Unlock()
+	a.sendControl(protocol.ControlRequest{
+		Action:  "lyric_enabled",
+		Enabled: &next,
+	})
+	a.invalidate()
+}
+
+func (a *App) toggleQualityMenu(downward bool, centerX int) {
+	if a.qualityMenuOpen && a.qualityMenuDown == downward {
+		a.qualityMenuOpen = false
+	} else {
+		a.qualityMenuOpen = true
+		a.qualityMenuDown = downward
+		a.qualityMenuCenterX = centerX
+		a.qualityMenuAnim = 0
+	}
+	a.invalidate()
+}
+
+func (a *App) restoreFullscreenLyricIfNeeded(syncSend bool) {
+	a.mu.Lock()
+	if !a.preFullscreenLyricSaved {
+		a.mu.Unlock()
+		return
+	}
+	want := a.preFullscreenLyricEnabled
+	a.preFullscreenLyricSaved = false
+	needSend := a.snap.LyricEnabled != want
+	a.snap.LyricEnabled = want
+	a.mu.Unlock()
+
+	if !needSend {
+		return
+	}
+	req := protocol.ControlRequest{
+		Action:  "lyric_enabled",
+		Enabled: &want,
+	}
+	if syncSend {
+		if a.client != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			_ = a.client.Control(ctx, req)
+			cancel()
+		}
+	} else {
+		a.sendControl(req)
+	}
+	a.invalidate()
+}
+
 func (a *App) toggleFullscreen() {
+	var disableLyricNow bool
 	a.mu.Lock()
 	curMode := a.winMode
 	preMode := a.preFullscreenMode
@@ -1815,6 +2114,13 @@ func (a *App) toggleFullscreen() {
 			a.preFullscreenMode = app.Windowed
 		}
 		a.winMode = app.Fullscreen
+		wasEnabled := a.snap.LyricEnabled
+		a.preFullscreenLyricEnabled = wasEnabled
+		a.preFullscreenLyricSaved = true
+		if wasEnabled {
+			a.snap.LyricEnabled = false
+			disableLyricNow = true
+		}
 	} else {
 		if preMode != app.Maximized {
 			preMode = app.Windowed
@@ -1822,6 +2128,18 @@ func (a *App) toggleFullscreen() {
 		a.winMode = preMode
 	}
 	a.mu.Unlock()
+
+	if curMode != app.Fullscreen {
+		if disableLyricNow {
+			falseVal := false
+			a.sendControl(protocol.ControlRequest{
+				Action:  "lyric_enabled",
+				Enabled: &falseVal,
+			})
+		}
+	} else {
+		a.restoreFullscreenLyricIfNeeded(false)
+	}
 
 	if a.win == nil {
 		return
@@ -1843,6 +2161,20 @@ func (a *App) toggleFullscreen() {
 
 func (a *App) closeWindow() {
 	a.win.Perform(system.ActionClose)
+}
+
+func expApproach(cur *float32, target float32, dt, speed float64, eps float32) bool {
+	if math.Abs(float64(target-*cur)) <= float64(eps) {
+		*cur = target
+		return false
+	}
+	alpha := float32(1 - math.Exp(-speed*dt))
+	*cur += (target - *cur) * alpha
+	if math.Abs(float64(target-*cur)) <= float64(eps) {
+		*cur = target
+		return false
+	}
+	return true
 }
 
 func stepAnim(cur *float32, target float32, dt, dur float64) bool {
@@ -1874,6 +2206,28 @@ func easeOutCubic(t float32) float32 {
 	}
 	u := 1 - t
 	return 1 - u*u*u
+}
+
+func easeOutQuart(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	u := 1 - t
+	return 1 - u*u*u*u
+}
+
+func easeOutQuint(t float32) float32 {
+	if t <= 0 {
+		return 0
+	}
+	if t >= 1 {
+		return 1
+	}
+	u := 1 - t
+	return 1 - u*u*u*u*u
 }
 
 func (a *App) ensureHomeLoaded() {
@@ -2505,6 +2859,8 @@ func (a *App) deletePlaylist(pid int64, goBackAfter bool) {
 }
 
 func (a *App) relaunchUI() {
+	a.unsuspendHotkeysSyncIfRecording()
+	a.restoreFullscreenLyricIfNeeded(true)
 	exe, err := os.Executable()
 	if err != nil {
 		a.setError(err.Error())

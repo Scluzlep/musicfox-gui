@@ -211,3 +211,172 @@ func TestAudioStatusAndWave2Controls(t *testing.T) {
 		t.Fatalf("expected preserved customCache=%q/512, got %q/%d", customCache, snap2.CacheDir, snap2.CacheMaxMB)
 	}
 }
+
+func TestSetThemeSystemLightDark(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	initSnap, err := client.State(ctx)
+	if err != nil {
+		t.Fatalf("initial State: %v", err)
+	}
+	if initSnap.Theme != "system" {
+		t.Fatalf("initial Theme = %q, want system", initSnap.Theme)
+	}
+
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"light", "light"},
+		{"DARK", "dark"},
+		{"  System ", "system"},
+		{"invalid_mode", "system"},
+		{"dark", "dark"},
+		{"system", "system"},
+	}
+	for _, tc := range cases {
+		if err := client.Control(ctx, protocol.ControlRequest{
+			Action: "set_theme",
+			Theme:  tc.input,
+		}); err != nil {
+			t.Fatalf("set_theme(%q): %v", tc.input, err)
+		}
+		snap, err := client.State(ctx)
+		if err != nil {
+			t.Fatalf("State after set_theme(%q): %v", tc.input, err)
+		}
+		if snap.Theme != tc.want {
+			t.Fatalf("after set_theme(%q): snap.Theme = %q, want %q", tc.input, snap.Theme, tc.want)
+		}
+		if disk := config.LoadConfig().Theme; disk != tc.want {
+			t.Fatalf("after set_theme(%q): disk Theme = %q, want %q", tc.input, disk, tc.want)
+		}
+	}
+}
+
+func TestSuspendHotkeysAndSetHotkeyConflictClearing(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	tr := true
+	fl := false
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:  "suspend_hotkeys",
+		Enabled: &tr,
+	}); err != nil {
+		t.Fatalf("suspend_hotkeys(true): %v", err)
+	}
+	svc.mu.RLock()
+	gen1 := svc.hotkeySuspendGen
+	svc.mu.RUnlock()
+	if gen1 != 1 {
+		t.Fatalf("hotkeySuspendGen after suspend(true) = %d, want 1", gen1)
+	}
+
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:  "suspend_hotkeys",
+		Enabled: &fl,
+	}); err != nil {
+		t.Fatalf("suspend_hotkeys(false): %v", err)
+	}
+	svc.mu.RLock()
+	gen2 := svc.hotkeySuspendGen
+	svc.mu.RUnlock()
+	if gen2 != 2 {
+		t.Fatalf("hotkeySuspendGen after suspend(false) = %d, want 2", gen2)
+	}
+
+	// Bind "like_track" to Ctrl+Alt+P (which defaults to "toggle_play") -> must clear "toggle_play".
+	conflictBind := config.HotkeyBinding{
+		Modifiers: config.ModControl | config.ModAlt,
+		VK:        'P',
+		Label:     "Ctrl+Alt+P",
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_hotkey",
+		HotkeyAction: "like_track",
+		Hotkey:       &conflictBind,
+	}); err != nil {
+		t.Fatalf("set_hotkey(like_track): %v", err)
+	}
+
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatalf("State after set_hotkey: %v", err)
+	}
+	if snap.Hotkeys.LikeTrack != conflictBind {
+		t.Fatalf("LikeTrack = %+v, want %+v", snap.Hotkeys.LikeTrack, conflictBind)
+	}
+	if snap.Hotkeys.TogglePlay != (config.HotkeyBinding{}) {
+		t.Fatalf("conflicting TogglePlay not cleared: %+v", snap.Hotkeys.TogglePlay)
+	}
+	if snap.Hotkeys.NextTrack.VK != 0x27 || snap.Hotkeys.PrevTrack.VK != 0x25 || snap.Hotkeys.ToggleLyricLock.VK != 'L' {
+		t.Fatalf("non-conflicting slots unexpectedly modified: %+v", snap.Hotkeys)
+	}
+	diskHK := config.LoadConfig().Hotkeys
+	if diskHK.LikeTrack != conflictBind || diskHK.TogglePlay != (config.HotkeyBinding{}) {
+		t.Fatalf("persisted hotkeys mismatch: %+v", diskHK)
+	}
+
+	// Reassign same combo to "toggle_lyric_lock" -> must clear "like_track".
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_hotkey",
+		HotkeyAction: "toggle_lyric_lock",
+		Hotkey:       &conflictBind,
+	}); err != nil {
+		t.Fatalf("set_hotkey(toggle_lyric_lock): %v", err)
+	}
+	snap2, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Hotkeys.ToggleLyricLock != conflictBind || snap2.Hotkeys.LikeTrack != (config.HotkeyBinding{}) {
+		t.Fatalf("conflict clearing across like_track -> toggle_lyric_lock failed: %+v", snap2.Hotkeys)
+	}
+
+	// Clearing a slot with VK == 0 must not wipe other slots (even other empty slots).
+	emptyBind := config.HotkeyBinding{}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_hotkey",
+		HotkeyAction: "next_track",
+		Hotkey:       &emptyBind,
+	}); err != nil {
+		t.Fatalf("set_hotkey(clear next_track): %v", err)
+	}
+	snap3, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap3.Hotkeys.NextTrack != emptyBind {
+		t.Fatalf("NextTrack not cleared: %+v", snap3.Hotkeys.NextTrack)
+	}
+	if snap3.Hotkeys.PrevTrack.VK != 0x25 || snap3.Hotkeys.ToggleLyricLock != conflictBind {
+		t.Fatalf("VK==0 clear affected unrelated slots: %+v", snap3.Hotkeys)
+	}
+
+	// Direct check across all 5 slots when multiple slots share the same combo.
+	shared := config.HotkeyBinding{Modifiers: config.ModControl | config.ModShift, VK: 'K', Label: "Ctrl+Shift+K"}
+	hk := config.HotkeysConfig{
+		TogglePlay:      shared,
+		NextTrack:       shared,
+		PrevTrack:       shared,
+		LikeTrack:       shared,
+		ToggleLyricLock: shared,
+	}
+	clearConflictingHotkey(&hk, "prev_track", shared)
+	if hk.PrevTrack != shared {
+		t.Fatalf("keepAction prev_track was cleared: %+v", hk.PrevTrack)
+	}
+	if hk.TogglePlay != emptyBind || hk.NextTrack != emptyBind || hk.LikeTrack != emptyBind || hk.ToggleLyricLock != emptyBind {
+		t.Fatalf("expected all other 4 slots cleared, got %+v", hk)
+	}
+}

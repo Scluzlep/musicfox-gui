@@ -442,3 +442,28 @@ func BrowseFolder(title, initialDir string) (string, bool) {
 	}
 	return filepath.Clean(chosen), true
 }
+
+// IsSystemDarkMode reports whether Windows app theme preference is set to dark mode.
+func IsSystemDarkMode() bool {
+	subkey, err := windows.UTF16PtrFromString(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`)
+	if err != nil {
+		return false
+	}
+	var key windows.Handle
+	if err := windows.RegOpenKeyEx(windows.HKEY_CURRENT_USER, subkey, 0, windows.KEY_READ, &key); err != nil {
+		return false
+	}
+	defer windows.RegCloseKey(key)
+
+	valName, err := windows.UTF16PtrFromString("AppsUseLightTheme")
+	if err != nil {
+		return false
+	}
+	var typ uint32
+	var val uint32
+	size := uint32(unsafe.Sizeof(val))
+	if err := windows.RegQueryValueEx(key, valName, nil, &typ, (*byte)(unsafe.Pointer(&val)), &size); err != nil {
+		return false
+	}
+	return typ == windows.REG_DWORD && size == 4 && val == 0
+}

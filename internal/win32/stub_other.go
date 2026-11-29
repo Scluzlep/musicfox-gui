@@ -50,6 +50,8 @@ func (m *Manager) UpdateLyric(st OverlayState) {}
 
 func (m *Manager) ApplyConfig(cfg config.Config) {}
 
+func (m *Manager) SetHotkeysSuspended(suspended bool) {}
+
 func (m *Manager) Close() {}
 
 func StartDetached(exePath string, args ...string) (*os.Process, error) {
@@ -101,3 +103,5 @@ func CreateShortcutWithAUMID(shortcutPath, targetExe, args, workDir, desc, iconP
 }
 
 func EnsureAppIdentity(aumid, displayName, targetExe, iconPath string) {}
+
+func IsSystemDarkMode() bool { return false }

@@ -252,3 +252,61 @@ func TestExeDirPortableAndMigration(t *testing.T) {
 		t.Fatalf("relative DataDir() = %q, want %q", gotRelData, filepath.Join(relRoot, "rel-data"))
 	}
 }
+
+func TestNormalizeThemeAndDefaultSystem(t *testing.T) {
+	if got := DefaultConfig().Theme; got != "system" {
+		t.Fatalf("DefaultConfig().Theme = %q, want %q", got, "system")
+	}
+
+	normCases := []struct {
+		in   string
+		want string
+	}{
+		{"", "system"},
+		{"auto", "system"},
+		{"  SYSTEM ", "system"},
+		{"LIGHT", "light"},
+		{"  light  ", "light"},
+		{"dark", "dark"},
+		{"  Dark ", "dark"},
+	}
+	for _, tc := range normCases {
+		if got := NormalizeTheme(tc.in); got != tc.want {
+			t.Fatalf("NormalizeTheme(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	exeDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_EXE_DIR", exeDir)
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	// Fresh LoadConfig without config.json defaults to "system".
+	if got := LoadConfig().Theme; got != "system" {
+		t.Fatalf("fresh LoadConfig().Theme = %q, want %q", got, "system")
+	}
+
+	cfgPath := filepath.Join(dataDir, "config.json")
+	for _, tc := range []struct {
+		rawTheme string
+		want     string
+	}{
+		{"system", "system"},
+		{"light", "light"},
+		{"dark", "dark"},
+		{"LIGHT", "light"},
+		{"auto", "system"},
+		{"", "system"},
+	} {
+		raw, err := json.Marshal(map[string]any{"theme": tc.rawTheme})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := LoadConfig().Theme; got != tc.want {
+			t.Fatalf("LoadConfig() with theme=%q: got %q, want %q", tc.rawTheme, got, tc.want)
+		}
+	}
+}

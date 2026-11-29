@@ -56,8 +56,9 @@ type coreService struct {
 	subMu       sync.Mutex
 	subscribers map[chan protocol.PlayerSnapshot]struct{}
 
-	uiMu  sync.Mutex
-	uiPid int
+	uiMu             sync.Mutex
+	uiPid            int
+	hotkeySuspendGen uint64
 }
 
 type persistedQueue struct {
@@ -1347,7 +1348,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.broadcastSnapshot()
 	case "set_theme":
 		theme := strings.ToLower(strings.TrimSpace(req.Theme))
-		if theme == "light" || theme == "dark" {
+		if theme == "system" || theme == "light" || theme == "dark" {
 			s.mu.Lock()
 			s.cfg.Theme = theme
 			cfg := s.cfg
@@ -1473,6 +1474,27 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		if err := win32.OpenFolder(dir); err != nil {
 			return err
 		}
+	case "suspend_hotkeys":
+		susp := req.Enabled != nil && *req.Enabled
+		s.mu.Lock()
+		s.hotkeySuspendGen++
+		gen := s.hotkeySuspendGen
+		mgr := s.winMgr
+		s.mu.Unlock()
+		if mgr != nil {
+			mgr.SetHotkeysSuspended(susp)
+		}
+		if susp {
+			time.AfterFunc(60*time.Second, func() {
+				s.mu.RLock()
+				curGen := s.hotkeySuspendGen
+				curMgr := s.winMgr
+				s.mu.RUnlock()
+				if curGen == gen && curMgr != nil {
+					curMgr.SetHotkeysSuspended(false)
+				}
+			})
+		}
 	case "set_hotkey":
 		if req.Hotkey == nil || req.HotkeyAction == "" {
 			return fmt.Errorf("missing hotkey_action or hotkey")
@@ -1493,11 +1515,15 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Unlock()
 			return fmt.Errorf("unknown hotkey_action %q", req.HotkeyAction)
 		}
+		clearConflictingHotkey(&s.cfg.Hotkeys, req.HotkeyAction, *req.Hotkey)
+		s.hotkeySuspendGen++
 		cfg := s.cfg
+		mgr := s.winMgr
 		s.mu.Unlock()
 		_ = config.SaveConfig(cfg)
-		if s.winMgr != nil {
-			s.winMgr.ApplyConfig(cfg)
+		if mgr != nil {
+			mgr.SetHotkeysSuspended(false)
+			mgr.ApplyConfig(cfg)
 		}
 		s.broadcastSnapshot()
 	case "open_ui":
@@ -1506,6 +1532,27 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.shutdown()
 	}
 	return nil
+}
+
+func clearConflictingHotkey(hk *config.HotkeysConfig, keepAction string, target config.HotkeyBinding) {
+	if hk == nil || target.VK == 0 {
+		return
+	}
+	slots := []struct {
+		action string
+		bind   *config.HotkeyBinding
+	}{
+		{"toggle_play", &hk.TogglePlay},
+		{"next_track", &hk.NextTrack},
+		{"prev_track", &hk.PrevTrack},
+		{"like_track", &hk.LikeTrack},
+		{"toggle_lyric_lock", &hk.ToggleLyricLock},
+	}
+	for _, slot := range slots {
+		if slot.action != keepAction && slot.bind.VK == target.VK && slot.bind.Modifiers == target.Modifiers {
+			*slot.bind = config.HotkeyBinding{}
+		}
+	}
 }
 
 func (s *coreService) removeQueueIndex(idx int) {

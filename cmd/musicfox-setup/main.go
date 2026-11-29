@@ -406,7 +406,7 @@ func (w *wizardApp) layout(gtx layout.Context) layout.Dimensions {
 func (w *wizardApp) layoutHeader(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v1.1.1")
+			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.0")
 			lbl.Font.Weight = font.Bold
 			lbl.Color = w.pal.Text
 			return lbl.Layout(gtx)

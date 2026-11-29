@@ -55,6 +55,7 @@ type window struct {
 	frameDims      image.Point
 	savedRect      windows.Rect
 	savedMax       bool
+	configured     bool
 	suppressUpdate bool
 	loop           *eventLoop
 }
@@ -226,6 +227,8 @@ func (w *window) update() {
 	if w.suppressUpdate {
 		return
 	}
+	prevSize := w.config.Size
+	prevMode := w.config.Mode
 	p := windows.GetWindowPlacement(w.hwnd)
 	if !p.IsMinimized() {
 		r := windows.GetWindowRect(w.hwnd)
@@ -255,6 +258,10 @@ func (w *window) update() {
 	default:
 		w.config.Mode = Windowed
 	}
+	if w.configured && w.config.Size == prevSize && w.config.Mode == prevMode {
+		return
+	}
+	w.configured = true
 	w.ProcessEvent(ConfigEvent{Config: w.config})
 	w.draw(true)
 }

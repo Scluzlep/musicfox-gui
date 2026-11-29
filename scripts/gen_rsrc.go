@@ -163,14 +163,14 @@ func writeSyso(t targetSpec, icon *winres.Icon) error {
 	})
 
 	vi := version.Info{
-		FileVersion:    [4]uint16{1, 1, 1, 0},
-		ProductVersion: [4]uint16{1, 1, 1, 0},
+		FileVersion:    [4]uint16{2, 0, 0, 0},
+		ProductVersion: [4]uint16{2, 0, 0, 0},
 		Type:           version.App,
 	}
 	_ = vi.Set(version.LangDefault, version.ProductName, "MusicFox")
 	_ = vi.Set(version.LangDefault, version.FileDescription, t.description)
-	_ = vi.Set(version.LangDefault, version.FileVersion, "1.1.1.0")
-	_ = vi.Set(version.LangDefault, version.ProductVersion, "1.1.1.0")
+	_ = vi.Set(version.LangDefault, version.FileVersion, "2.0.0.0")
+	_ = vi.Set(version.LangDefault, version.ProductVersion, "2.0.0.0")
 	_ = vi.Set(version.LangDefault, version.OriginalFilename, t.origFilename)
 	_ = vi.Set(version.LangDefault, version.InternalName, t.internalName)
 	rs.SetVersionInfo(vi)
