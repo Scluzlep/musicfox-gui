@@ -1,3 +1,4 @@
 package config
 
-const AppVersion = "2.0.2"
+var AppVersion = "2.0.3"
+

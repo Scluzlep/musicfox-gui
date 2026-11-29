@@ -199,9 +199,6 @@ func (h *hotkeyManager) handleRawInput(lParam uintptr, winX, winY, winW, winH in
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 
 	top := winY
-	if top < 0 {
-		top = 0
-	}
 	bottom := winY + winH
 	if int(pt.X) < winX || int(pt.X) > winX+winW || int(pt.Y) < top || int(pt.Y) > bottom {
 		h.clickTimes = nil

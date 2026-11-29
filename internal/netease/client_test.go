@@ -1,51 +1,70 @@
 package netease
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
+	"sync"
 	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 func TestApplyProxyMode(t *testing.T) {
-	origEnv := make(map[string]envValue, len(proxyEnvKeys))
-	for k, v := range initialProxyEnv {
-		origEnv[k] = v
-	}
 	t.Cleanup(func() {
-		proxyMu.Lock()
-		initialProxyEnv = origEnv
-		proxyMu.Unlock()
 		ApplyProxyMode("direct")
 	})
 
-	proxyMu.Lock()
-	initialProxyEnv = map[string]envValue{
-		"HTTP_PROXY":  {val: "http://127.0.0.1:7897", set: true},
-		"HTTPS_PROXY": {val: "http://127.0.0.1:7897", set: true},
-	}
-	proxyMu.Unlock()
+	origDefaultTransport := http.DefaultTransport
+	origHTTPProxy, hadHTTPProxy := os.LookupEnv("HTTP_PROXY")
+	origHTTPSProxy, hadHTTPSProxy := os.LookupEnv("HTTPS_PROXY")
 
 	ApplyProxyMode("direct")
-	if got := os.Getenv("HTTP_PROXY"); got != "" {
-		t.Fatalf("expected HTTP_PROXY unset in direct mode, got %q", got)
+	if useSystemProxy.Load() {
+		t.Fatalf("expected useSystemProxy false in direct mode")
 	}
-	if got := os.Getenv("HTTPS_PROXY"); got != "" {
-		t.Fatalf("expected HTTPS_PROXY unset in direct mode, got %q", got)
-	}
-	if tr, ok := http.DefaultTransport.(*http.Transport); !ok || tr.Proxy != nil {
-		t.Fatalf("expected DefaultTransport.Proxy == nil in direct mode")
+	req, _ := http.NewRequest(http.MethodGet, "https://music.163.com", nil)
+	if u, err := neteaseTransport.Proxy(req); err != nil || u != nil {
+		t.Fatalf("expected nil proxy in direct mode, got (%v, %v)", u, err)
 	}
 
-	ApplyProxyMode("system")
-	if got := os.Getenv("HTTP_PROXY"); got != "http://127.0.0.1:7897" {
-		t.Fatalf("expected HTTP_PROXY restored in system mode, got %q", got)
+	ApplyProxyMode("  SYSTEM ")
+	if !useSystemProxy.Load() {
+		t.Fatalf("expected useSystemProxy true in system mode")
 	}
-	if tr, ok := http.DefaultTransport.(*http.Transport); !ok || tr.Proxy == nil {
-		t.Fatalf("expected DefaultTransport.Proxy non-nil in system mode")
+
+	if http.DefaultTransport != origDefaultTransport {
+		t.Fatalf("ApplyProxyMode mutated http.DefaultTransport")
 	}
+	if cur, ok := os.LookupEnv("HTTP_PROXY"); ok != hadHTTPProxy || cur != origHTTPProxy {
+		t.Fatalf("ApplyProxyMode mutated HTTP_PROXY")
+	}
+	if cur, ok := os.LookupEnv("HTTPS_PROXY"); ok != hadHTTPSProxy || cur != origHTTPSProxy {
+		t.Fatalf("ApplyProxyMode mutated HTTPS_PROXY")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				ApplyProxyMode("system")
+			} else {
+				ApplyProxyMode("direct")
+			}
+			_, _ = neteaseTransport.Proxy(req)
+		}(i)
+	}
+	wg.Wait()
 }
 
 func TestCallWeapiJSONNonJSONError(t *testing.T) {
@@ -69,6 +88,73 @@ func TestCallWeapiJSONNonJSONError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "non-JSON") {
 		t.Fatalf("expected non-JSON error message, got %v", err)
+	}
+}
+
+func TestCallWeapiJSONExplicitCodeZeroAndUTF8Preview(t *testing.T) {
+	ApplyProxyMode("direct")
+	var respBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm failed: %v", err)
+		}
+		if k := r.FormValue("encSecKey"); len(k) != 256 {
+			t.Fatalf("expected 256-char encSecKey, got %d", len(k))
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(respBody))
+	}))
+	defer srv.Close()
+
+	respBody = `{"code":0,"message":"explicit zero"}`
+	code, _, err := callWeapiJSON(srv.URL, map[string]any{"id": 1})
+	if err != nil {
+		t.Fatalf("unexpected error on explicit code 0 JSON: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("expected code 0, got %d", code)
+	}
+
+	respBody = `{"ok":true}`
+	code, _, err = callWeapiJSON(srv.URL, map[string]any{"id": 2})
+	if err != nil {
+		t.Fatalf("unexpected error on omitted code JSON: %v", err)
+	}
+	if code != http.StatusOK {
+		t.Fatalf("expected HTTP status 200 when code omitted, got %d", code)
+	}
+
+	respBody = strings.Repeat("网关错误", 50)
+	_, _, err = callWeapiJSON(srv.URL, map[string]any{"id": 3})
+	if err == nil {
+		t.Fatalf("expected error on non-JSON UTF-8 response")
+	}
+	if !utf8.ValidString(err.Error()) {
+		t.Fatalf("non-JSON preview produced invalid UTF-8: %q", err.Error())
+	}
+	if !strings.HasSuffix(err.Error(), "...") {
+		t.Fatalf("expected truncated preview suffix '...', got %q", err.Error())
+	}
+}
+
+func TestPadEncSecKey(t *testing.T) {
+	m := map[string]string{"encSecKey": strings.Repeat("a", 254)}
+	padEncSecKey(m)
+	if len(m["encSecKey"]) != 256 || !strings.HasPrefix(m["encSecKey"], "00") {
+		t.Fatalf("unexpected padded encSecKey: len=%d prefix=%q", len(m["encSecKey"]), m["encSecKey"][:4])
+	}
+
+	full := strings.Repeat("b", 256)
+	m2 := map[string]string{"encSecKey": full}
+	padEncSecKey(m2)
+	if m2["encSecKey"] != full {
+		t.Fatalf("256-char encSecKey should remain unchanged")
+	}
+
+	m3 := map[string]string{"encSecKey": ""}
+	padEncSecKey(m3)
+	if m3["encSecKey"] != "" {
+		t.Fatalf("empty encSecKey should remain empty")
 	}
 }
 
@@ -150,41 +236,40 @@ func TestRawTrackAlbumArtistIDMapping(t *testing.T) {
 	}
 }
 
-func TestInitialProxyURLOrder(t *testing.T) {
-	proxyMu.Lock()
-	origEnv := make(map[string]envValue, len(initialProxyEnv))
-	for k, v := range initialProxyEnv {
-		origEnv[k] = v
+func TestInitialProxyURLDelegatesToConfig(t *testing.T) {
+	if got, want := InitialProxyURL(), config.InitialProxyURL(); got != want {
+		t.Fatalf("InitialProxyURL() = %q, want %q", got, want)
 	}
-	t.Cleanup(func() {
-		proxyMu.Lock()
-		initialProxyEnv = origEnv
-		proxyMu.Unlock()
-	})
+}
 
-	initialProxyEnv = map[string]envValue{
-		"ALL_PROXY":  {val: "socks5://127.0.0.1:1080", set: true},
-		"HTTP_PROXY": {val: "http://127.0.0.1:7891", set: true},
-		"https_proxy": {
-			val: "http://127.0.0.1:7890",
-			set: true,
-		},
+func TestNormalizeHTTPS(t *testing.T) {
+	if got := normalizeHTTPS("http://p1.music.126.net/a.jpg"); got != "https://p1.music.126.net/a.jpg" {
+		t.Fatalf("normalizeHTTPS http prefix = %q", got)
 	}
-	proxyMu.Unlock()
-
-	if got := InitialProxyURL(); got != "http://127.0.0.1:7890" {
-		t.Fatalf("InitialProxyURL() = %q, want http://127.0.0.1:7890", got)
+	in := "https://cdn.example.com/proxy?next=http://inner.example.com"
+	if got := normalizeHTTPS(in); got != in {
+		t.Fatalf("normalizeHTTPS modified inner http://: got %q", got)
 	}
+}
 
-	proxyMu.Lock()
-	initialProxyEnv = map[string]envValue{
-		"HTTPS_PROXY": {val: "   ", set: true},
-		"all_proxy":   {val: " socks5://127.0.0.1:1080 ", set: true},
+func TestManipulatePlaylistValidation(t *testing.T) {
+	c := NewClient(nil)
+	c.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		t.Fatalf("unexpected HTTP request %s for invalid ManipulatePlaylist input", r.URL.Path)
+		return nil, nil
+	})}
+
+	if err := c.ManipulatePlaylist("move", 10, 20); err == nil {
+		t.Fatalf("expected error for invalid op")
 	}
-	proxyMu.Unlock()
-
-	if got := InitialProxyURL(); got != "socks5://127.0.0.1:1080" {
-		t.Fatalf("InitialProxyURL() = %q, want socks5://127.0.0.1:1080", got)
+	if err := c.ManipulatePlaylist("", 10, 20); err == nil {
+		t.Fatalf("expected error for empty op")
+	}
+	if err := c.ManipulatePlaylist("add", 0, 20); err == nil {
+		t.Fatalf("expected error for pid <= 0")
+	}
+	if err := c.ManipulatePlaylist("del", 10, 0); err == nil {
+		t.Fatalf("expected error for trackID <= 0")
 	}
 }
 
@@ -209,53 +294,57 @@ func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func TestPlaylistDetailMetadataAndChunkedTracks(t *testing.T) {
-	origTransport := http.DefaultTransport
-	t.Cleanup(func() {
-		http.DefaultTransport = origTransport
-	})
-
-	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		var body string
-		switch {
-		case strings.Contains(r.URL.Path, "/weapi/v6/playlist/detail"):
-			body = `{
-				"code": 200,
-				"playlist": {
-					"id": 9901,
-					"name": "Chill Mix",
-					"coverImgUrl": "http://p1.music.126.net/cover.jpg",
-					"trackCount": 2,
-					"creator": {"nickname": "Alice"},
-					"tracks": [
-						{"id": 101, "name": "Song 1", "alia": ["A1"], "dt": 180000, "ar": [{"id": 1, "name": "Art 1"}], "al": {"id": 10, "name": "Alb 1", "picUrl": "http://p1.music.126.net/1.jpg"}}
-					],
-					"trackIds": [{"id": 101}, {"id": 202}]
-				}
-			}`
-		case strings.Contains(r.URL.Path, "/weapi/v3/song/detail"):
-			body = `{
-				"code": 200,
-				"songs": [
-					{"id": 101, "name": "Song 1", "alia": ["A1"], "dt": 180000, "ar": [{"id": 1, "name": "Art 1"}], "al": {"id": 10, "name": "Alb 1", "picUrl": "http://p1.music.126.net/1.jpg"}},
-					{"id": 202, "name": "Song 2", "tns": ["Trans 2"], "dt": 210000, "ar": [{"id": 2, "name": "Art 2"}], "al": {"id": 20, "name": "Alb 2", "picUrl": "http://p1.music.126.net/2.jpg"}}
-				]
-			}`
-		default:
-			return &http.Response{
-				StatusCode: http.StatusNotFound,
-				Body:       io.NopCloser(strings.NewReader(`{"code":404}`)),
-				Header:     make(http.Header),
-			}, nil
+func jsonResponse(status int, body string, cookies ...*http.Cookie) *http.Response {
+	hdr := make(http.Header)
+	for _, ck := range cookies {
+		if ck != nil {
+			hdr.Add("Set-Cookie", ck.String())
 		}
-		return &http.Response{
-			StatusCode: http.StatusOK,
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Header:     make(http.Header),
-		}, nil
-	})
+	}
+	return &http.Response{
+		StatusCode: status,
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Header:     hdr,
+	}
+}
 
+func TestPlaylistDetailMetadataAndChunkedTracks(t *testing.T) {
 	c := NewClient(nil)
+	var songDetailCalls int
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var body string
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/v6/playlist/detail"):
+				body = `{
+					"code": 200,
+					"playlist": {
+						"id": 9901,
+						"name": "Chill Mix",
+						"coverImgUrl": "http://p1.music.126.net/cover.jpg",
+						"trackCount": 2,
+						"creator": {"nickname": "Alice"},
+						"tracks": [
+							{"id": 101, "name": "Song 1", "alia": ["A1"], "dt": 180000, "ar": [{"id": 1, "name": "Art 1"}], "al": {"id": 10, "name": "Alb 1", "picUrl": "http://p1.music.126.net/1.jpg"}}
+						],
+						"trackIds": [{"id": 101}, {"id": 202}]
+					}
+				}`
+			case strings.Contains(r.URL.Path, "/weapi/v3/song/detail"):
+				songDetailCalls++
+				body = `{
+					"code": 200,
+					"songs": [
+						{"id": 202, "name": "Song 2", "tns": ["Trans 2"], "dt": 210000, "ar": [{"id": 2, "name": "Art 2"}], "al": {"id": 20, "name": "Alb 2", "picUrl": "http://p1.music.126.net/2.jpg"}}
+					]
+				}`
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+			return jsonResponse(http.StatusOK, body), nil
+		}),
+	}
+
 	detail, err := c.PlaylistDetail(9901)
 	if err != nil {
 		t.Fatalf("PlaylistDetail failed: %v", err)
@@ -273,6 +362,9 @@ func TestPlaylistDetailMetadataAndChunkedTracks(t *testing.T) {
 	if detail.Tracks[0].Alias != "A1" || detail.Tracks[1].Alias != "Trans 2" {
 		t.Fatalf("unexpected track aliases: %+v", detail.Tracks)
 	}
+	if songDetailCalls != 1 {
+		t.Fatalf("expected 1 song/detail call, got %d", songDetailCalls)
+	}
 
 	tracks, err := c.PlaylistTracks(9901)
 	if err != nil {
@@ -281,4 +373,350 @@ func TestPlaylistDetailMetadataAndChunkedTracks(t *testing.T) {
 	if len(tracks) != 2 || tracks[1].ID != 202 {
 		t.Fatalf("unexpected PlaylistTracks result: %+v", tracks)
 	}
+}
+
+func TestPlaylistDetailDedupSkipsExistingTracks(t *testing.T) {
+	c := NewClient(nil)
+	var songDetailCalls int
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/weapi/v6/playlist/detail") {
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"playlist": {
+						"id": 55,
+						"name": "All Inline",
+						"tracks": [
+							{"id": 101, "name": "One", "dt": 1000},
+							{"id": 102, "name": "Two", "dt": 1000}
+						],
+						"trackIds": [{"id": 101}, {"id": 102}, {"id": 101}]
+					}
+				}`), nil
+			}
+			if strings.Contains(r.URL.Path, "/weapi/v3/song/detail") {
+				songDetailCalls++
+			}
+			return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+		}),
+	}
+
+	detail, err := c.PlaylistDetail(55)
+	if err != nil {
+		t.Fatalf("PlaylistDetail failed: %v", err)
+	}
+	if songDetailCalls != 0 {
+		t.Fatalf("expected 0 song/detail calls when all trackIds exist in byID, got %d", songDetailCalls)
+	}
+	if len(detail.Tracks) != 3 || detail.Tracks[0].ID != 101 || detail.Tracks[1].ID != 102 || detail.Tracks[2].ID != 101 {
+		t.Fatalf("unexpected track order: %+v", detail.Tracks)
+	}
+}
+
+func TestResolveSongStreamAndCancel(t *testing.T) {
+	c := NewClient(nil)
+	var v1Calls int
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/song/enhance/player/url/v1"):
+				v1Calls++
+				if v1Calls == 1 {
+					return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"","type":""}]}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": [{
+						"url": "https://cdn.example.com/trial.flac",
+						"type": "flac",
+						"level": "lossless",
+						"freeTrialInfo": {"start": 0, "end": 30}
+					}]
+				}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	}
+
+	res, err := c.ResolveSongStream(context.Background(), 1234, "hires")
+	if err != nil {
+		t.Fatalf("ResolveSongStream failed: %v", err)
+	}
+	if res.URL != "https://cdn.example.com/trial.flac" || res.Ext != "flac" || res.ActualQuality != "lossless" || !res.IsTrial {
+		t.Fatalf("unexpected ResolvedStream: %+v", res)
+	}
+
+	// Null freeTrialInfo and empty level fallback to tier level.
+	v1Calls = 0
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			v1Calls++
+			return jsonResponse(http.StatusOK, `{
+				"code": 200,
+				"data": [{
+					"url": "https://cdn.example.com/full.mp3",
+					"type": "mp3",
+					"level": "",
+					"freeTrialInfo": null
+				}]
+			}`), nil
+		}),
+	}
+
+	res2, err := c.ResolveSongStream(context.Background(), 5678, "exhigh")
+	if err != nil {
+		t.Fatalf("ResolveSongStream failed: %v", err)
+	}
+	if res2.ActualQuality != "exhigh" || res2.IsTrial || res2.Ext != "mp3" {
+		t.Fatalf("unexpected non-trial ResolvedStream: %+v", res2)
+	}
+
+	u, ext, err := c.SongURL(5678, "exhigh")
+	if err != nil || u != res2.URL || ext != "mp3" {
+		t.Fatalf("SongURL mismatch: (%q, %q, %v)", u, ext, err)
+	}
+
+	// Context cancellation prevents tier requests.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	v1Calls = 0
+	if _, err := c.ResolveSongStream(canceledCtx, 9999, "jymaster"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if v1Calls != 0 {
+		t.Fatalf("expected 0 requests on canceled ctx, got %d", v1Calls)
+	}
+}
+
+func TestRefreshLikesEpochAndPendingTTL(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	c := NewClient(nil)
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/song/like/get"):
+				select {
+				case <-started:
+				default:
+					close(started)
+				}
+				<-release
+				return jsonResponse(http.StatusOK, `{"code":200,"ids":[10,20]}`), nil
+			case strings.Contains(r.URL.Path, "/weapi/logout"):
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			case strings.Contains(r.URL.Path, "/weapi/radio/like"):
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	}
+
+	// 1. In-flight RefreshLikes interrupted by Logout must discard stale likes.
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- c.RefreshLikes(100)
+	}()
+	<-started
+	c.Logout()
+	close(release)
+	if err := <-errCh; err != nil {
+		t.Fatalf("RefreshLikes failed: %v", err)
+	}
+	if c.IsLiked(10) || c.IsLiked(20) {
+		t.Fatalf("expected RefreshLikes from old authEpoch to be discarded after Logout")
+	}
+
+	// 2. Unexpired pendingLikes from SetLike overlay stale RefreshLikes; expired entries do not.
+	c2 := NewClient(nil)
+	c2.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/radio/like"):
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			case strings.Contains(r.URL.Path, "/weapi/song/like/get"):
+				// Server returns stale [20, 30]: missing 10 (just liked), still containing 20 (just unliked).
+				return jsonResponse(http.StatusOK, `{"code":200,"ids":[20,30]}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	}
+	if err := c2.SetLike(10, true); err != nil {
+		t.Fatalf("SetLike(10, true) failed: %v", err)
+	}
+	if err := c2.SetLike(20, false); err != nil {
+		t.Fatalf("SetLike(20, false) failed: %v", err)
+	}
+	c2.likeMu.Lock()
+	c2.pendingLikes[99] = pendingLike{liked: true, until: time.Now().Add(-time.Second)}
+	c2.likeMu.Unlock()
+
+	if err := c2.RefreshLikes(100); err != nil {
+		t.Fatalf("RefreshLikes failed: %v", err)
+	}
+	if !c2.IsLiked(10) {
+		t.Fatalf("expected pending like for 10 to survive stale RefreshLikes")
+	}
+	if c2.IsLiked(20) {
+		t.Fatalf("expected pending unlike for 20 to suppress stale RefreshLikes")
+	}
+	if !c2.IsLiked(30) {
+		t.Fatalf("expected server like 30 to be present")
+	}
+	if c2.IsLiked(99) {
+		t.Fatalf("expected expired pendingLike 99 to be ignored")
+	}
+}
+
+func TestPaginationUserPlaylistsAlbumsArtists(t *testing.T) {
+	c := NewClient(nil)
+	var plCalls, albCalls, artCalls int
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/user/playlist"):
+				plCalls++
+				if plCalls == 1 {
+					return jsonResponse(http.StatusOK, `{"code":200,"more":true,"playlist":[{"id":1,"name":"P1"},{"id":2,"name":"P2"}]}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"code":200,"more":false,"playlist":[{"id":2,"name":"P2 dup"},{"id":3,"name":"P3"}]}`), nil
+			case strings.Contains(r.URL.Path, "/weapi/album/sublist"):
+				albCalls++
+				if albCalls == 1 {
+					return jsonResponse(http.StatusOK, `{"code":200,"hasMore":true,"data":[{"id":11,"name":"A1"}]}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"code":200,"hasMore":false,"data":[{"id":12,"name":"A2"}]}`), nil
+			case strings.Contains(r.URL.Path, "/weapi/artist/sublist"):
+				artCalls++
+				if artCalls == 1 {
+					return jsonResponse(http.StatusOK, `{"code":200,"more":true,"data":[{"id":21,"name":"Art1"}]}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"code":200,"hasMore":false,"data":[{"id":22,"name":"Art2"}]}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	}
+
+	pls, err := c.UserPlaylists(7)
+	if err != nil {
+		t.Fatalf("UserPlaylists failed: %v", err)
+	}
+	if plCalls != 2 || len(pls) != 3 {
+		t.Fatalf("UserPlaylists: calls=%d len=%d (%+v)", plCalls, len(pls), pls)
+	}
+
+	albs, err := c.SubscribedAlbums(100, 0)
+	if err != nil {
+		t.Fatalf("SubscribedAlbums(100, 0) failed: %v", err)
+	}
+	if albCalls != 2 || len(albs) != 2 {
+		t.Fatalf("SubscribedAlbums(100, 0): calls=%d len=%d", albCalls, len(albs))
+	}
+
+	// Single-page explicit limit < 100 or offset > 0 should not paginate.
+	albCalls = 0
+	albsSmall, err := c.SubscribedAlbums(50, 0)
+	if err != nil || albCalls != 1 || len(albsSmall) != 1 {
+		t.Fatalf("SubscribedAlbums(50, 0): calls=%d len=%d err=%v", albCalls, len(albsSmall), err)
+	}
+	albCalls = 0
+	albsOff, err := c.SubscribedAlbums(100, 100)
+	if err != nil || albCalls != 1 || len(albsOff) != 1 {
+		t.Fatalf("SubscribedAlbums(100, 100): calls=%d len=%d err=%v", albCalls, len(albsOff), err)
+	}
+
+	arts, err := c.SubscribedArtists(100, 0)
+	if err != nil {
+		t.Fatalf("SubscribedArtists(100, 0) failed: %v", err)
+	}
+	if artCalls != 2 || len(arts) != 2 {
+		t.Fatalf("SubscribedArtists(100, 0): calls=%d len=%d", artCalls, len(arts))
+	}
+}
+
+func TestCheckQRLoginNoCookiePollutionAndMerge(t *testing.T) {
+	t.Setenv("MUSICFOX_DATA_DIR", t.TempDir())
+	jar, err := config.NewPersistentCookieJar()
+	if err != nil {
+		t.Fatalf("NewPersistentCookieJar failed: %v", err)
+	}
+	musicURL, _ := url.Parse("https://music.163.com")
+	jar.SetCookies(musicURL, []*http.Cookie{
+		{Name: "MUSIC_U", Value: "user-token"},
+		{Name: "os", Value: "ios"},
+	})
+
+	c := NewClient(jar)
+	var seenQRCookies []string
+	var seenAccountCookies []string
+	c.httpClient = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			cookieHdr := r.Header.Get("Cookie")
+			switch {
+			case strings.Contains(r.URL.Path, "/weapi/login/qrcode/client/login"):
+				seenQRCookies = append(seenQRCookies, cookieHdr)
+				return jsonResponse(http.StatusOK, `{"code":803,"message":"ok"}`,
+					&http.Cookie{Name: "__csrf", Value: "csrf-val", Path: "/"},
+				), nil
+			case strings.Contains(r.URL.Path, "/weapi/nuser/account/get"):
+				seenAccountCookies = append(seenAccountCookies, cookieHdr)
+				return jsonResponse(http.StatusOK, `{"code":200,"profile":{"userId":42,"nickname":"Tester","avatarUrl":"http://p1.music.126.net/a.jpg"}}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	}
+
+	res, err := c.CheckQRLogin("qr-key-1")
+	if err != nil {
+		t.Fatalf("CheckQRLogin failed: %v", err)
+	}
+	if res.Code != 803 || res.Profile == nil || res.Profile.UserID != 42 {
+		t.Fatalf("unexpected CheckQRLogin result: %+v", res)
+	}
+	if len(seenQRCookies) != 1 {
+		t.Fatalf("expected 1 QR check request, got %d", len(seenQRCookies))
+	}
+	qrHdr := seenQRCookies[0]
+	if !strings.Contains(qrHdr, "os=pc") || strings.Contains(qrHdr, "os=ios") || strings.Count(qrHdr, "os=") != 1 {
+		t.Fatalf("expected single overridden os=pc cookie, got %q", qrHdr)
+	}
+	if !strings.Contains(qrHdr, "MUSIC_U=user-token") {
+		t.Fatalf("expected jar MUSIC_U cookie preserved on request, got %q", qrHdr)
+	}
+	if len(seenAccountCookies) != 1 || !strings.Contains(seenAccountCookies[0], "__csrf=csrf-val") {
+		t.Fatalf("expected response Set-Cookie persisted for subsequent requests, got %v", seenAccountCookies)
+	}
+
+	persisted := make(map[string]string)
+	for _, ck := range jar.Cookies(musicURL) {
+		persisted[ck.Name] = ck.Value
+	}
+	if persisted["os"] != "ios" {
+		t.Fatalf("persistent jar 'os' was polluted: got %q, want ios", persisted["os"])
+	}
+	if _, hasNMTID := persisted["NMTID"]; hasNMTID {
+		t.Fatalf("persistent jar was polluted with synthetic NMTID")
+	}
+	if persisted["__csrf"] != "csrf-val" || persisted["MUSIC_U"] != "user-token" {
+		t.Fatalf("unexpected persisted cookies: %v", persisted)
+	}
+
+	// Verify concurrent NewClient + cookieJar calls are race-free.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cl := NewClient(jar)
+			_ = cl.cookieJar()
+			_ = fmt.Sprintf("%p", cl)
+		}(i)
+	}
+	wg.Wait()
 }

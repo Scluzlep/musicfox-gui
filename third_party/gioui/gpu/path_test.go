@@ -105,3 +105,27 @@ func TestFBOSetGrowAndShrink(t *testing.T) {
 		t.Fatalf("expected delete to release remaining texture and clear fbos")
 	}
 }
+
+func TestFBOSetZeroDimensionClamp(t *testing.T) {
+	dev := &mockDevice{maxTexSize: 8192}
+	var set fboSet
+
+	set.resize(dev, driver.TextureFormatFloat, []image.Point{
+		{X: 100, Y: 0},
+		{X: 0, Y: 50},
+	})
+	if len(dev.allocs) != 2 {
+		t.Fatalf("expected 2 texture allocations, got %d", len(dev.allocs))
+	}
+	for i, tex := range dev.allocs {
+		if tex.w < 1 || tex.h < 1 {
+			t.Fatalf("alloc %d had non-positive dimensions %dx%d", i, tex.w, tex.h)
+		}
+	}
+	if set.fbos[0].size != image.Pt(105, 1) {
+		t.Fatalf("fbo 0 size = %v, want (105,1)", set.fbos[0].size)
+	}
+	if set.fbos[1].size != image.Pt(1, 52) {
+		t.Fatalf("fbo 1 size = %v, want (1,52)", set.fbos[1].size)
+	}
+}

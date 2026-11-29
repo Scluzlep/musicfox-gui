@@ -225,7 +225,12 @@ func resolveAccentColor(accentSpec string, dark bool, sysAccent color.NRGBA, sys
 
 func paletteForThemeWithAccent(theme, accentSpec string, sysAccent color.NRGBA, sysAccentOK bool, albumAccent color.NRGBA, albumAccentOK bool) ThemePalette {
 	var pal ThemePalette
-	if resolveEffectiveDark(theme, win32.IsSystemDarkMode()) {
+	normTheme := strings.ToLower(strings.TrimSpace(theme))
+	sysDark := false
+	if normTheme != "dark" && normTheme != "light" {
+		sysDark = win32.IsSystemDarkMode()
+	}
+	if resolveEffectiveDark(normTheme, sysDark) {
 		pal = darkPalette()
 	} else {
 		pal = lightPalette()
@@ -712,11 +717,16 @@ func UpdateThemeFont(th *material.Theme, uiFontFamily string) {
 	applyFontsToTheme(th, uiFontFamily, 400, "", 600)
 }
 
-func NewTheme(uiFontFamily string) *material.Theme {
+func NewThemeWithFonts(uiFam string, uiWeight int, lyricFam string, lyricWeight int) (*material.Theme, font.Typeface, font.Typeface) {
 	th := material.NewTheme()
-	applyFontsToTheme(th, uiFontFamily, 400, "", 600)
+	uiTF, lyricTF := applyFontsToTheme(th, uiFam, uiWeight, lyricFam, lyricWeight)
 	th.TextSize = 14
 	applyThemePalette(th, lightPalette())
+	return th, uiTF, lyricTF
+}
+
+func NewTheme(uiFontFamily string) *material.Theme {
+	th, _, _ := NewThemeWithFonts(uiFontFamily, 400, "", 600)
 	return th
 }
 

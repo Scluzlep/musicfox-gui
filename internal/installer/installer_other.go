@@ -33,6 +33,7 @@ type UninstallOptions struct {
 	RegisterWindows bool
 	SkipStopDaemon  bool
 	PurgeData       bool
+	DeferSelfDelete bool
 	SelfExePath     string
 	OnProgress      func(pct int, msg string)
 }
@@ -56,7 +57,13 @@ func DefaultDesktopDir() string { return "" }
 
 func Install(InstallOptions) error { return errUnsupported }
 
+func ResolveUninstallTarget(installDir, selfExePath string) (string, string, bool, error) {
+	return "", "", false, errUnsupported
+}
+
 func Uninstall(UninstallOptions) error { return errUnsupported }
+
+func ScheduleSelfDelete(uninstallExe, absInstallDir string) error { return errUnsupported }
 
 func BrowseInstallDir(string, string) (string, bool) { return "", false }
 

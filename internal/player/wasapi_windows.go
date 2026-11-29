@@ -337,10 +337,13 @@ func (s *wasapiSink) runLoop(readyCh chan<- error) {
 
 		var dev *wasapiIMMDevice
 		var err error
+		usedExplicit := false
 		if wantDev != "" && wantDev != "default" {
 			dev, err = enum.GetDevice(wantDev)
 			if err != nil {
 				dev = nil
+			} else {
+				usedExplicit = true
 			}
 		}
 		if dev == nil {
@@ -349,11 +352,20 @@ func (s *wasapiSink) runLoop(readyCh chan<- error) {
 				return err
 			}
 		}
-		defer dev.Release()
 
 		actualID, _ := dev.GetId()
 
 		cl, frames, rc, err := activateAndInitClient(dev, wantEnh, s.sampleReadyEvent)
+		if err != nil && usedExplicit {
+			dev.Release()
+			dev, err = enum.GetDefaultAudioEndpoint(eRender, eConsole)
+			if err != nil {
+				return err
+			}
+			actualID, _ = dev.GetId()
+			cl, frames, rc, err = activateAndInitClient(dev, wantEnh, s.sampleReadyEvent)
+		}
+		dev.Release()
 		if err != nil {
 			return err
 		}

@@ -264,9 +264,14 @@ func collectRegistryFontItems() []regFontItem {
 		names, err := k.ReadValueNames(0)
 		if err == nil {
 			for _, name := range names {
-				val, _, err := k.GetStringValue(name)
+				val, valType, err := k.GetStringValue(name)
 				if err != nil {
 					continue
+				}
+				if valType == registry.EXPAND_SZ {
+					if expanded, expErr := registry.ExpandString(val); expErr == nil {
+						val = expanded
+					}
 				}
 				if p, ok := resolveFontPathCandidate(val, sysFontsDir, localFontsDir); ok {
 					items = append(items, regFontItem{
@@ -404,10 +409,10 @@ func parseSingleSFNTMetadata(f *os.File, path string, faceIdx int, baseOff int64
 	var weight uint16 = 400
 	var isBold, isItalic bool
 	if os2Off > 0 && os2Len >= 6 {
-		readLen := int(os2Len)
-		if readLen > 64 {
-			readLen = 64
+		if os2Len > 64 {
+			os2Len = 64
 		}
+		readLen := int(os2Len)
 		buf := make([]byte, readLen)
 		if _, err := f.ReadAt(buf, os2Off); err == nil {
 			weight = binary.BigEndian.Uint16(buf[4:6])

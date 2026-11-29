@@ -95,28 +95,40 @@ func cloneNormalizedCookie(c *http.Cookie, now time.Time) (*http.Cookie, bool) {
 func (p *PersistentCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.jar.SetCookies(u, cookies)
-	if u != nil {
-		now := time.Now()
-		origin := u.Scheme + "://" + u.Host
-		if origin == "://" {
-			origin = u.String()
+	if u == nil {
+		p.jar.SetCookies(u, cookies)
+		p.saveLocked()
+		return
+	}
+	now := time.Now()
+	origin := u.Scheme + "://" + u.Host
+	if origin == "://" {
+		origin = u.String()
+	}
+	jarBatch := make([]*http.Cookie, 0, len(cookies))
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
 		}
-		for _, c := range cookies {
-			if c == nil || c.Name == "" {
-				continue
-			}
-			key := cookieStorageKey(u, c)
-			cp, valid := cloneNormalizedCookie(c, now)
-			if !valid {
-				delete(p.stored, key)
-				continue
-			}
-			p.stored[key] = storedCookie{
-				originURL: origin,
-				cookie:    cp,
-			}
+		jarCopy := *c
+		if jarCopy.Path == "" {
+			jarCopy.Path = "/"
 		}
+		jarBatch = append(jarBatch, &jarCopy)
+
+		key := cookieStorageKey(u, c)
+		cp, valid := cloneNormalizedCookie(c, now)
+		if !valid {
+			delete(p.stored, key)
+			continue
+		}
+		p.stored[key] = storedCookie{
+			originURL: origin,
+			cookie:    cp,
+		}
+	}
+	if len(jarBatch) > 0 {
+		p.jar.SetCookies(u, jarBatch)
 	}
 	p.saveLocked()
 }
@@ -232,12 +244,5 @@ func (p *PersistentCookieJar) saveLocked() {
 	if err != nil {
 		return
 	}
-	tmp := p.path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return
-	}
-	if err := os.Rename(tmp, p.path); err != nil {
-		_ = os.Remove(p.path)
-		_ = os.Rename(tmp, p.path)
-	}
+	_ = WriteBytesAtomic(p.path, data)
 }

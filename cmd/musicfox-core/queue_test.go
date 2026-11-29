@@ -181,3 +181,47 @@ func TestQueueModeSwitchingAndResolveOrigIndex(t *testing.T) {
 		t.Fatalf("ResolveOrigIndex(0) resolved to %d (%v), want 'a'", resolved, ok)
 	}
 }
+
+func TestQueueRemoveActiveIndexInShuffleUpdatesOrigAndPersistedOrder(t *testing.T) {
+	orig := makeTracks("a", "b", "c", "d")
+	shuffled := []protocol.Track{orig[2], orig[0], orig[3], orig[1]} // c, a, d, b
+
+	var q playbackQueue
+	q.LoadPersisted(orig, shuffled, 0, "list")
+	if got := trackNames(q.Active("list")); got != "abcd" {
+		t.Fatalf("list mode Active = %q, want abcd", got)
+	}
+	if got := trackNames(q.Shuffled()); got != "cadb" {
+		t.Fatalf("list mode Shuffled = %q, want cadb", got)
+	}
+
+	// Switch to shuffle, remove 'a' at active index 1 (currently playing 'c' at 0).
+	q.LoadPersisted(orig, shuffled, 0, "shuffle")
+	wasCur, nextIdx, empty := q.RemoveActiveIndex(1, "shuffle")
+	if wasCur || nextIdx != 0 || empty {
+		t.Fatalf("RemoveActiveIndex(1) = (%v, %d, %v), want (false, 0, false)", wasCur, nextIdx, empty)
+	}
+	if got := trackNames(q.Active("shuffle")); got != "cdb" {
+		t.Fatalf("shuffled after remove = %q, want cdb", got)
+	}
+	if got := trackNames(q.Orig()); got != "bcd" {
+		t.Fatalf("orig after remove in shuffle = %q, want bcd", got)
+	}
+	cur, _ := q.Current("shuffle")
+	if origIdx := q.OrigIndexFor(cur, "shuffle"); origIdx != 1 {
+		t.Fatalf("OrigIndexFor(c) after removing 'a' = %d, want 1", origIdx)
+	}
+
+	// Remove active index 0 ('c') -> advances to 'd' (now index 0 in shuffle, index 1 in orig 'bd').
+	wasCur, nextIdx, empty = q.RemoveActiveIndex(0, "shuffle")
+	if !wasCur || nextIdx != 0 || empty {
+		t.Fatalf("RemoveActiveIndex(0) = (%v, %d, %v), want (true, 0, false)", wasCur, nextIdx, empty)
+	}
+	if got := trackNames(q.Orig()); got != "bd" {
+		t.Fatalf("orig after removing c = %q, want bd", got)
+	}
+	cur, _ = q.Current("shuffle")
+	if cur.Name != "d" || q.OrigIndexFor(cur, "shuffle") != 1 {
+		t.Fatalf("current=%v origIdx=%d, want d at origIdx 1", cur, q.OrigIndexFor(cur, "shuffle"))
+	}
+}

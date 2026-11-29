@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,8 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 var (
@@ -39,6 +42,7 @@ var (
 	procGetWindowThreadProcessId                = user32.NewProc("GetWindowThreadProcessId")
 	procAllowSetForegroundWindow                = user32.NewProc("AllowSetForegroundWindow")
 	procBringWindowToTop                        = user32.NewProc("BringWindowToTop")
+	procShowWindowAsync                         = user32.NewProc("ShowWindowAsync")
 	procIsIconic                                = user32.NewProc("IsIconic")
 	procGetForegroundWindow                     = user32.NewProc("GetForegroundWindow")
 	procSendMessageW                            = user32.NewProc("SendMessageW")
@@ -168,6 +172,24 @@ func IsElevated() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
+func buildElevatedRelaunchArgs(pid int, dataDir string, reopenUI bool) string {
+	args := []string{
+		"--elevated-relaunch",
+		fmt.Sprintf("--wait-pid=%d", pid),
+	}
+	if trimmed := strings.TrimSpace(dataDir); trimmed != "" {
+		args = append(args, "--data-dir="+trimmed)
+	}
+	if reopenUI {
+		args = append(args, "--reopen-ui")
+	}
+	escaped := make([]string, len(args))
+	for i, a := range args {
+		escaped[i] = syscall.EscapeArg(a)
+	}
+	return strings.Join(escaped, " ")
+}
+
 func RestartAsAdmin() error {
 	exe, err := os.Executable()
 	if err != nil {
@@ -177,10 +199,25 @@ func RestartAsAdmin() error {
 	if err != nil {
 		return err
 	}
-	verbPtr, _ := windows.UTF16PtrFromString("runas")
-	filePtr, _ := windows.UTF16PtrFromString(exe)
-	argPtr, _ := windows.UTF16PtrFromString("--elevated-relaunch")
-	dirPtr, _ := windows.UTF16PtrFromString(filepath.Dir(exe))
+	dataDir, _ := config.DataDir()
+	argStr := buildElevatedRelaunchArgs(os.Getpid(), dataDir, HasMusicFoxUIWindow("MusicFox"))
+
+	verbPtr, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return err
+	}
+	filePtr, err := windows.UTF16PtrFromString(exe)
+	if err != nil {
+		return err
+	}
+	argPtr, err := windows.UTF16PtrFromString(argStr)
+	if err != nil {
+		return err
+	}
+	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(exe))
+	if err != nil {
+		return err
+	}
 	return windows.ShellExecute(0, verbPtr, filePtr, argPtr, dirPtr, windows.SW_SHOWNORMAL)
 }
 
@@ -220,19 +257,15 @@ func StartGUIProcess(exePath string, args ...string) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
-// EnsureWindowVisibleAndForeground restores or shows hwnd and brings it to the foreground.
+// EnsureWindowVisibleAndForeground asynchronously restores or shows hwnd and brings it to the foreground.
 func EnsureWindowVisibleAndForeground(hwnd uintptr) {
 	if hwnd == 0 {
 		return
 	}
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
-		_, _, _ = procShowWindow.Call(hwnd, 9) // SW_RESTORE
+		_, _, _ = procShowWindowAsync.Call(hwnd, 9) // SW_RESTORE
 	} else {
-		_, _, _ = procShowWindow.Call(hwnd, 1) // SW_SHOWNORMAL
-		_, _, _ = procShowWindow.Call(hwnd, 5) // SW_SHOW
-	}
-	if procBringWindowToTop.Find() == nil {
-		_, _, _ = procBringWindowToTop.Call(hwnd)
+		_, _, _ = procShowWindowAsync.Call(hwnd, 5) // SW_SHOW
 	}
 	_, _, _ = procSetForegroundWindow.Call(hwnd)
 }
@@ -258,21 +291,16 @@ var (
 		if st == nil || hwnd == 0 {
 			return 1
 		}
-		var buf [256]uint16
-		n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-		if n == 0 || windows.UTF16ToString(buf[:n]) != st.title {
-			return 1
-		}
 		var pid uint32
 		_, _, _ = procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		if pid == 0 {
+		if pid == 0 || pid == uint32(os.Getpid()) {
 			return 1
 		}
 		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 		if err != nil {
 			return 1
 		}
-		var exeBuf [windows.MAX_PATH]uint16
+		var exeBuf [1024]uint16
 		sz := uint32(len(exeBuf))
 		qErr := windows.QueryFullProcessImageName(h, 0, &exeBuf[0], &sz)
 		_ = windows.CloseHandle(h)
@@ -281,6 +309,11 @@ var (
 		}
 		exeName := filepath.Base(windows.UTF16ToString(exeBuf[:sz]))
 		if !strings.EqualFold(exeName, "musicfox-ui.exe") {
+			return 1
+		}
+		var buf [256]uint16
+		n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+		if n == 0 || windows.UTF16ToString(buf[:n]) != st.title {
 			return 1
 		}
 		st.foundHWND = hwnd
@@ -302,6 +335,12 @@ func findMusicFoxUIWindow(title string) (uintptr, uint32) {
 	return st.foundHWND, st.foundPID
 }
 
+// HasMusicFoxUIWindow reports whether a musicfox-ui.exe top-level window with title exists.
+func HasMusicFoxUIWindow(title string) bool {
+	hwnd, _ := findMusicFoxUIWindow(title)
+	return hwnd != 0
+}
+
 func FocusWindowByTitle(title string) bool {
 	hwnd, pid := findMusicFoxUIWindow(title)
 	if hwnd == 0 {
@@ -318,7 +357,9 @@ func SetAppUserModelID(appID string) {
 	if appID == "" || procSetCurrentProcessExplicitAppUserModelID.Find() != nil {
 		return
 	}
-	_, _, _ = procSetCurrentProcessExplicitAppUserModelID.Call(uintptr(unsafe.Pointer(utf16Ptr(appID))))
+	p := utf16Ptr(appID)
+	_, _, _ = procSetCurrentProcessExplicitAppUserModelID.Call(uintptr(unsafe.Pointer(p)))
+	runtime.KeepAlive(p)
 }
 
 func CloseWindowByTitle(title string) bool {
@@ -334,14 +375,24 @@ func CloseWindowByTitle(title string) bool {
 }
 
 func KillPID(pid int) {
-	if pid <= 0 {
+	if pid <= 0 || pid == os.Getpid() {
 		return
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, uint32(pid))
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, uint32(pid))
 	if err != nil {
 		return
 	}
 	defer windows.CloseHandle(h)
+
+	var exeBuf [1024]uint16
+	sz := uint32(len(exeBuf))
+	if err := windows.QueryFullProcessImageName(h, 0, &exeBuf[0], &sz); err != nil || sz == 0 {
+		return
+	}
+	exeName := filepath.Base(windows.UTF16ToString(exeBuf[:sz]))
+	if !strings.EqualFold(exeName, "musicfox-ui.exe") {
+		return
+	}
 	_ = windows.TerminateProcess(h, 0)
 }
 
@@ -591,7 +642,10 @@ func BrowseFolder(title, initialDir string) (string, bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	const coinitApartmentThreaded = 0x2
+	const (
+		coinitApartmentThreaded = 0x2
+		rpcEChangedMode         = 0x80010106
+	)
 	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
 	if hr == 0 || hr == 1 {
 		defer procCoUninitialize.Call()
@@ -612,11 +666,15 @@ func BrowseFolder(title, initialDir string) (string, bool) {
 		bifEditBox          = 0x0010
 		bifNewDialogStyle   = 0x0040
 	)
+	flags := uint32(bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle)
+	if uint32(hr) == rpcEChangedMode {
+		flags &^= bifNewDialogStyle
+	}
 	bi := browseInfoW{
 		hwndOwner:      owner,
 		pszDisplayName: &displayBuf[0],
 		lpszTitle:      titlePtr,
-		ulFlags:        bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle,
+		ulFlags:        flags,
 		lpfn:           browseFolderCB,
 		lParam:         uintptr(unsafe.Pointer(initPtr)),
 	}

@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -17,6 +16,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func withMockRegistryProxy(t *testing.T, proxy string) {
@@ -76,6 +76,8 @@ func TestParseProxyServerAndDetectProxyURL(t *testing.T) {
 		{"socks=127.0.0.1:1080", "socks5://127.0.0.1:1080"},
 		{"https://proxy.example.com:8443", "https://proxy.example.com:8443"},
 		{"socks5://127.0.0.1:10808", "socks5://127.0.0.1:10808"},
+		{"socks4://127.0.0.1:1080", ""},
+		{"socks4=127.0.0.1:1080", ""},
 		{"   ", ""},
 		{"http=", ""},
 	}
@@ -325,16 +327,156 @@ func TestExtractPortableZipSafety(t *testing.T) {
 		t.Fatalf("expected error when MusicFox.exe is missing")
 	}
 
-	// 4. Verify generated cmd script preserves user data and launches MusicFox.exe.
-	script := buildPortableApplyScript(`C:\Temp\staged`, `D:\Apps\MusicFox`)
+	// 4. Verify generated cmd script preserves user data and launches MusicFox.exe via env vars.
+	script := buildPortableApplyScript()
 	for _, mustContain := range []string{
 		"ping 127.0.0.1 -n 3",
-		"/XF portable.mode /XD data cache",
-		fmt.Sprintf(`"%s"`, `D:\Apps\MusicFox\MusicFox.exe`),
-		fmt.Sprintf(`rmdir /S /Q "%s"`, `C:\Temp\staged`),
+		`robocopy "%MF_STAGE%\." "%MF_DEST%\." /E /IS /IT /R:5 /W:1 /XF portable.mode /XD data cache`,
+		`start "" /D "%MF_DEST%\." "%MF_DEST%\MusicFox.exe"`,
+		`rmdir /S /Q "%MF_STAGE%\."`,
 	} {
 		if !strings.Contains(script, mustContain) {
 			t.Errorf("apply script missing %q:\n%s", mustContain, script)
 		}
+	}
+}
+
+func TestProxyTimeoutsStallFallbackAndParentCancel(t *testing.T) {
+	withMockRegistryProxy(t, "")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("HTTP_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+
+	prevMeta := proxyMetadataTimeout
+	prevHdr := proxyHeaderTimeout
+	prevStall := downloadStallTimeout
+	proxyMetadataTimeout = 120 * time.Millisecond
+	proxyHeaderTimeout = 120 * time.Millisecond
+	downloadStallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() {
+		proxyMetadataTimeout = prevMeta
+		proxyHeaderTimeout = prevHdr
+		downloadStallTimeout = prevStall
+	})
+
+	relPayload := githubRelease{
+		TagName: "v2.2.0",
+		Name:    "Release 2.2.0",
+		Assets: []githubAsset{
+			{Name: "MusicFox-Setup-2.2.0.exe", BrowserDownloadURL: "https://example.invalid/setup.exe", Size: 64},
+		},
+	}
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(relPayload)
+	}))
+	defer apiSrv.Close()
+
+	// 1. Metadata proxy hang triggers proxy child timeout and falls back to direct.
+	hangProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hangProxy.Close()
+
+	info, hasUpdate, err := checkLatestFromURL(context.Background(), apiSrv.URL, "v2.0.3", false, hangProxy.URL)
+	if err != nil || !hasUpdate || info.ViaProxy != "直连" {
+		t.Fatalf("expected direct fallback after proxy metadata timeout, info=%+v hasUpdate=%v err=%v", info, hasUpdate, err)
+	}
+
+	// 2. Streaming download: proxy stalls mid-body -> idle reader aborts -> falls back to direct.
+	exePayload := append([]byte("MZ\x90\x00"), bytes.Repeat([]byte("Z"), 60)...)
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/trickle.exe" {
+			// Trickle data every 40ms (< 150ms stall timeout) for >200ms total; must succeed.
+			fl, _ := w.(http.Flusher)
+			chunk := len(exePayload) / 4
+			for off := 0; off < len(exePayload); off += chunk {
+				end := min(off+chunk, len(exePayload))
+				_, _ = w.Write(exePayload[off:end])
+				if fl != nil {
+					fl.Flush()
+				}
+				time.Sleep(45 * time.Millisecond)
+			}
+			return
+		}
+		_, _ = w.Write(exePayload)
+	}))
+	defer directSrv.Close()
+
+	stallProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fl, _ := w.(http.Flusher)
+		_, _ = w.Write(exePayload[:8])
+		if fl != nil {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer stallProxy.Close()
+
+	dlPath, err := DownloadAsset(context.Background(), ReleaseInfo{
+		AssetName: "Stall-Fallback-2.2.0.exe",
+		AssetURL:  directSrv.URL + "/setup.exe",
+		AssetSize: int64(len(exePayload)),
+	}, stallProxy.URL, nil)
+	if err != nil {
+		t.Fatalf("DownloadAsset stall fallback failed: %v", err)
+	}
+	_ = os.Remove(dlPath)
+
+	// 3. Active slow trickle stream must NOT trigger stall timeout.
+	tricklePath, err := DownloadAsset(context.Background(), ReleaseInfo{
+		AssetName: "Trickle-2.2.0.exe",
+		AssetURL:  directSrv.URL + "/trickle.exe",
+		AssetSize: int64(len(exePayload)),
+	}, "", nil)
+	if err != nil {
+		t.Fatalf("DownloadAsset active trickle stream should succeed, got: %v", err)
+	}
+	_ = os.Remove(tricklePath)
+
+	// 4. Parent context cancellation must skip direct fallback.
+	parentCtx, cancel := context.WithCancel(context.Background())
+	var directHit atomic.Int32
+	directCountSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHit.Add(1)
+		_, _ = w.Write(exePayload)
+	}))
+	defer directCountSrv.Close()
+
+	cancelProxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+	}))
+	defer cancelProxy.Close()
+
+	if _, err := DownloadAsset(parentCtx, ReleaseInfo{
+		AssetName: "Parent-Cancel-2.2.0.exe",
+		AssetURL:  directCountSrv.URL + "/setup.exe",
+	}, cancelProxy.URL, nil); err == nil {
+		t.Fatal("expected error when parent ctx is canceled")
+	}
+	if directHit.Load() != 0 {
+		t.Fatalf("expected direct fallback to be skipped on parent cancel, directHit=%d", directHit.Load())
+	}
+}
+
+func TestBuildSetupApplyArgsAndWriteProbe(t *testing.T) {
+	got := buildSetupApplyArgs(`C:\Program Files\MusicFox`)
+	want := `/S --launch "--dir=C:\Program Files\MusicFox"`
+	if got != want {
+		t.Fatalf("buildSetupApplyArgs = %q, want %q", got, want)
+	}
+	if needsElevationForDir(t.TempDir()) {
+		t.Fatal("expected writable TempDir not to require elevation")
 	}
 }

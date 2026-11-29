@@ -50,7 +50,7 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          $ver = if ("${{ github.ref }}" -like 'refs/tags/v*') { "${{ github.ref_name }}" } else { "v2.0.2" }
+          $ver = if ("${{ github.ref }}" -like 'refs/tags/v*') { "${{ github.ref_name }}" } else { "v2.0.3" }
           ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length
 

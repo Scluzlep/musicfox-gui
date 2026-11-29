@@ -287,6 +287,8 @@ func (s *fboSet) resize(ctx driver.Device, format driver.TextureFormat, sizes []
 			if sz.X > maxDim {
 				sz.X = maxDim
 			}
+			sz.X = max(1, sz.X)
+			sz.Y = max(1, sz.Y)
 			tex, err := ctx.NewTexture(format, sz.X, sz.Y, driver.FilterNearest, driver.FilterNearest,
 				driver.BufferBindingTexture|driver.BufferBindingFramebuffer)
 			if err != nil {

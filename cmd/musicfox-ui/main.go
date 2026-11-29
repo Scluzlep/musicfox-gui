@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime/debug"
@@ -15,8 +14,8 @@ import (
 )
 
 func main() {
-	debug.SetMemoryLimit(160 << 20)
-	debug.SetGCPercent(85)
+	debug.SetMemoryLimit(120 << 20)
+	debug.SetGCPercent(65)
 
 	win32.EnableDPIAwareness()
 	win32.SetAppUserModelID(win32.AppUserModelID)
@@ -27,12 +26,6 @@ func main() {
 	}
 	if cfg.ProxyMode != "system" {
 		_ = os.Setenv("MUSICFOX_PROXY_MODE", "direct")
-		for _, k := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"} {
-			_ = os.Unsetenv(k)
-		}
-		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr.Proxy = nil
-		}
 	} else {
 		_ = os.Setenv("MUSICFOX_PROXY_MODE", "system")
 	}

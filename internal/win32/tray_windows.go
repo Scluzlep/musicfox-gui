@@ -3,6 +3,7 @@
 package win32
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -290,19 +291,16 @@ func (t *trayManager) handleCommand(id uint16) {
 func createTrayIcon() uintptr {
 	const sz = 32
 	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return 0
+	}
 	defer procReleaseDC.Call(0, screenDC)
 
 	dc, bmp, oldBmp, bits := createTopDownDIB(screenDC, sz, sz)
 	if bmp == 0 || len(bits) < sz*sz*4 {
 		return 0
 	}
-	defer func() {
-		if oldBmp != 0 {
-			_, _, _ = procSelectObject.Call(dc, oldBmp)
-		}
-		_, _, _ = procDeleteObject.Call(bmp)
-		_, _, _ = procDeleteDC.Call(dc)
-	}()
+	defer procDeleteObject.Call(bmp)
 
 	// Draw rounded cyan-coral music badge icon in 32x32 ARGB
 	for y := 0; y < sz; y++ {
@@ -336,11 +334,19 @@ func createTrayIcon() uintptr {
 		}
 	}
 
+	// Deselect bmp from dc and delete dc before passing HbmColor to CreateIconIndirect.
+	if oldBmp != 0 {
+		_, _, _ = procSelectObject.Call(dc, oldBmp)
+	}
+	_, _, _ = procDeleteDC.Call(dc)
+
 	maskZero := make([]byte, sz*4)
 	maskBmp, _, _ := procCreateBitmap.Call(sz, sz, 1, 1, uintptr(unsafe.Pointer(&maskZero[0])))
-	if maskBmp != 0 {
-		defer procDeleteObject.Call(maskBmp)
+	runtime.KeepAlive(maskZero)
+	if maskBmp == 0 {
+		return 0
 	}
+	defer procDeleteObject.Call(maskBmp)
 	ii := iconInfo{
 		Icon:     1,
 		HbmMask:  maskBmp,

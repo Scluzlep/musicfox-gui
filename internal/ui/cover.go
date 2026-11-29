@@ -22,6 +22,7 @@ import (
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"golang.org/x/image/draw"
 )
 
@@ -119,9 +120,17 @@ func normalizeProxyMode(mode string) string {
 }
 
 func buildCoverHTTPClient(mode string) *http.Client {
-	tr := &http.Transport{Proxy: nil}
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.TLSHandshakeTimeout = 8 * time.Second
 	if mode == "system" {
-		tr.Proxy = http.ProxyFromEnvironment
+		tr.Proxy = config.SystemProxyForRequest
+	} else {
+		tr.Proxy = nil
 	}
 	return &http.Client{
 		Timeout:   15 * time.Second,

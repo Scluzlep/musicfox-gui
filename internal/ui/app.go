@@ -162,6 +162,7 @@ type frameView struct {
 	userMenuOpen            bool
 	userMenuAnim            float32
 	updateChecking          bool
+	updateApplying          bool
 	updateStatus            string
 	updateErr               string
 	updateRelease           *updater.ReleaseInfo
@@ -231,8 +232,9 @@ type App struct {
 	pendingBack        bool
 	createPlDone       bool
 	pendingUIFont      *string
-	lastDrawPosMs      int64
-	lastDrawSweep      float64
+	lastDrawPosMs       int64
+	lastDrawSweep       float64
+	autoRefreshInFlight bool
 
 	volMu       sync.Mutex
 	volTarget   float64
@@ -342,9 +344,11 @@ type App struct {
 	playlistSearchEditor   widget.Editor
 	playlistSearchQuery    string
 	btnPlaylistSearchClear widget.Clickable
-	pendingSourceLocate    bool
-	pendingSourceTrackID   int64
-	locateFlashID          int64
+	pendingSourceLocate      bool
+	pendingSourceRoute       routeKind
+	pendingSourceTrackID     int64
+	pendingDetailScrollReset bool
+	locateFlashID            int64
 	locateFlashAnim        float32
 	btnDetailLocate        widget.Clickable
 	selectedAlbum          *protocol.Album
@@ -370,6 +374,7 @@ type App struct {
 	// Search state
 	searchQuery      string
 	searchType       int
+	searchSeq        uint64
 	searchLoading    bool
 	searchSongs      []protocol.Track
 	searchPlaylists  []protocol.Playlist
@@ -406,10 +411,14 @@ type App struct {
 	lastQueueCenterKey string
 
 	// Context menu, quality popup & transition animations
-	rootPtrTag         byte
-	lastPtrPos         image.Point
-	fsCursorTag        byte
-	fsScrollTag        byte
+	rootPtrTag          byte
+	lastPtrPos          image.Point
+	fsCursorTag         byte
+	fsScrollTag         byte
+	modalScrimBlockTag  byte
+	modalCardBlockTag   byte
+	queueScrimBlockTag  byte
+	queueDrawerBlockTag byte
 	lastFsPtrPos       f32.Point
 	lastPtrActivity    time.Time
 	ctxMenu            *trackMenuTarget
@@ -551,6 +560,7 @@ type App struct {
 	// Bottom bar & Now playing controls
 	seekFloat        widget.Float
 	seeking          bool
+	npSeeking        bool
 	seekPreview      float32
 	seekHoverTag     byte
 	seekHover        bool
@@ -669,6 +679,7 @@ type App struct {
 
 	// Updater state
 	updateChecking       bool
+	updateApplying       bool
 	updateStatus         string
 	updateErr            string
 	updateRelease        *updater.ReleaseInfo
@@ -713,8 +724,7 @@ func Run(client *protocol.Client) {
 		if resolveEffectiveDark(cfg.Theme, sysDark) {
 			initThemeMix = 1
 		}
-		th := NewTheme(cfg.UIFontFamily)
-		uiTF, lyricTF := UpdateThemeFonts(th, cfg.UIFontFamily, cfg.UIFontWeight, cfg.NPLyricFontFamily, cfg.NPLyricFontWeight)
+		th, uiTF, lyricTF := NewThemeWithFonts(cfg.UIFontFamily, cfg.UIFontWeight, cfg.NPLyricFontFamily, cfg.NPLyricFontWeight)
 		a := &App{
 			win:                w,
 			th:                 th,
@@ -874,12 +884,8 @@ func Run(client *protocol.Client) {
 			case app.Win32ViewEvent:
 				if e.HWND != 0 {
 					a.mu.Lock()
-					first := a.hwnd == 0
 					a.hwnd = e.HWND
 					a.mu.Unlock()
-					if first {
-						win32.EnsureWindowVisibleAndForeground(e.HWND)
-					}
 				}
 			case app.ConfigEvent:
 				if !e.Config.Focused && a.recordingAction != "" {
@@ -902,8 +908,17 @@ func Run(client *protocol.Client) {
 					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
 				}
 				a.mu.Unlock()
-				if modeChanged && e.Config.Mode == app.Minimized && a.covers != nil {
-					a.covers.TrimToPinned()
+				if modeChanged && e.Config.Mode == app.Minimized {
+					a.detailRowState = nil
+					a.searchRowState = nil
+					a.cloudRowState = nil
+					a.queueRowClicks = nil
+					if a.covers != nil {
+						a.covers.TrimToPinned()
+					}
+				}
+				if modeChanged && e.Config.Mode != app.Fullscreen && e.Config.Mode != app.Minimized {
+					a.restoreFullscreenLyricIfNeeded(false)
 				}
 				if modeChanged {
 					a.lastPtrActivity = time.Now()
@@ -914,8 +929,12 @@ func Run(client *protocol.Client) {
 			case app.FrameEvent:
 				if e.Metric.PxPerDp > 0 {
 					a.mu.Lock()
+					dpiChanged := math.Abs(float64(e.Metric.PxPerDp-a.lastPxPerDp)) > 1e-4
 					a.lastPxPerDp = e.Metric.PxPerDp
 					a.mu.Unlock()
+					if dpiChanged {
+						w.Option(app.MinSize(unit.Dp(860), unit.Dp(580)))
+					}
 				}
 				gtx := app.NewContext(&ops, e)
 				a.handleGlobalKeys(gtx)
@@ -927,11 +946,51 @@ func Run(client *protocol.Client) {
 	app.Main()
 }
 
-func (a *App) currentEntry() navEntry {
+func (a *App) currentEntryLocked() navEntry {
 	if a.navIdx >= 0 && a.navIdx < len(a.navHistory) {
 		return a.navHistory[a.navIdx]
 	}
 	return navEntry{kind: routeHome}
+}
+
+func (a *App) currentEntry() navEntry {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.currentEntryLocked()
+}
+
+func (a *App) isShowNowPlaying() bool {
+	a.mu.Lock()
+	open := a.showNowPlaying
+	a.mu.Unlock()
+	return open
+}
+
+func (a *App) setShowNowPlaying(open bool) {
+	a.mu.Lock()
+	a.showNowPlaying = open
+	a.mu.Unlock()
+	if !open {
+		a.npSeeking = false
+	}
+}
+
+func (a *App) toggleShowNowPlaying() {
+	a.mu.Lock()
+	a.showNowPlaying = !a.showNowPlaying
+	open := a.showNowPlaying
+	a.mu.Unlock()
+	if !open {
+		a.npSeeking = false
+	}
+}
+
+func (a *App) navCapabilities() (canBack, canFwd bool) {
+	a.mu.Lock()
+	canBack = a.navIdx > 0
+	canFwd = a.navIdx+1 < len(a.navHistory)
+	a.mu.Unlock()
+	return canBack, canFwd
 }
 
 func topTabOrder(k routeKind) int {
@@ -964,14 +1023,18 @@ func (a *App) triggerRouteAnim(dir int) {
 }
 
 func (a *App) navigateTo(entry navEntry) {
-	a.showNowPlaying = false
 	a.queueOpen = false
 	a.qualityMenuOpen = false
 	a.userMenuOpen = false
 	a.ctxMenu = nil
+	a.npSeeking = false
 	a.setRecordingAction("")
-	cur := a.currentEntry()
+
+	a.mu.Lock()
+	a.showNowPlaying = false
+	cur := a.currentEntryLocked()
 	if sameNavEntry(cur, entry) {
+		a.mu.Unlock()
 		a.loadRouteData(entry)
 		return
 	}
@@ -995,36 +1058,50 @@ func (a *App) navigateTo(entry navEntry) {
 		a.navHistory = append([]navEntry(nil), a.navHistory[len(a.navHistory)-40:]...)
 	}
 	a.navIdx = len(a.navHistory) - 1
+	a.mu.Unlock()
+
 	a.triggerRouteAnim(dir)
 	a.loadRouteData(entry)
 }
 
 func (a *App) goBack() {
+	a.mu.Lock()
 	if a.navIdx <= 0 {
+		a.mu.Unlock()
 		return
 	}
 	a.navIdx--
 	a.showNowPlaying = false
+	cur := a.currentEntryLocked()
+	a.mu.Unlock()
+
+	a.npSeeking = false
 	a.qualityMenuOpen = false
 	a.userMenuOpen = false
 	a.ctxMenu = nil
 	a.setRecordingAction("")
 	a.triggerRouteAnim(-1)
-	a.loadRouteData(a.currentEntry())
+	a.loadRouteData(cur)
 }
 
 func (a *App) goForward() {
+	a.mu.Lock()
 	if a.navIdx+1 >= len(a.navHistory) {
+		a.mu.Unlock()
 		return
 	}
 	a.navIdx++
 	a.showNowPlaying = false
+	cur := a.currentEntryLocked()
+	a.mu.Unlock()
+
+	a.npSeeking = false
 	a.qualityMenuOpen = false
 	a.userMenuOpen = false
 	a.ctxMenu = nil
 	a.setRecordingAction("")
 	a.triggerRouteAnim(1)
-	a.loadRouteData(a.currentEntry())
+	a.loadRouteData(cur)
 }
 
 func sameNavEntry(x, y navEntry) bool {
@@ -1158,7 +1235,7 @@ func (a *App) snapshotView() frameView {
 		asyncErr:                a.asyncErr,
 		bootDisableHWAccel:      a.bootDisableHWAccel,
 		hwAccelToggled:          a.hwAccelToggled,
-		route:                   a.currentEntry().kind,
+		route:                   a.currentEntryLocked().kind,
 		homeLoaded:              a.homeLoaded,
 		homeLoading:             a.homeLoading,
 		dailySongs:              a.dailySongs,
@@ -1242,6 +1319,7 @@ func (a *App) snapshotView() frameView {
 		userMenuOpen:            a.userMenuOpen,
 		userMenuAnim:            a.userMenuAnim,
 		updateChecking:          a.updateChecking,
+		updateApplying:          a.updateApplying,
 		updateStatus:            a.updateStatus,
 		updateErr:               a.updateErr,
 		updateRelease:           a.updateRelease,
@@ -1300,6 +1378,12 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		return
 	}
 
+	a.mu.Lock()
+	curKind := a.currentEntryLocked().kind
+	npOpen := a.showNowPlaying
+	qrOpen := a.qrVisible
+	a.mu.Unlock()
+
 	filters := []event.Filter{
 		key.Filter{Name: key.NameEscape},
 		key.Filter{Name: key.NameF1},
@@ -1316,13 +1400,13 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 	if !a.isAnyEditorFocused(gtx) && !a.fontPickerVisible && !a.createPlVisible {
 		filters = append(filters, key.Filter{Name: key.NameSpace})
 	}
-	if a.currentEntry().kind == routeSettings && !a.showNowPlaying && !a.fontPickerVisible {
+	if curKind == routeSettings && !npOpen && !a.fontPickerVisible {
 		filters = append(filters,
 			key.Filter{Name: key.NamePageDown},
 			key.Filter{Name: key.NamePageUp},
 		)
 	}
-	if a.currentEntry().kind == routePlaylist && !a.showNowPlaying && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !a.qrVisible {
+	if curKind == routePlaylist && !npOpen && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !qrOpen {
 		filters = append(filters, key.Filter{Name: "F", Required: key.ModCtrl})
 	}
 	for {
@@ -1336,7 +1420,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		}
 		switch ke.Name {
 		case "F":
-			if ke.Modifiers.Contain(key.ModCtrl) && a.currentEntry().kind == routePlaylist && !a.showNowPlaying {
+			if ke.Modifiers.Contain(key.ModCtrl) && a.currentEntry().kind == routePlaylist && !a.isShowNowPlaying() {
 				gtx.Execute(key.FocusCmd{Tag: &a.playlistSearchEditor})
 			}
 		case key.NameSpace:
@@ -1349,6 +1433,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			a.mu.Lock()
 			qrOpen := a.qrVisible
 			isFullscreen := a.winMode == app.Fullscreen
+			npOpen := a.showNowPlaying
 			a.mu.Unlock()
 			switch {
 			case a.qualityMenuOpen:
@@ -1374,8 +1459,8 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.queueOpen = false
 			case isFullscreen:
 				a.toggleFullscreen()
-			case a.showNowPlaying:
-				a.showNowPlaying = false
+			case npOpen:
+				a.setShowNowPlaying(false)
 			}
 		case key.NameF1:
 			a.navigateTo(navEntry{kind: routeHome})
@@ -1390,9 +1475,9 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		case key.NameF6:
 			a.qualityMenuOpen = false
 			a.queueOpen = false
-			a.showNowPlaying = !a.showNowPlaying
+			a.toggleShowNowPlaying()
 		case key.NameF7:
-			if a.showNowPlaying {
+			if a.isShowNowPlaying() {
 				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(208)))
 			} else {
 				a.toggleQualityMenu(false, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(248)))
@@ -1587,6 +1672,10 @@ func (a *App) renderFrame(gtx layout.Context) {
 	accentMode := config.NormalizeAccentColor(a.snap.AccentColor)
 	a.mu.Unlock()
 
+	if a.pendingDetailScrollReset {
+		a.pendingDetailScrollReset = false
+		a.detailList.List.Position = layout.Position{}
+	}
 	if pendingUIFont != nil {
 		uiFam = *pendingUIFont
 	}
@@ -1604,6 +1693,9 @@ func (a *App) renderFrame(gtx layout.Context) {
 	}
 	if pendingNav != nil {
 		if pendingNav.kind == routeSearch && pendingNav.query != "" {
+			a.pendingSourceLocate = false
+			a.pendingSourceRoute = routeHome
+			a.pendingSourceTrackID = 0
 			a.searchEditor.SetText(pendingNav.query)
 			a.runSearchWithQuery(pendingNav.query, pendingNav.searchTy)
 		} else {
@@ -1732,11 +1824,19 @@ func (a *App) renderFrame(gtx layout.Context) {
 	animating = stepAnim(&a.heartPop, 0, dt, 0.32) || animating
 
 	animating = expApproach(&a.routeAnim, 1.0, dt, 16.0, 0.002) || animating
+	showNowPlaying := a.isShowNowPlaying()
 	npTarget := float32(0)
-	if a.showNowPlaying {
+	if showNowPlaying {
 		npTarget = 1
 	}
 	animating = expApproach(&a.npAnim, npTarget, dt, 14.0, 0.002) || animating
+	if !showNowPlaying && a.npAnim <= 0.001 {
+		a.npVolOpen = false
+		a.npVolHovered = false
+		a.npVolPopupHovered = false
+		a.npSeekHover = false
+		a.npSeeking = false
+	}
 	qTarget := float32(0)
 	if a.queueOpen {
 		qTarget = 1
@@ -1854,6 +1954,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 			scrim := v.pal.ModalScrim
 			scrim.A = uint8(float32(scrim.A) * e)
 			paint.FillShape(gtx.Ops, scrim, clip.Rect{Max: sz}.Op())
+			a.blockPointerArea(gtx, sz, &a.modalScrimBlockTag)
 			if e < 0.999 {
 				yOff := int(math.Round(float64(1-e) * float64(gtx.Dp(unit.Dp(12)))))
 				defer op.Offset(image.Pt(0, yOff)).Push(gtx.Ops).Pop()
@@ -1907,7 +2008,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 			defer pointer.PassOp{}.Push(gtx.Ops).Pop()
 			event.Op(gtx.Ops, &a.rootPtrTag)
 			event.Op(gtx.Ops, &a.fsCursorTag)
-			if v.winMode == app.Fullscreen && !v.qualityMenuOpen && !a.npVolOpen && !a.volDragging && !a.seeking && a.ctxMenu == nil && !a.userMenuOpen && !a.isAnyEditorFocused(gtx) {
+			if v.winMode == app.Fullscreen && !v.qualityMenuOpen && !a.npVolOpen && !a.volDragging && !a.seeking && !a.npSeeking && a.ctxMenu == nil && !a.userMenuOpen && !a.isAnyEditorFocused(gtx) {
 				if now.Sub(a.lastPtrActivity) > 2200*time.Millisecond {
 					pointer.CursorNone.Add(gtx.Ops)
 				} else {
@@ -1926,24 +2027,74 @@ func (a *App) renderFrame(gtx layout.Context) {
 	}
 }
 
+func (a *App) blockPointerArea(gtx layout.Context, sz image.Point, tag *byte) {
+	if sz.X <= 0 || sz.Y <= 0 || tag == nil {
+		return
+	}
+	for {
+		if _, ok := gtx.Event(pointer.Filter{
+			Target:  tag,
+			Kinds:   pointer.Press | pointer.Release | pointer.Move | pointer.Drag | pointer.Scroll,
+			ScrollX: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
+			ScrollY: pointer.ScrollRange{Min: -1 << 20, Max: 1 << 20},
+		}); !ok {
+			break
+		}
+	}
+	defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+	event.Op(gtx.Ops, tag)
+}
+
+func (a *App) withPointerBlocker(gtx layout.Context, tag *byte, w layout.Widget) layout.Dimensions {
+	m := op.Record(gtx.Ops)
+	dims := w(gtx)
+	c := m.Stop()
+	a.blockPointerArea(gtx, dims.Size, tag)
+	c.Add(gtx.Ops)
+	return dims
+}
+
 func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
+	a.applySnapshotInternal(s, false)
+}
+
+func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
 	if s.Quitting {
 		os.Exit(0)
 	}
 	a.mu.Lock()
-	if s.Queue == nil && len(a.snap.Queue) > 0 && !a.queueCleared && (s.QueueIndex >= 0 || s.Current != nil) {
-		s.Queue = a.snap.Queue
-	}
-	if s.OrigQueue == nil && len(a.snap.OrigQueue) > 0 && !a.queueCleared && (s.OrigQueueIndex >= 0 || len(a.snap.Queue) > 0 || s.Current != nil) {
-		s.OrigQueue = a.snap.OrigQueue
-	}
-	if s.Lyrics == nil && s.LyricsVer == a.snap.LyricsVer && len(a.snap.Lyrics) > 0 {
-		s.Lyrics = a.snap.Lyrics
-	}
-	if s.Queue != nil {
+	prevSnap := a.snap
+	needRefresh := false
+	if !isFull {
+		if s.Queue == nil {
+			if s.QueueVer == prevSnap.QueueVer {
+				if len(prevSnap.Queue) > 0 && !a.queueCleared && (s.QueueIndex >= 0 || s.Current != nil) {
+					s.Queue = prevSnap.Queue
+				}
+				if len(prevSnap.OrigQueue) > 0 && !a.queueCleared && (s.OrigQueueIndex >= 0 || len(prevSnap.Queue) > 0 || s.Current != nil) {
+					s.OrigQueue = prevSnap.OrigQueue
+				}
+			} else if s.QueueVer > 0 && !a.queueCleared {
+				s.QueueVer = prevSnap.QueueVer
+				needRefresh = true
+			}
+		} else {
+			if s.OrigQueue == nil && s.QueueVer == prevSnap.QueueVer && len(prevSnap.OrigQueue) > 0 && !a.queueCleared && (s.OrigQueueIndex >= 0 || len(s.Queue) > 0 || s.Current != nil) {
+				s.OrigQueue = prevSnap.OrigQueue
+			}
+			a.queueCleared = len(s.Queue) == 0 && len(s.OrigQueue) == 0
+		}
+		if s.Lyrics == nil {
+			if s.LyricsVer == prevSnap.LyricsVer && len(prevSnap.Lyrics) > 0 {
+				s.Lyrics = prevSnap.Lyrics
+			} else if s.LyricsVer > 0 && s.LyricsVer != prevSnap.LyricsVer {
+				s.LyricsVer = prevSnap.LyricsVer
+				needRefresh = true
+			}
+		}
+	} else {
 		a.queueCleared = len(s.Queue) == 0 && len(s.OrigQueue) == 0
 	}
-	prevSnap := a.snap
 	if s.UIFontFamily != prevSnap.UIFontFamily {
 		f := s.UIFontFamily
 		a.pendingUIFont = &f
@@ -1973,9 +2124,17 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 		a.lastDrawPosMs = s.PositionMs
 		a.lastDrawSweep = s.WordProgress
 	}
+	shouldAutoRefresh := false
+	if needRefresh && !a.autoRefreshInFlight {
+		a.autoRefreshInFlight = true
+		shouldAutoRefresh = true
+	}
 	a.mu.Unlock()
 	if changed {
 		a.invalidate()
+	}
+	if shouldAutoRefresh {
+		a.refreshState()
 	}
 	if userChanged {
 		a.loadHome(true)
@@ -2111,11 +2270,22 @@ func (a *App) subscribeLoop(ctx context.Context) {
 }
 
 func (a *App) refreshState() {
+	if a.client == nil {
+		a.mu.Lock()
+		a.autoRefreshInFlight = false
+		a.mu.Unlock()
+		return
+	}
 	go func() {
+		defer func() {
+			a.mu.Lock()
+			a.autoRefreshInFlight = false
+			a.mu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if s, err := a.client.State(ctx); err == nil {
-			a.applySnapshot(s)
+			a.applySnapshotInternal(s, true)
 		}
 	}()
 }
@@ -2147,14 +2317,14 @@ func (a *App) sendControl(req protocol.ControlRequest) {
 			return
 		}
 		switch req.Action {
-		case "play_queue", "play_index", "remove_queue_index", "clear_queue":
+		case "play_queue", "play_index", "play_orig_index", "play_next", "mode", "remove_queue_index", "clear_queue":
 			if req.Action == "clear_queue" {
 				a.mu.Lock()
 				a.queueCleared = true
 				a.snap.Queue = nil
 				a.snap.QueueIndex = -1
 				a.mu.Unlock()
-			} else {
+			} else if req.Action != "mode" {
 				a.mu.Lock()
 				a.queueCleared = false
 				a.mu.Unlock()
@@ -2362,7 +2532,7 @@ func (a *App) adjustVolumeStep(delta float64) {
 
 func (a *App) inferCurrentPlaySource() *protocol.PlaySource {
 	a.mu.Lock()
-	cur := a.currentEntry()
+	cur := a.currentEntryLocked()
 	cat := a.exploreCategory
 	sq := a.searchQuery
 	pl := a.selectedPlaylist
@@ -2986,13 +3156,14 @@ func (a *App) loadLikedTracks(force bool) {
 }
 
 func (a *App) resetDetailSearchAndScroll() {
-	a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+	a.pendingDetailScrollReset = true
 	a.playlistSearchEditor.SetText("")
 	a.playlistSearchQuery = ""
 }
 
 func (a *App) openPlaylistDetail(pl protocol.Playlist) {
 	a.pendingSourceLocate = false
+	a.pendingSourceRoute = routeHome
 	a.pendingSourceTrackID = 0
 	a.resetDetailSearchAndScroll()
 	cp := pl
@@ -3017,7 +3188,7 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 	a.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		res, err := a.client.PlaylistDetail(ctx, pl.ID)
 		if err != nil {
@@ -3064,6 +3235,7 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 
 func (a *App) openAlbumDetail(al protocol.Album) {
 	a.pendingSourceLocate = false
+	a.pendingSourceRoute = routeHome
 	a.pendingSourceTrackID = 0
 	a.resetDetailSearchAndScroll()
 	cp := al
@@ -3110,6 +3282,7 @@ func (a *App) loadAlbumDetail(al protocol.Album) {
 
 func (a *App) openArtistDetail(ar protocol.Artist) {
 	a.pendingSourceLocate = false
+	a.pendingSourceRoute = routeHome
 	a.pendingSourceTrackID = 0
 	a.resetDetailSearchAndScroll()
 	cp := ar
@@ -3241,25 +3414,34 @@ func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
 			enrichFrom(a.searchPlaylists)
 			a.mu.Unlock()
 			a.pendingSourceLocate = true
+			a.pendingSourceRoute = routePlaylist
 			a.pendingSourceTrackID = curID
 			a.openPlaylistDetailFromSource(pl)
 		} else {
 			a.navigateTo(navEntry{kind: routeLibrary})
 		}
 	case "album":
-		a.pendingSourceLocate = true
-		a.pendingSourceTrackID = curID
 		if src.ID > 0 {
+			a.pendingSourceLocate = true
+			a.pendingSourceRoute = routeAlbum
+			a.pendingSourceTrackID = curID
 			a.openAlbumDetailFromSource(protocol.Album{ID: src.ID, Name: src.Name, PicURL: src.CoverURL})
 		} else if src.Name != "" {
+			a.pendingSourceLocate = true
+			a.pendingSourceRoute = routeAlbum
+			a.pendingSourceTrackID = curID
 			a.openAlbumByName(src.Name)
 		}
 	case "artist":
-		a.pendingSourceLocate = true
-		a.pendingSourceTrackID = curID
 		if src.ID > 0 {
+			a.pendingSourceLocate = true
+			a.pendingSourceRoute = routeArtist
+			a.pendingSourceTrackID = curID
 			a.openArtistDetailFromSource(protocol.Artist{ID: src.ID, Name: src.Name, PicURL: src.CoverURL})
 		} else if src.Name != "" {
+			a.pendingSourceLocate = true
+			a.pendingSourceRoute = routeArtist
+			a.pendingSourceTrackID = curID
 			a.openArtistByName(src.Name)
 		}
 	case "search":
@@ -3270,18 +3452,24 @@ func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
 		}
 	case "cloud":
 		a.pendingSourceLocate = true
+		a.pendingSourceRoute = routeCloud
 		a.pendingSourceTrackID = curID
 		a.navigateTo(navEntry{kind: routeCloud})
 	case "daily":
 		a.pendingSourceLocate = true
+		a.pendingSourceRoute = routeDaily
 		a.pendingSourceTrackID = curID
 		a.navigateTo(navEntry{kind: routeDaily})
 	case "toplist":
+		a.mu.Lock()
 		a.exploreCategory = "排行榜"
+		a.mu.Unlock()
 		a.navigateTo(navEntry{kind: routeExplore})
 	case "explore":
 		if src.Name != "" {
+			a.mu.Lock()
 			a.exploreCategory = src.Name
+			a.mu.Unlock()
 		}
 		a.navigateTo(navEntry{kind: routeExplore})
 	case "fm":
@@ -3316,11 +3504,12 @@ func (a *App) loadSubAlbums(force bool) {
 		if err == nil {
 			a.subAlbums = albs
 			a.subAlbumsLoaded = true
-		} else {
-			a.asyncErr = "获取收藏专辑失败: " + err.Error()
 		}
 		a.subAlbumsLoading = false
 		a.mu.Unlock()
+		if err != nil {
+			a.setError("获取收藏专辑失败: " + err.Error())
+		}
 		a.invalidate()
 	}()
 }
@@ -3396,11 +3585,12 @@ func (a *App) loadSubArtists(force bool) {
 					}
 				}
 			}
-		} else {
-			a.asyncErr = "获取关注歌手失败: " + err.Error()
 		}
 		a.subArtistsLoading = false
 		a.mu.Unlock()
+		if err != nil {
+			a.setError("获取关注歌手失败: " + err.Error())
+		}
 		a.invalidate()
 	}()
 }
@@ -3560,10 +3750,8 @@ func (a *App) runSearchWithQuery(q string, typ int) {
 	a.mu.Lock()
 	a.searchQuery = q
 	a.searchType = typ
-	if a.searchLoading {
-		a.mu.Unlock()
-		return
-	}
+	a.searchSeq++
+	seq := a.searchSeq
 	a.searchLoading = true
 	a.mu.Unlock()
 
@@ -3573,10 +3761,11 @@ func (a *App) runSearchWithQuery(q string, typ int) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		res, err := a.client.Search(ctx, q, typ, 40, 0)
-		if err != nil {
-			a.setError("搜索失败: " + err.Error())
-		}
 		a.mu.Lock()
+		if seq != a.searchSeq {
+			a.mu.Unlock()
+			return
+		}
 		if err == nil {
 			switch typ {
 			case 1000:
@@ -3591,6 +3780,9 @@ func (a *App) runSearchWithQuery(q string, typ int) {
 		}
 		a.searchLoading = false
 		a.mu.Unlock()
+		if err != nil {
+			a.setError("搜索失败: " + err.Error())
+		}
 		a.invalidate()
 	}()
 }
@@ -3704,6 +3896,10 @@ func (a *App) doLogout() {
 		a.likedLoaded = false
 		a.playlists = nil
 		a.playlistsLoaded = false
+		a.subAlbums = nil
+		a.subAlbumsLoaded = false
+		a.subArtists = nil
+		a.subArtistsLoaded = false
 		a.selectedPlaylist = nil
 		a.playlistTracks = nil
 		a.playlistTrackIdx = nil
@@ -3760,7 +3956,9 @@ func (a *App) startQRModal() {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				chk, err := a.client.QRCheck(ctx, startRes.UniKey)
+				chkCtx, chkCancel := context.WithTimeout(ctx, 25*time.Second)
+				chk, err := a.client.QRCheck(chkCtx, startRes.UniKey)
+				chkCancel()
 				if err != nil {
 					continue
 				}
@@ -3804,6 +4002,8 @@ func (a *App) startQRModal() {
 					if ctx.Err() == nil {
 						a.qrVisible = false
 						a.qrCancel = nil
+						a.qrOp = paint.ImageOp{}
+						a.qrReady = false
 						a.likedLoaded = false
 						a.playlistsLoaded = false
 						a.cloudLoaded = false
@@ -3825,6 +4025,8 @@ func (a *App) closeQRModal() {
 	cancel := a.qrCancel
 	a.qrCancel = nil
 	a.qrVisible = false
+	a.qrOp = paint.ImageOp{}
+	a.qrReady = false
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -3832,7 +4034,7 @@ func (a *App) closeQRModal() {
 }
 
 func (a *App) openFontPicker(curFamily, target string) {
-	if target != "ui" {
+	if target != "ui" && target != "np_lyric" {
 		target = "lyric"
 	}
 	a.mu.Lock()
@@ -3983,25 +4185,31 @@ func filterPlaylistTracks(tracks []protocol.Track, indices []pinyin.TrackIndex, 
 	return filtered, origIndices
 }
 
-func (a *App) applyPendingSourceLocate(list *widget.List, tracks []protocol.Track) {
-	if !a.pendingSourceLocate || list == nil {
+func (a *App) applyPendingSourceLocate(gtx layout.Context, v *frameView, list *widget.List, tracks []protocol.Track) {
+	if !a.pendingSourceLocate || list == nil || v == nil {
+		return
+	}
+	if a.pendingSourceRoute != routeHome && a.pendingSourceRoute != v.route {
 		return
 	}
 	targetID := a.pendingSourceTrackID
 	a.pendingSourceLocate = false
+	a.pendingSourceRoute = routeHome
 	a.pendingSourceTrackID = 0
 	if targetID > 0 && len(tracks) > 0 {
 		if idx := findTrackByID(tracks, targetID); idx >= 0 {
 			list.List.Position = layout.Position{First: maxInt(0, idx-4), Offset: 0}
 			a.locateFlashID = targetID
 			a.locateFlashAnim = 1.0
+			v.locateFlashID = targetID
+			v.locateFlashAnim = 1.0
 			a.widgetAnimating = true
-			a.invalidate()
+			gtx.Execute(op.InvalidateCmd{})
 			return
 		}
 	}
 	list.List.Position = layout.Position{First: 0, Offset: 0}
-	a.invalidate()
+	gtx.Execute(op.InvalidateCmd{})
 }
 
 func (a *App) checkForUpdates() {
@@ -4110,19 +4318,38 @@ func (a *App) cancelUpdateDownload() {
 
 func (a *App) applyDownloadedUpdate() {
 	a.mu.Lock()
-	path := a.updateDownloadedPath
-	a.mu.Unlock()
-	if path == "" {
+	if a.updateApplying {
+		a.mu.Unlock()
 		return
 	}
-	isPortable := config.IsPortableMode()
-	if err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
-		if a.client != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-			_ = a.client.Control(ctx, protocol.ControlRequest{Action: "quit"})
-			cancel()
-		}
-	}); err != nil {
-		a.setError("启动更新失败: " + err.Error())
+	path := a.updateDownloadedPath
+	if path == "" {
+		a.mu.Unlock()
+		return
 	}
+	a.updateApplying = true
+	a.updateStatus = "正在应用更新..."
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		isPortable := config.IsPortableMode()
+		err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
+			if a.client != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				_ = a.client.Control(ctx, protocol.ControlRequest{Action: "quit"})
+				cancel()
+			}
+		})
+		a.mu.Lock()
+		a.updateApplying = false
+		if err != nil {
+			a.updateStatus = ""
+		}
+		a.mu.Unlock()
+		if err != nil {
+			a.setError("启动更新失败: " + err.Error())
+		}
+		a.invalidate()
+	}()
 }

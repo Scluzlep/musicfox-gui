@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v2.0.2"
+    [string]$Version = "v2.0.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -72,14 +72,19 @@ try {
     }
     New-Item -ItemType Directory -Force -Path $appDir, $portableDir | Out-Null
 
+    $cleanVer = $Version.Trim().TrimStart('v', 'V')
+    if ([string]::IsNullOrWhiteSpace($cleanVer)) {
+        throw "Version cannot be empty"
+    }
+
     Write-Host "Generating Windows resource files..."
-    Invoke-GoBuild -Arguments @("run", "./scripts/gen_rsrc.go")
+    Invoke-GoBuild -Arguments @("run", "./scripts/gen_rsrc.go", "-version", $cleanVer)
 
     Write-Host "Building MusicFox application binaries..."
-    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui", "-o", (Join-Path $appDir "MusicFox.exe"), "./cmd/musicfox")
-    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui", "-o", (Join-Path $appDir "musicfox-core.exe"), "./cmd/musicfox-core")
-    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui", "-tags", "noopengl", "-o", (Join-Path $appDir "musicfox-ui.exe"), "./cmd/musicfox-ui")
-    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w", "-o", (Join-Path $appDir "musicfox-ctl.exe"), "./cmd/musicfox-ctl")
+    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", (Join-Path $appDir "MusicFox.exe"), "./cmd/musicfox")
+    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", (Join-Path $appDir "musicfox-core.exe"), "./cmd/musicfox-core")
+    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-tags", "noopengl", "-o", (Join-Path $appDir "musicfox-ui.exe"), "./cmd/musicfox-ui")
+    Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", (Join-Path $appDir "musicfox-ctl.exe"), "./cmd/musicfox-ctl")
     Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $appDir "README.md") -Force
 
     $setupOut = Join-Path $distDir "MusicFox-$Version-windows-amd64-Setup.exe"
@@ -92,7 +97,7 @@ try {
         New-ZipFromDirectory -SourceDir $appDir -ZipPath $payloadZip
 
         Write-Host "Building $setupOut..."
-        Invoke-GoBuild -Arguments @("build", "-trimpath", "-tags", "noopengl", "-ldflags=-s -w -H=windowsgui", "-o", $setupOut, "./cmd/musicfox-setup")
+        Invoke-GoBuild -Arguments @("build", "-trimpath", "-tags", "noopengl", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", $setupOut, "./cmd/musicfox-setup")
     }
     finally {
         [System.IO.File]::WriteAllBytes($payloadZip, $payloadBackup)

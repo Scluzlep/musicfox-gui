@@ -5,7 +5,9 @@ package win32
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"testing"
+	"time"
 )
 
 func TestParseWindowsProxyServer(t *testing.T) {
@@ -56,5 +58,47 @@ func TestOpenURLValidation(t *testing.T) {
 		if err := OpenURL(bad); !errors.Is(err, os.ErrInvalid) {
 			t.Fatalf("OpenURL(%q) err = %v, want os.ErrInvalid", bad, err)
 		}
+	}
+}
+
+func TestBuildElevatedRelaunchArgs(t *testing.T) {
+	got := buildElevatedRelaunchArgs(4321, `C:\Users\Test User\AppData\Roaming\musicfox-gui`, true)
+	want := `--elevated-relaunch --wait-pid=4321 "--data-dir=C:\Users\Test User\AppData\Roaming\musicfox-gui" --reopen-ui`
+	if got != want {
+		t.Fatalf("buildElevatedRelaunchArgs = %q, want %q", got, want)
+	}
+
+	gotNoUI := buildElevatedRelaunchArgs(99, "", false)
+	wantNoUI := `--elevated-relaunch --wait-pid=99`
+	if gotNoUI != wantNoUI {
+		t.Fatalf("buildElevatedRelaunchArgs (no dataDir/UI) = %q, want %q", gotNoUI, wantNoUI)
+	}
+}
+
+func TestHasMusicFoxUIWindowAndKillPIDGuards(t *testing.T) {
+	if HasMusicFoxUIWindow("MusicFox_NonExistent_Window_999") {
+		t.Fatal("expected HasMusicFoxUIWindow to return false for non-existent title")
+	}
+
+	KillPID(0)
+	KillPID(-1)
+	KillPID(os.Getpid())
+
+	// Verify KillPID refuses to terminate a process whose image is not musicfox-ui.exe.
+	cmd := exec.Command("cmd.exe", "/D", "/C", "ping 127.0.0.1 -n 4 >nul")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start cmd.exe: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	defer func() {
+		_ = cmd.Process.Kill()
+		<-done
+	}()
+	KillPID(cmd.Process.Pid)
+	select {
+	case err := <-done:
+		t.Fatalf("KillPID unexpectedly terminated non-musicfox-ui process: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
 }

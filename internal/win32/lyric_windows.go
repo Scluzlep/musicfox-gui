@@ -179,6 +179,22 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 	o.fgSub = [3]uint8{sr, sg, sb}
 	o.fgOutline = [3]uint8{or, og, ob}
 	o.logicalW = cfg.Lyric.Width
+	var monLeft, monRight int
+	if cfg.Lyric.X != -1 {
+		monLeft, _, monRight, _ = MonitorRectAtPoint(int32(cfg.Lyric.X), int32(cfg.Lyric.Y))
+		if o.hwnd != 0 {
+			_, _, _ = procSetWindowPos.Call(
+				o.hwnd,
+				hwndTopmost,
+				uintptr(cfg.Lyric.X),
+				uintptr(cfg.Lyric.Y),
+				0, 0,
+				swpNoSize|swpNoActivate,
+			)
+		}
+	} else {
+		monLeft, _, monRight, _ = MonitorRectForWindow(o.hwnd)
+	}
 	o.dpiScale = WindowDPI(o.hwnd)
 	o.outlineEnabled = cfg.Lyric.OutlineEnabled
 	o.outlineWidth = cfg.Lyric.OutlineWidth
@@ -189,7 +205,6 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 		o.outlinePad = 0
 	}
 
-	monLeft, _, monRight, _ := MonitorRectForWindow(o.hwnd)
 	monW := monRight - monLeft
 	if monW <= 0 {
 		monW, _ = ScreenSize()
@@ -287,22 +302,40 @@ func (o *lyricOverlay) measureFontHeight(font uintptr, minFallback int) int {
 }
 
 func (o *lyricOverlay) ensureBuffers(w, h int) {
-	if o.allocW == w && o.allocH == h && o.outDC != 0 && o.maskDC != 0 {
+	if o.allocW == w && o.allocH == h && o.outDC != 0 && o.maskDC != 0 && o.outBits != nil && o.maskBits != nil {
 		return
 	}
 	o.releaseBuffers()
+	o.allocW = 0
+	o.allocH = 0
+	if w <= 0 || h <= 0 {
+		return
+	}
 
 	screenDC, _, _ := procGetDC.Call(0)
+	if screenDC == 0 {
+		return
+	}
 	defer procReleaseDC.Call(0, screenDC)
 
 	o.maskDC, o.maskBmp, o.maskOld, o.maskBits = createTopDownDIB(screenDC, w, h)
 	o.outDC, o.outBmp, o.outOld, o.outBits = createTopDownDIB(screenDC, w, h)
+	if o.maskDC == 0 || o.maskBits == nil || o.outDC == 0 || o.outBits == nil {
+		o.releaseBuffers()
+		return
+	}
 	o.allocW = w
 	o.allocH = h
 }
 
 func createTopDownDIB(refDC uintptr, w, h int) (dc, bmp, oldBmp uintptr, bits []byte) {
+	if w <= 0 || h <= 0 {
+		return 0, 0, 0, nil
+	}
 	dc, _, _ = procCreateCompatibleDC.Call(refDC)
+	if dc == 0 {
+		return 0, 0, 0, nil
+	}
 	bmi := bitmapInfo{
 		Header: bitmapInfoHeader{
 			Size:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
@@ -315,11 +348,21 @@ func createTopDownDIB(refDC uintptr, w, h int) (dc, bmp, oldBmp uintptr, bits []
 	}
 	var ptr unsafe.Pointer
 	bmp, _, _ = procCreateDIBSection.Call(refDC, uintptr(unsafe.Pointer(&bmi)), dibRGBColors, uintptr(unsafe.Pointer(&ptr)), 0, 0)
-	if bmp != 0 && ptr != nil {
-		oldBmp, _, _ = procSelectObject.Call(dc, bmp)
-		size := w * h * 4
-		bits = unsafe.Slice((*byte)(ptr), size)
+	if bmp == 0 || ptr == nil {
+		if bmp != 0 {
+			_, _, _ = procDeleteObject.Call(bmp)
+		}
+		_, _, _ = procDeleteDC.Call(dc)
+		return 0, 0, 0, nil
 	}
+	oldBmp, _, _ = procSelectObject.Call(dc, bmp)
+	if oldBmp == 0 {
+		_, _, _ = procDeleteObject.Call(bmp)
+		_, _, _ = procDeleteDC.Call(dc)
+		return 0, 0, 0, nil
+	}
+	size := w * h * 4
+	bits = unsafe.Slice((*byte)(ptr), size)
 	return dc, bmp, oldBmp, bits
 }
 

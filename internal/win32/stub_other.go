@@ -64,6 +64,8 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 
 func AllowForeground() {}
 
+func HasMusicFoxUIWindow(title string) bool { return false }
+
 func FocusWindowByTitle(title string) bool { return false }
 
 func SetAppUserModelID(appID string) {}

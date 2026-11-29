@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -60,7 +62,45 @@ type coreService struct {
 
 	uiMu             sync.Mutex
 	uiPid            int
+	uiStartedAt      time.Time
+	uiOpening        bool
 	hotkeySuspendGen uint64
+
+	saveQueueOnce sync.Once
+	saveQueueCh   chan struct{}
+	saveQueueDone chan struct{}
+}
+
+type coreFlags struct {
+	elevatedRelaunch bool
+	waitPID          int
+	dataDir          string
+	reopenUI         bool
+}
+
+func parseCoreFlags(args []string) coreFlags {
+	var out coreFlags
+	fs := flag.NewFlagSet("musicfox-core", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.BoolVar(&out.elevatedRelaunch, "elevated-relaunch", false, "")
+	fs.IntVar(&out.waitPID, "wait-pid", 0, "")
+	fs.StringVar(&out.dataDir, "data-dir", "", "")
+	fs.BoolVar(&out.reopenUI, "reopen-ui", false, "")
+	_ = fs.Parse(args)
+	out.dataDir = strings.TrimSpace(out.dataDir)
+	return out
+}
+
+func focusExistingUI() {
+	win32.AllowForeground()
+	if win32.FocusWindowByTitle("MusicFox") {
+		return
+	}
+	if c, err := protocol.NewClientFromDaemonFile(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		_ = c.Control(ctx, protocol.ControlRequest{Action: "open_ui"})
+		cancel()
+	}
 }
 
 type persistedQueue struct {
@@ -74,7 +114,12 @@ func main() {
 	win32.EnableDPIAwareness()
 	win32.SetAppUserModelID(win32.AppUserModelID)
 
-	if len(os.Args) > 1 && os.Args[1] == "--elevated-relaunch" {
+	flags := parseCoreFlags(os.Args[1:])
+	if flags.dataDir != "" {
+		_ = os.Setenv("MUSICFOX_DATA_DIR", flags.dataDir)
+	}
+
+	if flags.elevatedRelaunch {
 		var oldPID int
 		if info, err := config.LoadDaemonInfo(); err == nil {
 			oldPID = info.PID
@@ -93,21 +138,29 @@ func main() {
 				}
 			}
 		}
-		if oldPID > 0 && oldPID != os.Getpid() {
-			win32.WaitPIDExit(oldPID, 3*time.Second)
-		}
-	} else if c, err := protocol.NewClientFromDaemonFile(); err == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		err := c.Ping(ctx)
-		cancel()
-		if err == nil {
-			// Core already running: focus/open UI and exit duplicate launch cleanly.
-			ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
-			_ = c.Control(ctx2, protocol.ControlRequest{Action: "open_ui"})
-			cancel2()
-			return
+		if oldPID > 0 && oldPID != os.Getpid() && oldPID != flags.waitPID {
+			win32.WaitPIDExit(oldPID, 5*time.Second)
 		}
 	}
+	if flags.waitPID > 0 && flags.waitPID != os.Getpid() {
+		win32.WaitPIDExit(flags.waitPID, 5*time.Second)
+	}
+
+	dataDir, err := config.DataDir()
+	if err != nil {
+		os.Exit(1)
+	}
+	releaseMutex, alreadyExists, err := acquireCoreSingletonMutex(dataDir)
+	if err != nil {
+		os.Exit(1)
+	}
+	if alreadyExists {
+		if flags.reopenUI {
+			focusExistingUI()
+		}
+		return
+	}
+	defer releaseMutex()
 
 	jar, err := config.NewPersistentCookieJar()
 	if err != nil {
@@ -129,11 +182,11 @@ func main() {
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
+	svc.player.SetOnStreamError(svc.onStreamError)
 	svc.player.SetProxyMode(cfg.ProxyMode)
 	_ = svc.player.SetOutputConfig(cfg.AudioDeviceID, cfg.AudioEnhancements)
 
 	svc.initCacheDir(&cfg)
-	svc.cfg = cfg
 
 	go func() {
 		targetExe := resolveIdentityExe()
@@ -151,8 +204,11 @@ func main() {
 		OnNext: func() { svc.stepTrack(1) },
 		OnPrev: func() { svc.stepTrack(-1) },
 	})
-	if svc.current != nil {
-		svc.syncSMTCTrack(svc.current)
+	svc.mu.RLock()
+	initCur := svc.current
+	svc.mu.RUnlock()
+	if initCur != nil {
+		svc.syncSMTCTrack(initCur)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -160,7 +216,10 @@ func main() {
 		os.Exit(1)
 	}
 	svc.addr = ln.Addr().String()
-	svc.server = &http.Server{Handler: svc.routes()}
+	svc.server = &http.Server{
+		Handler:           svc.routes(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
 	if err := config.SaveDaemonInfo(config.DaemonInfo{
 		Addr:  svc.addr,
 		Token: svc.token,
@@ -206,6 +265,9 @@ func main() {
 		_ = svc.server.Serve(ln)
 	}()
 	go svc.tickerLoop()
+	if flags.reopenUI {
+		go svc.openUI()
+	}
 
 	if ncm.HasLoginCookie() {
 		go func() {
@@ -234,6 +296,9 @@ func (s *coreService) cleanup() {
 	s.broadcast(snap)
 	time.Sleep(80 * time.Millisecond)
 
+	if s.winMgr != nil {
+		s.winMgr.Close()
+	}
 	config.RemoveDaemonInfoIfPID(os.Getpid())
 	_ = win32.CloseWindowByTitle("MusicFox")
 
@@ -241,9 +306,7 @@ func (s *coreService) cleanup() {
 		s.smtcCtrl.Close()
 	}
 	s.player.Close()
-	if s.winMgr != nil {
-		s.winMgr.Close()
-	}
+	s.flushQueueSave()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_ = s.server.Shutdown(ctx)
 	cancel()
@@ -293,33 +356,74 @@ func clonePlaySource(src *protocol.PlaySource) *protocol.PlaySource {
 	return &cp
 }
 
-func (s *coreService) saveQueueAsync() {
+func (s *coreService) ensureQueueWriter() {
+	s.saveQueueOnce.Do(func() {
+		s.saveQueueCh = make(chan struct{}, 1)
+		s.saveQueueDone = make(chan struct{})
+		go s.queueWriterLoop()
+	})
+}
+
+func (s *coreService) queueWriterLoop() {
+	defer close(s.saveQueueDone)
+	for {
+		select {
+		case <-s.quitCh:
+			return
+		case <-s.saveQueueCh:
+			s.writeQueueSnapshot()
+		}
+	}
+}
+
+func (s *coreService) writeQueueSnapshot() {
+	dir, err := config.DataDir()
+	if err != nil {
+		return
+	}
 	s.mu.RLock()
-	act := cloneTracks(s.qm.Active(s.cfg.PlayMode))
+	mode := s.cfg.PlayMode
+	var qTracks []protocol.Track
+	if mode == "shuffle" {
+		qTracks = cloneTracks(s.qm.Active(mode))
+	} else {
+		qTracks = cloneTracks(s.qm.Shuffled())
+	}
 	orig := cloneTracks(s.qm.Orig())
-	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
+	idx := s.qm.ActiveIndex(mode)
 	src := clonePlaySource(s.playSource)
 	s.mu.RUnlock()
 
-	go func() {
-		dir, err := config.DataDir()
-		if err != nil {
-			return
-		}
-		_ = config.WriteJSONAtomic(filepath.Join(dir, "queue.json"), persistedQueue{
-			Queue:     act,
-			OrigQueue: orig,
-			Index:     idx,
-			Source:    src,
-		})
-	}()
+	_ = config.WriteJSONAtomic(filepath.Join(dir, "queue.json"), persistedQueue{
+		Queue:     qTracks,
+		OrigQueue: orig,
+		Index:     idx,
+		Source:    src,
+	})
+}
+
+func (s *coreService) saveQueueAsync() {
+	s.ensureQueueWriter()
+	select {
+	case s.saveQueueCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *coreService) flushQueueSave() {
+	if s.saveQueueDone != nil {
+		<-s.saveQueueDone
+	}
+	s.writeQueueSnapshot()
 }
 
 func (s *coreService) refreshQueueLikeFlags() {
 	s.mu.Lock()
 	s.qm.UpdateLikes(s.ncm.IsLiked)
 	if s.current != nil {
-		s.current.Liked = s.ncm.IsLiked(s.current.ID)
+		cur := *s.current
+		cur.Liked = s.ncm.IsLiked(cur.ID)
+		s.current = &cur
 	}
 	s.queueVer++
 	s.mu.Unlock()
@@ -346,10 +450,17 @@ func (s *coreService) initCacheDir(cfg *config.Config) {
 		_ = os.MkdirAll(cfg.CacheDir, 0o755)
 		_ = config.SaveConfig(*cfg)
 	}
-	if err := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, s.broadcastSnapshot); err != nil {
+	s.mu.Lock()
+	s.cfg = *cfg
+	s.mu.Unlock()
+	onCacheChanged := func() { go s.broadcastSnapshot() }
+	if err := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, onCacheChanged); err != nil {
 		cfg.CacheDir = config.DefaultCacheDir()
 		_ = os.MkdirAll(cfg.CacheDir, 0o755)
-		if cfgErr := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, s.broadcastSnapshot); cfgErr == nil {
+		s.mu.Lock()
+		s.cfg = *cfg
+		s.mu.Unlock()
+		if cfgErr := s.player.ConfigureCache(cfg.CacheDir, cfg.CacheMaxMB, onCacheChanged); cfgErr == nil {
 			_ = config.SaveConfig(*cfg)
 		}
 	}
@@ -651,11 +762,13 @@ func (s *coreService) playAtIndex(idx int) {
 	s.qm.activeIdx = idx
 	tr := act[idx]
 	tr.Liked = s.ncm.IsLiked(tr.ID)
-	s.current = &tr
+	curCopy := tr
+	s.current = &curCopy
 	s.lyrics = nil
 	s.lyricsVer++
 	s.statusNote = ""
 	quality := s.cfg.Quality
+	myGen := s.player.PreparePlay(tr.DurationMs)
 	s.mu.Unlock()
 
 	s.saveQueueAsync()
@@ -681,9 +794,9 @@ func (s *coreService) playAtIndex(idx int) {
 		}
 	}(tr.ID)
 
-	go func(track protocol.Track, qual string) {
-		err := s.player.PlayTrack(track.ID, qual, track.DurationMs, func() (string, string, error) {
-			return s.ncm.SongURL(track.ID, qual)
+	go func(gen uint64, track protocol.Track, qual string) {
+		err := s.player.PlayTrackWithGen(gen, track.ID, qual, track.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
+			return s.ncm.ResolveSongStream(ctx, track.ID, qual)
 		})
 		if err != nil {
 			s.mu.Lock()
@@ -693,7 +806,17 @@ func (s *coreService) playAtIndex(idx int) {
 			s.mu.Unlock()
 		}
 		s.broadcastSnapshot()
-	}(tr, quality)
+	}(myGen, tr, quality)
+}
+
+func (s *coreService) onStreamError(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.statusNote = "播放失败: " + err.Error()
+	s.mu.Unlock()
+	s.broadcastSnapshot()
 }
 
 func (s *coreService) playOrResume() {
@@ -704,6 +827,11 @@ func (s *coreService) playOrResume() {
 
 	_, _, playing := s.player.PositionMs()
 	if playing {
+		return
+	}
+	if s.player.IsPending() {
+		s.player.Resume()
+		s.broadcastSnapshot()
 		return
 	}
 	posMs, durMs, _ := s.player.PositionMs()
@@ -837,25 +965,49 @@ func (s *coreService) resetTopEdge() {
 }
 
 func (s *coreService) openUI() {
+	s.uiMu.Lock()
 	if win32.FocusWindowByTitle("MusicFox") {
+		s.uiMu.Unlock()
+		return
+	}
+	if s.uiOpening || (s.uiPid != 0 && time.Since(s.uiStartedAt) < 2500*time.Millisecond) {
+		s.uiMu.Unlock()
 		return
 	}
 
 	exe, err := os.Executable()
 	if err != nil {
+		s.uiMu.Unlock()
 		return
 	}
+	s.uiOpening = true
 	uiPath := filepath.Join(filepath.Dir(exe), "musicfox-ui.exe")
 	win32.AllowForeground()
 	proc, err := win32.StartGUIProcess(uiPath)
 	if err != nil {
+		s.uiOpening = false
+		s.uiMu.Unlock()
 		return
 	}
 	pid := proc.Pid
-	_ = proc.Release()
-	s.uiMu.Lock()
 	s.uiPid = pid
+	s.uiStartedAt = time.Now()
+	s.uiOpening = false
 	s.uiMu.Unlock()
+
+	go func(p *os.Process, pid int) {
+		_, _ = p.Wait()
+		s.uiMu.Lock()
+		if s.uiPid == pid {
+			s.uiPid = 0
+		}
+		s.uiMu.Unlock()
+	}(proc, pid)
+}
+
+func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 32<<20)
+	return json.NewDecoder(r.Body).Decode(dst)
 }
 
 func (s *coreService) routes() http.Handler {
@@ -928,7 +1080,7 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		var req protocol.ControlRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -944,6 +1096,10 @@ func (s *coreService) routes() http.Handler {
 	}))
 
 	mux.HandleFunc("/api/login/qr/start", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		res, err := s.ncm.StartQRLogin()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
@@ -953,10 +1109,14 @@ func (s *coreService) routes() http.Handler {
 	}))
 
 	mux.HandleFunc("/api/login/qr/check", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		var body struct {
 			UniKey string `json:"unikey"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := decodeJSONBody(w, r, &body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -989,12 +1149,16 @@ func (s *coreService) routes() http.Handler {
 	}))
 
 	mux.HandleFunc("/api/logout", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		s.ncm.Logout()
 		s.mu.Lock()
 		s.user = nil
 		s.likeVer++
 		s.mu.Unlock()
-		s.broadcastSnapshot()
+		s.refreshQueueLikeFlags()
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 
@@ -1010,6 +1174,7 @@ func (s *coreService) routes() http.Handler {
 			s.mu.Lock()
 			s.likeVer++
 			s.mu.Unlock()
+			s.refreshQueueLikeFlags()
 		}
 		pls, err := s.ncm.UserPlaylists(u.UserID)
 		if err != nil {
@@ -1079,8 +1244,12 @@ func (s *coreService) routes() http.Handler {
 	}))
 
 	mux.HandleFunc("/api/playlist/manipulate", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		var req protocol.ManipulatePlaylistRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1211,7 +1380,7 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		var req protocol.SubRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1244,7 +1413,7 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		var req protocol.SubRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1261,7 +1430,7 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		var req protocol.CreatePlaylistRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1279,7 +1448,7 @@ func (s *coreService) routes() http.Handler {
 			return
 		}
 		var req protocol.DeletePlaylistRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := decodeJSONBody(w, r, &req); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -1655,7 +1824,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		if err := os.MkdirAll(nextCfg.CacheDir, 0o755); err != nil {
 			return err
 		}
-		if err := s.player.ConfigureCache(nextCfg.CacheDir, nextCfg.CacheMaxMB, s.broadcastSnapshot); err != nil {
+		if err := s.player.ConfigureCache(nextCfg.CacheDir, nextCfg.CacheMaxMB, func() { go s.broadcastSnapshot() }); err != nil {
 			return err
 		}
 		s.mu.Lock()

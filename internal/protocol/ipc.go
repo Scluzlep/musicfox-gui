@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -53,6 +54,13 @@ type Track struct {
 	DurationMs int64         `json:"duration_ms"`
 	IsCloud    bool          `json:"is_cloud"`
 	Liked      bool          `json:"liked"`
+}
+
+type ResolvedStream struct {
+	URL           string `json:"url"`
+	Ext           string `json:"ext"`
+	ActualQuality string `json:"actual_quality,omitempty"`
+	IsTrial       bool   `json:"is_trial,omitempty"`
 }
 
 // TrackEqual compares two Tracks by value including their Artists slice.
@@ -314,19 +322,32 @@ type SubRequest struct {
 }
 
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL           string
+	token             string
+	http              *http.Client
+	initErr           error
+	streamIdleTimeout time.Duration
 }
 
 func NewClient(addr, token string) *Client {
+	cleanAddr := strings.TrimSpace(addr)
+	var initErr error
+	if cleanAddr != "" && !config.IsLoopbackAddr(cleanAddr) {
+		initErr = fmt.Errorf("refusing non-loopback ipc address %q", cleanAddr)
+	}
 	return &Client{
-		baseURL: "http://" + addr,
+		baseURL: "http://" + cleanAddr,
 		token:   token,
+		initErr: initErr,
 		http: &http.Client{
-			Timeout: 15 * time.Second,
 			Transport: &http.Transport{
 				Proxy: nil,
+				DialContext: (&net.Dialer{
+					Timeout:   3 * time.Second,
+					KeepAlive: 30 * time.Second,
+				}).DialContext,
+				ResponseHeaderTimeout: 60 * time.Second,
+				IdleConnTimeout:       90 * time.Second,
 			},
 		},
 	}
@@ -337,10 +358,17 @@ func NewClientFromDaemonFile() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewClient(info.Addr, info.Token), nil
+	c := NewClient(info.Addr, info.Token)
+	if c.initErr != nil {
+		return nil, c.initErr
+	}
+	return c, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body any, dst any) error {
+	if c.initErr != nil {
+		return c.initErr
+	}
 	var r io.Reader
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -369,6 +397,7 @@ func (c *Client) do(ctx context.Context, method, path string, body any, dst any)
 	if dst != nil {
 		return json.NewDecoder(resp.Body).Decode(dst)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 8192))
 	return nil
 }
 
@@ -563,8 +592,59 @@ func (c *Client) AudioStatus(ctx context.Context) (AudioEnvStatus, error) {
 	return res, err
 }
 
+type activityReader struct {
+	r          io.Reader
+	onActivity func()
+}
+
+func (a *activityReader) Read(p []byte) (int, error) {
+	n, err := a.r.Read(p)
+	if n > 0 && a.onActivity != nil {
+		a.onActivity()
+	}
+	return n, err
+}
+
+func readSSELine(r *bufio.Reader, buf *bytes.Buffer, maxBytes int) ([]byte, error) {
+	buf.Reset()
+	for {
+		frag, err := r.ReadSlice('\n')
+		if buf.Len()+len(frag) > maxBytes {
+			return nil, fmt.Errorf("sse line exceeds %d bytes", maxBytes)
+		}
+		if err == nil {
+			if buf.Len() == 0 {
+				return frag, nil
+			}
+			buf.Write(frag)
+			return buf.Bytes(), nil
+		}
+		if err == bufio.ErrBufferFull {
+			buf.Write(frag)
+			continue
+		}
+		if buf.Len() > 0 {
+			buf.Write(frag)
+			return buf.Bytes(), err
+		}
+		return frag, err
+	}
+}
+
 func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapshot)) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/events", nil)
+	if c.initErr != nil {
+		return c.initErr
+	}
+	const maxSSELineBytes = 64 << 20
+	idleTimeout := c.streamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = 20 * time.Second
+	}
+
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, c.baseURL+"/api/events", nil)
 	if err != nil {
 		return err
 	}
@@ -572,33 +652,61 @@ func (c *Client) StreamEvents(ctx context.Context, onSnapshot func(PlayerSnapsho
 	streamClient := &http.Client{
 		Transport: &http.Transport{
 			Proxy: nil,
+			DialContext: (&net.Dialer{
+				Timeout:   3 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 5 * time.Second,
 		},
 	}
 	defer streamClient.CloseIdleConnections()
+
 	resp, err := streamClient.Do(req)
 	if err != nil {
+		if cause := context.Cause(reqCtx); cause != nil {
+			return cause
+		}
 		return err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
 		return fmt.Errorf("sse http %d", resp.StatusCode)
 	}
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+
+	watchdog := time.AfterFunc(idleTimeout, func() {
+		cancel(fmt.Errorf("sse stream idle timeout after %s", idleTimeout))
+	})
+	defer watchdog.Stop()
+
+	reader := bufio.NewReaderSize(&activityReader{
+		r: resp.Body,
+		onActivity: func() {
+			watchdog.Reset(idleTimeout)
+		},
+	}, 64*1024)
+	var lineBuf bytes.Buffer
 	dataPrefix := []byte("data:")
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if !bytes.HasPrefix(line, dataPrefix) {
-			continue
+
+	for {
+		line, readErr := readSSELine(reader, &lineBuf, maxSSELineBytes)
+		if len(line) > 0 {
+			trimmed := bytes.TrimRight(line, "\r\n")
+			if bytes.HasPrefix(trimmed, dataPrefix) {
+				payload := bytes.TrimSpace(trimmed[len(dataPrefix):])
+				if len(payload) > 0 {
+					var snap PlayerSnapshot
+					if err := json.Unmarshal(payload, &snap); err != nil {
+						return fmt.Errorf("decode sse snapshot: %w", err)
+					}
+					onSnapshot(snap)
+				}
+			}
 		}
-		payload := bytes.TrimSpace(line[len(dataPrefix):])
-		if len(payload) == 0 {
-			continue
-		}
-		var snap PlayerSnapshot
-		if err := json.Unmarshal(payload, &snap); err == nil {
-			onSnapshot(snap)
+		if readErr != nil {
+			if cause := context.Cause(reqCtx); cause != nil {
+				return cause
+			}
+			return readErr
 		}
 	}
-	return scanner.Err()
 }

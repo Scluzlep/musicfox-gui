@@ -2,6 +2,7 @@ package pinyin
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -73,13 +74,23 @@ func TestPolyphonesAndUmlaut(t *testing.T) {
 		{"阿婆", []string{"ap", "ep", "apo", "epo"}},
 		{"曾轶可", []string{"cyk", "zyk", "cengyike", "zengyike"}},
 		{"成都", []string{"cd", "chengdou", "chengdu"}},
+		{"二零〇八", []string{"ellb", "erlinglingba", "ling", "〇"}},
+		{"靓女", []string{"ln", "jn", "liangnv", "liangnu", "jingnv", "jingnu"}},
+		{"着急", []string{"zj", "zheji", "zhuoji", "zhaoji"}},
+		{"了解", []string{"lj", "lejie", "liaojie", "lexie", "liaoxie"}},
+		{"可恶", []string{"ke", "kw", "kee", "kewu"}},
+		{"沉没", []string{"cm", "chenmei", "chenmo"}},
+		{"主角", []string{"zj", "zhujiao", "zhujue"}},
+		{"倔强", []string{"jq", "jj", "jueqiang", "juejiang"}},
+		{"参差", []string{"cc", "cancha", "canchai", "canci"}},
+		{"出差", []string{"cc", "chucha", "chuchai", "chuci"}},
 	}
 
 	for _, tc := range cases {
 		idx := BuildTrackIndex(tc.text, "", "", "")
 		for _, q := range tc.queries {
 			if !MatchQuery(idx, q) {
-				t.Errorf("%q failed to match %q (full=%v, initials=%v)", tc.text, q, idx.Fields[0].Full, idx.Fields[0].Initials)
+				t.Errorf("%q failed to match %q (segs=%+v)", tc.text, q, idx.Fields[0].segs)
 			}
 		}
 	}
@@ -108,6 +119,62 @@ func TestMixedHanziASCIIAndPunctuation(t *testing.T) {
 	}
 }
 
+func TestManyPolyphonesMidSyllableAndFullwidth(t *testing.T) {
+	// 12 polyphones in one string: previously truncated by maxVariants=8.
+	many := BuildTrackIndex("重长行乐朝调藏弹传还降觉", "", "", "")
+	for _, q := range []string{
+		// All-primary initials and full
+		"ccxyzdctchjj",
+		"chongchangxingyuezhaodiaocangtanchuanhaijiangjue",
+		// All-secondary initials and full (2^12 combinations without truncation)
+		"zzhlctzdzhxj",
+		"zhongzhanghanglechaotiaozangdanzhuanhuanxiangjiao",
+		// Mixed primary/secondary across >3 polyphones
+		"czhlcdzdchxj",
+		"chongzhanghanglechaodiao",
+		// Mid-syllable substring spanning multiple polyphones: ch[ong]+[zhang]+[ha]ng
+		"ongzhangha",
+		"ongch",
+	} {
+		if !MatchQuery(many, q) {
+			t.Errorf("many-polyphone failed to match %q", q)
+		}
+	}
+
+	// Single-char substring inside multi-char pinyin syllable.
+	green := BuildTrackIndex("绿色", "", "", "")
+	for _, q := range []string{"v", "u", "e", "l", "s"} {
+		if !MatchQuery(green, q) {
+			t.Errorf("single-char substring %q should match 绿色", q)
+		}
+	}
+	if MatchQuery(green, "z") {
+		t.Errorf("single-char %q should not match 绿色", "z")
+	}
+
+	// Long (>64 byte) token fallback path.
+	longText := strings.Repeat("重长行乐", 5) // 20 chars
+	longIdx := BuildTrackIndex(longText, "", "", "")
+	longFull := strings.Repeat("zhongzhanghangle", 5) // 80 bytes > 64
+	if !MatchQuery(longIdx, longFull) {
+		t.Fatalf("long >64-byte query failed to match")
+	}
+	if MatchQuery(longIdx, longFull+"x") {
+		t.Fatalf("long >64-byte non-matching query unexpectedly matched")
+	}
+
+	// Fullwidth ASCII on queries and fullwidth whitespace.
+	idx := BuildTrackIndex("告白气球 (KTV版)", "", "G.E.M.邓紫棋", "第１季")
+	for _, q := range []string{"ＫＴＶＢ", "ＧＥＭ", "ｄ１ｊ", "ＫＴＶ　ＧＥＭ"} {
+		if !MatchQuery(idx, q) {
+			t.Errorf("fullwidth query %q failed to match", q)
+		}
+	}
+	if !MatchTokens(idx, []string{"ＫＴＶＢＡＮ"}) {
+		t.Errorf("MatchTokens failed on fullwidth token")
+	}
+}
+
 func TestTableCoverageAndBounds(t *testing.T) {
 	if len(pinyinTable) != 20902 {
 		t.Fatalf("pinyinTable len = %d, want 20902", len(pinyinTable))
@@ -119,13 +186,32 @@ func TestTableCoverageAndBounds(t *testing.T) {
 	if s := syllables[pinyinTable['龥'-cjkStart]]; s == "" {
 		t.Fatalf("龥 (U+9FA5) unexpectedly unmapped")
 	}
-	// Polyphone variant cap must stay bounded.
-	manyPoly := BuildTrackIndex("重长行乐朝调藏弹传还降觉", "", "", "")
-	if len(manyPoly.Fields[0].Full) > maxVariants {
-		t.Fatalf("Full variants = %d > %d", len(manyPoly.Fields[0].Full), maxVariants)
+	// U+3007 ('〇') must map cleanly outside cjkStart..cjkEnd without panic.
+	full, init := runePinyin('〇')
+	if len(full) != 1 || full[0] != "ling" || len(init) != 1 || init[0] != "l" {
+		t.Fatalf("runePinyin('〇') = (%v, %v), want ([ling], [l])", full, init)
 	}
-	if len(manyPoly.Fields[0].Initials) > maxVariants {
-		t.Fatalf("Initials variants = %d > %d", len(manyPoly.Fields[0].Initials), maxVariants)
+}
+
+func TestMatchAllocationFree(t *testing.T) {
+	idx := BuildTrackIndex("重长行乐朝调藏弹传还降觉", "告白气球 (KTV版)", "G.E.M.邓紫棋", "黑色香水")
+	tokens := ParseQueryTokens("zzhlctzdzhxj hsxs")
+	allocs := testing.AllocsPerRun(100, func() {
+		if !MatchTokens(idx, tokens) {
+			t.Fatal("expected match")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("MatchTokens allocated %.1f times, want 0", allocs)
+	}
+
+	allocsQuery := testing.AllocsPerRun(100, func() {
+		if !MatchQuery(idx, "ongzhangha") {
+			t.Fatal("expected match")
+		}
+	})
+	if allocsQuery != 0 {
+		t.Fatalf("MatchQuery allocated %.1f times, want 0", allocsQuery)
 	}
 }
 

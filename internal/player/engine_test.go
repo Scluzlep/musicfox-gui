@@ -1,0 +1,688 @@
+package player
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/gopxl/beep/v2"
+)
+
+type mockSink struct {
+	mu       sync.Mutex
+	mixer    beep.Mixer
+	deviceID string
+}
+
+func (s *mockSink) Lock()                  { s.mu.Lock() }
+func (s *mockSink) Unlock()                { s.mu.Unlock() }
+func (s *mockSink) Play(st beep.Streamer)  { s.mu.Lock(); s.mixer.Add(st); s.mu.Unlock() }
+func (s *mockSink) Clear()                 { s.mu.Lock(); s.mixer.Clear(); s.mu.Unlock() }
+func (s *mockSink) Close() error           { s.Clear(); return nil }
+func (s *mockSink) ActiveDeviceID() string { return s.deviceID }
+func (s *mockSink) SetOutputConfig(deviceID string, _ bool) error {
+	s.deviceID = deviceID
+	return nil
+}
+
+func (s *mockSink) drainFrames(frames int) (int, bool) {
+	buf := make([][2]float64, frames)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mixer.Stream(buf)
+}
+
+func buildTestWAV(sampleRate, numFrames int) []byte {
+	const channels = 2
+	const bitsPerSample = 16
+	blockAlign := channels * bitsPerSample / 8
+	dataSize := numFrames * blockAlign
+	var buf bytes.Buffer
+	buf.WriteString("RIFF")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(36+dataSize))
+	buf.WriteString("WAVE")
+	buf.WriteString("fmt ")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(16))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(1))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(channels))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate))
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(sampleRate*blockAlign))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(blockAlign))
+	_ = binary.Write(&buf, binary.LittleEndian, uint16(bitsPerSample))
+	buf.WriteString("data")
+	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
+	for i := 0; i < numFrames; i++ {
+		v := int16(i % 30000)
+		_ = binary.Write(&buf, binary.LittleEndian, v)
+		_ = binary.Write(&buf, binary.LittleEndian, -v)
+	}
+	return buf.Bytes()
+}
+
+func buildTestMP3(numFrames int) []byte {
+	// MPEG1 Layer III, 128 kbps, 44100 Hz, Stereo, no CRC, no padding -> 417 bytes per frame (1152 samples).
+	const frameSize = 417
+	frame := make([]byte, frameSize)
+	frame[0] = 0xFF
+	frame[1] = 0xFB
+	frame[2] = 0x90
+	frame[3] = 0x00
+	out := make([]byte, 0, numFrames*frameSize)
+	for i := 0; i < numFrames; i++ {
+		out = append(out, frame...)
+	}
+	return out
+}
+
+func TestEngineProxyTransportConfig(t *testing.T) {
+	eng := NewEngine(0.8, nil)
+	defer eng.Close()
+
+	if eng.httpTrans.TLSHandshakeTimeout != 8*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want 8s", eng.httpTrans.TLSHandshakeTimeout)
+	}
+	if eng.httpTrans.ResponseHeaderTimeout != 20*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want 20s", eng.httpTrans.ResponseHeaderTimeout)
+	}
+	req, _ := http.NewRequest(http.MethodGet, "https://example.com/a.mp3", nil)
+	eng.SetProxyMode("direct")
+	u, err := eng.httpTrans.Proxy(req)
+	if err != nil || u != nil {
+		t.Fatalf("direct mode Proxy = (%v, %v), want (nil, nil)", u, err)
+	}
+}
+
+func TestProgressiveFileReadAtPreservesWriteOffset(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "pf-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := newProgressiveFileFromFile(f, -1)
+	defer pf.Close()
+
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() {
+		pf.consumeWithCancel(ctx, cancel, pr)
+	}()
+
+	var expected bytes.Buffer
+	chunk1 := bytes.Repeat([]byte("A"), 4096)
+	chunk2 := bytes.Repeat([]byte("B"), 4096)
+	chunk3 := bytes.Repeat([]byte("C"), 4096)
+	expected.Write(chunk1)
+	expected.Write(chunk2)
+	expected.Write(chunk3)
+
+	if _, err := pw.Write(chunk1); err != nil {
+		t.Fatal(err)
+	}
+	if err := pf.waitForBytes(ctx, 4096); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read from offset 0 and offset 1024 concurrently with subsequent sequential writes.
+	got1 := make([]byte, 100)
+	n, err := pf.readAt(got1, 1024)
+	if err != nil || n != 100 || !bytes.Equal(got1, bytes.Repeat([]byte("A"), 100)) {
+		t.Fatalf("readAt(1024) = (%d, %v), data mismatch", n, err)
+	}
+
+	if _, err := pw.Write(chunk2); err != nil {
+		t.Fatal(err)
+	}
+	if err := pf.waitForBytes(ctx, 8192); err != nil {
+		t.Fatal(err)
+	}
+	got2 := make([]byte, 128)
+	n, err = pf.readAt(got2, 4096)
+	if err != nil || n != 128 || !bytes.Equal(got2, bytes.Repeat([]byte("B"), 128)) {
+		t.Fatalf("readAt(4096) = (%d, %v), data mismatch", n, err)
+	}
+
+	if _, err := pw.Write(chunk3); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+
+	// Wait for consume to reach EOF.
+	deadline := time.Now().Add(2 * time.Second)
+	for !pf.isEOF() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !pf.isEOF() {
+		t.Fatal("expected progressiveFile to reach EOF")
+	}
+
+	full := make([]byte, expected.Len())
+	off := 0
+	for off < len(full) {
+		rn, rerr := pf.readAt(full[off:], int64(off))
+		off += rn
+		if rerr != nil {
+			if rerr == io.EOF {
+				break
+			}
+			t.Fatalf("readAt full failed at %d: %v", off, rerr)
+		}
+	}
+	if !bytes.Equal(full, expected.Bytes()) {
+		t.Fatalf("sequential writes corrupted by concurrent readAt calls")
+	}
+}
+
+func TestProgressiveFileConsumeStallTimeout(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "stall-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpPath := f.Name()
+	pf := newProgressiveFileFromFile(f, 1024*1024)
+	pf.stallTimeout = 80 * time.Millisecond
+
+	committed := atomic.Bool{}
+	pf.cacheDir = t.TempDir()
+	pf.cacheTarget = filepath.Join(pf.cacheDir, "mf_1_std.mp3")
+	pf.onCommit = func(_, _, _ string) { committed.Store(true) }
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		pf.consumeWithCancel(ctx, cancel, pr)
+		close(done)
+	}()
+
+	// Write a tiny burst, then stall forever.
+	_, _ = pw.Write(bytes.Repeat([]byte("x"), 5000))
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("consumeWithCancel did not abort on stall timeout")
+	}
+	if pf.streamErr() == nil {
+		t.Fatal("expected non-nil stall error on pf")
+	}
+	_ = pf.Close()
+	if committed.Load() {
+		t.Fatal("stalled incomplete download must not be committed to cache")
+	}
+	if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+		t.Fatalf("expected aborted temp file %q to be deleted", tmpPath)
+	}
+}
+
+func TestProgressiveStreamWrapperMP3StreamingAndUpgradeOnSeek(t *testing.T) {
+	mp3Data := buildTestMP3(300) // ~125 KB, > 96 KB
+	if len(mp3Data) <= 96*1024 {
+		t.Fatalf("test MP3 too small: %d", len(mp3Data))
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "mp3-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := newProgressiveFileFromFile(f, int64(len(mp3Data)))
+	defer pf.Close()
+
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pf.consumeWithCancel(ctx, cancel, pr)
+
+	// Feed first 100 KB (not EOF yet!).
+	split := 100 * 1024
+	go func() {
+		_, _ = pw.Write(mp3Data[:split])
+	}()
+
+	if err := pf.waitForBytes(ctx, 96*1024); err != nil {
+		t.Fatal(err)
+	}
+	if pf.isEOF() {
+		t.Fatal("expected pf not to be at EOF yet")
+	}
+
+	dec, fmtInfo, err := decodeAudioReader("mp3", &progressiveSeqView{pf: pf})
+	if err != nil {
+		t.Fatalf("mp3 decode over progressiveSeqView failed: %v", err)
+	}
+	wrapper := &progressiveStreamWrapper{
+		formatKind:         "mp3",
+		pf:                 pf,
+		format:             fmtInfo,
+		fallbackDurationMs: 12000,
+		cur:                dec,
+	}
+	defer wrapper.Close()
+
+	// Len returns fallbackDurationMs samples until upgraded.
+	wantFallbackSamples := fmtInfo.SampleRate.N(12000 * time.Millisecond)
+	if gotLen := wrapper.Len(); gotLen != wantFallbackSamples {
+		t.Fatalf("wrapper.Len() before upgrade = %d, want %d", gotLen, wantFallbackSamples)
+	}
+
+	// Seeking before EOF must fail immediately without blocking.
+	if err := wrapper.Seek(44100); !errors.Is(err, errStreamBuffering) {
+		t.Fatalf("Seek before EOF = %v, want errStreamBuffering", err)
+	}
+
+	// Stream a bit sequentially while still downloading.
+	pcm := make([][2]float64, 512)
+	if n, ok := wrapper.Stream(pcm); !ok || n == 0 {
+		t.Fatalf("Stream while progressive = (%d, %v)", n, ok)
+	}
+
+	// Finish download and reach EOF.
+	if _, err := pw.Write(mp3Data[split:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = pw.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	for !pf.isEOF() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !pf.isEOF() {
+		t.Fatal("expected pf to reach EOF")
+	}
+
+	// Seek now upgrades to seekableView decoder with true Len().
+	targetSample := 44100 * 2
+	if err := wrapper.Seek(targetSample); err != nil {
+		t.Fatalf("Seek after EOF failed: %v", err)
+	}
+	if !wrapper.isUpgraded() {
+		t.Fatal("expected wrapper to be upgraded after Seek at EOF")
+	}
+	if wrapper.Len() == wantFallbackSamples || wrapper.Len() <= 0 {
+		t.Fatalf("expected upgraded Len() to reflect decoded length, got %d", wrapper.Len())
+	}
+	if pos := wrapper.Position(); pos != targetSample {
+		t.Fatalf("Position() after Seek = %d, want %d", pos, targetSample)
+	}
+}
+
+type non44100TestStreamer struct {
+	mu  sync.Mutex
+	pos int
+	len int
+	err error
+}
+
+func (s *non44100TestStreamer) Stream(samples [][2]float64) (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil || s.pos >= s.len {
+		return 0, false
+	}
+	n := len(samples)
+	if s.pos+n > s.len {
+		n = s.len - s.pos
+	}
+	for i := 0; i < n; i++ {
+		val := float64(s.pos+i) / float64(s.len)
+		samples[i] = [2]float64{val, val}
+	}
+	s.pos += n
+	return n, true
+}
+func (s *non44100TestStreamer) Err() error    { s.mu.Lock(); defer s.mu.Unlock(); return s.err }
+func (s *non44100TestStreamer) Len() int      { return s.len }
+func (s *non44100TestStreamer) Position() int { s.mu.Lock(); defer s.mu.Unlock(); return s.pos }
+func (s *non44100TestStreamer) Seek(p int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p < 0 || p > s.len {
+		return errors.New("out of bounds")
+	}
+	s.pos = p
+	return nil
+}
+func (s *non44100TestStreamer) Close() error { return nil }
+
+func TestEngineSeekResetsResamplerAndPendingPauseResume(t *testing.T) {
+	eng := NewEngine(1.0, nil)
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Pause while pending before startDecoded -> starts Paused: true.
+	gen1 := eng.PreparePlay(10000)
+	if !eng.IsPending() {
+		t.Fatal("expected IsPending() == true after PreparePlay")
+	}
+	eng.Pause()
+	if !eng.IsPending() {
+		t.Fatal("expected IsPending() == true after Pause while buffering")
+	}
+
+	st1 := &non44100TestStreamer{len: 22050 * 10}
+	fmt22 := beep.Format{SampleRate: 22050, NumChannels: 2, Precision: 2}
+	if err := eng.startDecodedWithMeta(nil, gen1, nil, nil, "", st1, fmt22, 1.0, 10000); err != nil {
+		t.Fatalf("startDecodedWithMeta failed: %v", err)
+	}
+	if eng.IsPending() {
+		t.Fatal("expected IsPending() == false after startDecoded")
+	}
+	if eng.IsPlaying() {
+		t.Fatal("expected IsPlaying() == false because Pause() was called while pending")
+	}
+	eng.Resume()
+	if !eng.IsPlaying() {
+		t.Fatal("expected IsPlaying() == true after Resume")
+	}
+
+	// Drain near end so Resampler hits r.end, then seek backward to verify Resampler reset!
+	sink.drainFrames(1000)
+	eng.mu.Lock()
+	resamplerBefore := eng.vol.Streamer
+	eng.mu.Unlock()
+
+	if err := eng.SeekMs(5000); err != nil {
+		t.Fatalf("SeekMs failed: %v", err)
+	}
+	eng.mu.Lock()
+	resamplerAfter := eng.vol.Streamer
+	eng.mu.Unlock()
+	if resamplerAfter == resamplerBefore {
+		t.Fatal("expected vol.Streamer resampler to be replaced on SeekMs")
+	}
+
+	// Seek to near end, drain to end, then seek back to 1000ms and confirm audio still streams!
+	if err := eng.SeekMs(9990); err != nil {
+		t.Fatal(err)
+	}
+	sink.drainFrames(2048)
+	if err := eng.SeekMs(1000); err != nil {
+		t.Fatal(err)
+	}
+	n, ok := sink.drainFrames(512)
+	if !ok || n != 512 {
+		t.Fatalf("expected resampled audio after backward seek from EOF, got (%d, %v)", n, ok)
+	}
+
+	// Resume while pending clears pendingPaused -> starts playing!
+	gen2 := eng.PreparePlay(5000)
+	eng.Pause()
+	eng.Resume()
+	st2 := &non44100TestStreamer{len: 44100 * 5}
+	fmt44 := beep.Format{SampleRate: 44100, NumChannels: 2, Precision: 2}
+	if err := eng.startDecodedWithMeta(nil, gen2, nil, nil, "", st2, fmt44, 1.0, 5000); err != nil {
+		t.Fatal(err)
+	}
+	if !eng.IsPlaying() {
+		t.Fatal("expected IsPlaying() == true when Resume() cleared pendingPaused")
+	}
+}
+
+func TestEngineStreamErrorInvalidatesCacheAndSkipsOnEnded(t *testing.T) {
+	cacheDir := t.TempDir()
+	var endedCalled atomic.Int32
+	var errCalled atomic.Int32
+
+	eng := NewEngine(1.0, func() { endedCalled.Add(1) })
+	eng.SetOnStreamError(func(err error) {
+		if err != nil {
+			errCalled.Add(1)
+		}
+	})
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Put a file in cache and acquire active hold just like PlayTrackWithGen does.
+	f, d, stem, err := eng.cache.PrepareTemp(999, "standard")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(buildTestWAV(44100, 44100))
+	_ = f.Close()
+	cachePath := filepath.Join(d, stem+".wav")
+	eng.cache.CommitTemp(f.Name(), d, cachePath)
+
+	openFile, err := os.Open(cachePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.cache.AcquireActive(cachePath)
+
+	broken := &non44100TestStreamer{len: 1000, err: errors.New("corrupted stream")}
+	gen := eng.PreparePlay(1000)
+	if err := eng.startDecodedWithMeta(nil, gen, openFile, nil, cachePath, broken, beep.Format{SampleRate: 44100, NumChannels: 2, Precision: 2}, 1.0, 1000); err != nil {
+		t.Fatal(err)
+	}
+
+	sink.drainFrames(512)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for errCalled.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if errCalled.Load() != 1 {
+		t.Fatalf("expected onStreamError to be called once, got %d", errCalled.Load())
+	}
+	if endedCalled.Load() != 0 {
+		t.Fatalf("onEnded must NOT fire on stream error, got %d", endedCalled.Load())
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected corrupted cached file %q to be invalidated/removed, err=%v", cachePath, err)
+	}
+}
+
+func TestPlayTrackWithGenTrialAndActualQualityCaching(t *testing.T) {
+	wavFull := buildTestWAV(44100, 44100*2) // 2s valid WAV (>4KB)
+	if len(wavFull) <= 4096 {
+		t.Fatalf("test wav too small: %d", len(wavFull))
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write(wavFull)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(0.5, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	waitEOF := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			eng.mu.Lock()
+			pf := eng.streamFile
+			eng.mu.Unlock()
+			if pf != nil && pf.isEOF() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for stream download EOF")
+	}
+
+	// 1. IsTrial == true must NOT cache even if fallbackDurationMs is small.
+	gen1 := eng.PreparePlay(2000)
+	err := eng.PlayTrackWithGen(gen1, 5001, "exhigh", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/trial.wav",
+			Ext:           "wav",
+			ActualQuality: "standard",
+			IsTrial:       true,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("PlayTrackWithGen(trial) failed: %v", err)
+	}
+	waitEOF()
+	eng.Stop()
+	if st := eng.CacheStats(); st.Files != 0 {
+		t.Fatalf("expected 0 cached files after IsTrial stream, got %+v", st)
+	}
+
+	// 2. Truncated duration (fallbackDurationMs >= 60s but decoded < fallbackDurationMs - 15s) must NOT cache.
+	gen2 := eng.PreparePlay(180000)
+	err = eng.PlayTrackWithGen(gen2, 5002, "exhigh", 180000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/short.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			IsTrial:       false,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("PlayTrackWithGen(truncated) failed: %v", err)
+	}
+	waitEOF()
+	eng.Stop()
+	if st := eng.CacheStats(); st.Files != 0 {
+		t.Fatalf("expected 0 cached files after truncated stream, got %+v", st)
+	}
+
+	// 3. Full non-trial stream caches under ActualQuality ("exhigh") rather than requested ("jymaster").
+	gen3 := eng.PreparePlay(2000)
+	err = eng.PlayTrackWithGen(gen3, 5003, "jymaster", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/full.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			IsTrial:       false,
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("PlayTrackWithGen(full) failed: %v", err)
+	}
+	waitEOF()
+	eng.Stop()
+	if _, ok := eng.cache.Lookup(5003, "jymaster"); ok {
+		t.Fatal("must not cache downgraded stream under requested quality 'jymaster'")
+	}
+	if p, ok := eng.cache.Lookup(5003, "exhigh"); !ok || p == "" {
+		t.Fatal("expected stream to be cached under ActualQuality 'exhigh'")
+	}
+}
+
+func TestEngineSeekMsWaitsOutsideSinkLockAndNonBlocking(t *testing.T) {
+	mp3Data := buildTestMP3(300) // ~125 KB, ~7.8s
+	split := 100 * 1024
+	releaseTail := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(mp3Data[:split])
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		select {
+		case <-releaseTail:
+			_, _ = w.Write(mp3Data[split:])
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+
+	eng := NewEngine(0.5, nil)
+	eng.seekWaitTimeout = 60 * time.Millisecond
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	gen := eng.PreparePlay(7800)
+	if err := eng.PlayTrackWithGen(gen, 6001, "standard", 7800, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{URL: srv.URL + "/song.mp3", Ext: "mp3", ActualQuality: "standard"}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen failed: %v", err)
+	}
+
+	// While tail hasn't finished yet, SeekMs times out at 60ms without blocking sink.Lock().
+	if err := eng.SeekMs(2000); !errors.Is(err, errStreamBuffering) {
+		t.Fatalf("SeekMs while still downloading = %v, want errStreamBuffering", err)
+	}
+	// Reset wait timeout, release tail, and SeekMs should wait for EOF and upgrade cleanly.
+	eng.mu.Lock()
+	eng.seekWaitTimeout = 2 * time.Second
+	eng.mu.Unlock()
+	close(releaseTail)
+
+	if err := eng.SeekMs(2000); err != nil {
+		t.Fatalf("SeekMs after tail release failed: %v", err)
+	}
+	posMs, _, _ := eng.PositionMs()
+	if posMs < 1900 {
+		t.Fatalf("PositionMs after SeekMs(2000) = %d, want >= 1900", posMs)
+	}
+}
+
+func TestPlayTrackWithGenTruncatedMP3NotCached(t *testing.T) {
+	mp3Data := buildTestMP3(300) // ~7.8s MP3
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(mp3Data)
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(0.5, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Fallback duration is 180s, actual MP3 is ~7.8s (< 180s - 15s) -> must NOT cache on EOF/Stop.
+	gen := eng.PreparePlay(180000)
+	if err := eng.PlayTrackWithGen(gen, 6002, "standard", 180000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{URL: srv.URL + "/trial.mp3", Ext: "mp3", ActualQuality: "standard"}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen failed: %v", err)
+	}
+	// Wait briefly for download EOF verification to complete, then Stop() -> Close().
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.mu.Lock()
+		pf := eng.streamFile
+		eng.mu.Unlock()
+		if pf != nil && pf.isEOF() {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	eng.Stop()
+	if st := eng.CacheStats(); st.Files != 0 {
+		t.Fatalf("expected truncated MP3 not to be cached, got %+v", st)
+	}
+}

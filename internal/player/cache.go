@@ -185,28 +185,35 @@ func (c *AudioCache) PrepareTemp(trackID int64, quality string) (f *os.File, tar
 	return f, "", "", err
 }
 
+func normalizeActiveKey(p string) string {
+	if p == "" {
+		return ""
+	}
+	return strings.ToLower(filepath.Clean(p))
+}
+
 // AcquireActive prevents eviction/Clear from removing an open cache or temp file path.
 func (c *AudioCache) AcquireActive(path string) {
-	if path == "" {
+	key := normalizeActiveKey(path)
+	if key == "" {
 		return
 	}
-	clean := filepath.Clean(path)
 	c.mu.Lock()
-	c.activeSet[clean]++
+	c.activeSet[key]++
 	c.mu.Unlock()
 }
 
 // ReleaseActive decrements the active hold count on a cache or temp file path.
 func (c *AudioCache) ReleaseActive(path string) {
-	if path == "" {
+	key := normalizeActiveKey(path)
+	if key == "" {
 		return
 	}
-	clean := filepath.Clean(path)
 	c.mu.Lock()
-	if n := c.activeSet[clean]; n <= 1 {
-		delete(c.activeSet, clean)
+	if n := c.activeSet[key]; n <= 1 {
+		delete(c.activeSet, key)
 	} else {
-		c.activeSet[clean] = n - 1
+		c.activeSet[key] = n - 1
 	}
 	c.mu.Unlock()
 }
@@ -218,13 +225,21 @@ func (c *AudioCache) CommitTemp(tmpPath, targetDir, targetPath string) {
 	}
 	defer c.ReleaseActive(tmpPath)
 
+	cleanTmp := filepath.Clean(tmpPath)
+	cleanTarget := ""
+	normTarget := ""
+	if targetPath != "" {
+		cleanTarget = filepath.Clean(targetPath)
+		normTarget = normalizeActiveKey(cleanTarget)
+	}
+
 	c.mu.Lock()
 	dir := c.dir
 	maxMB := c.maxMB
+	targetActive := normTarget != "" && c.activeSet[normTarget] > 0
 	c.mu.Unlock()
 
-	cleanTmp := filepath.Clean(tmpPath)
-	if dir == "" || maxMB == 0 || targetPath == "" || cleanCacheDir(targetDir) != cleanCacheDir(dir) {
+	if dir == "" || maxMB == 0 || cleanTarget == "" || cleanCacheDir(targetDir) != cleanCacheDir(dir) || targetActive {
 		_ = os.Remove(cleanTmp)
 		return
 	}
@@ -232,16 +247,21 @@ func (c *AudioCache) CommitTemp(tmpPath, targetDir, targetPath string) {
 		_ = os.Remove(cleanTmp)
 		return
 	}
-	cleanTarget := filepath.Clean(targetPath)
+
+	c.mu.Lock()
+	if normTarget != "" && c.activeSet[normTarget] > 0 {
+		c.mu.Unlock()
+		_ = os.Remove(cleanTmp)
+		return
+	}
 	_ = os.Remove(cleanTarget)
 	if err := os.Rename(cleanTmp, cleanTarget); err != nil {
+		c.mu.Unlock()
 		_ = os.Remove(cleanTmp)
 		return
 	}
 	now := time.Now()
 	_ = os.Chtimes(cleanTarget, now, now)
-
-	c.mu.Lock()
 	c.scanAndEnforceLocked(false)
 	cb := c.onChanged
 	c.mu.Unlock()
@@ -279,7 +299,7 @@ func (c *AudioCache) Clear() error {
 			continue
 		}
 		full := filepath.Join(dir, name)
-		if c.activeSet[full] > 0 {
+		if c.activeSet[normalizeActiveKey(full)] > 0 {
 			continue
 		}
 		_ = os.Remove(full)
@@ -300,8 +320,9 @@ func (c *AudioCache) Invalidate(path string) {
 		return
 	}
 	clean := filepath.Clean(path)
+	key := normalizeActiveKey(clean)
 	c.mu.Lock()
-	if c.activeSet[clean] == 0 {
+	if c.activeSet[key] == 0 {
 		_ = os.Remove(clean)
 	}
 	c.scanAndEnforceLocked(false)
@@ -341,7 +362,7 @@ func (c *AudioCache) scanAndEnforceLocked(cleanTemps bool) {
 		name := e.Name()
 		full := filepath.Join(c.dir, name)
 		if strings.HasPrefix(name, ".mf_tmp_") {
-			if cleanTemps && c.activeSet[full] == 0 {
+			if cleanTemps && c.activeSet[normalizeActiveKey(full)] == 0 {
 				_ = os.Remove(full)
 			}
 			continue
@@ -374,7 +395,7 @@ func (c *AudioCache) scanAndEnforceLocked(cleanTemps bool) {
 			})
 			kept := items[:0]
 			for _, it := range items {
-				if totalBytes > maxBytes && c.activeSet[it.path] == 0 {
+				if totalBytes > maxBytes && c.activeSet[normalizeActiveKey(it.path)] == 0 {
 					if os.Remove(it.path) == nil {
 						totalBytes -= it.size
 						continue

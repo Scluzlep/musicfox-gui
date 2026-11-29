@@ -22,12 +22,13 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 const (
 	AppUserModelID = "MusicFox"
 	AppDisplayName = "MusicFox"
-	appVersion     = "2.0.2"
 	appPublisher   = "Scluzlep"
 
 	uninstallRegPath = `Software\Microsoft\Windows\CurrentVersion\Uninstall\MusicFox`
@@ -56,6 +57,7 @@ type UninstallOptions struct {
 	RegisterWindows bool
 	SkipStopDaemon  bool
 	PurgeData       bool
+	DeferSelfDelete bool
 	SelfExePath     string
 	OnProgress      func(pct int, msg string)
 }
@@ -204,7 +206,7 @@ func Install(opts InstallOptions) error {
 
 	if !opts.SkipStopDaemon {
 		reportProgress(opts.OnProgress, 5, "正在检查并关闭运行中的 MusicFox...")
-		stopRunningDaemon()
+		stopRunningDaemon(absInstallDir)
 	}
 
 	reportProgress(opts.OnProgress, 15, "正在准备安装目录...")
@@ -275,32 +277,69 @@ func Install(opts InstallOptions) error {
 	return nil
 }
 
-func Uninstall(opts UninstallOptions) error {
-	installDir := strings.TrimSpace(opts.InstallDir)
-	selfExe := strings.TrimSpace(opts.SelfExePath)
+// ResolveUninstallTarget resolves the canonical installation directory, Uninstall.exe path,
+// and whether the current executable is running directly from that Uninstall.exe path.
+func ResolveUninstallTarget(installDir, selfExePath string) (absInstallDir, uninstallExe string, runningFromUninstaller bool, err error) {
+	dir := strings.TrimSpace(installDir)
+	selfExe := strings.TrimSpace(selfExePath)
 	if selfExe == "" {
-		if exe, err := os.Executable(); err == nil {
+		if exe, exeErr := os.Executable(); exeErr == nil {
 			selfExe = exe
 		}
 	}
-	if installDir == "" {
+	if dir == "" {
 		if selfExe != "" && strings.EqualFold(filepath.Base(selfExe), "Uninstall.exe") {
-			installDir = filepath.Dir(selfExe)
+			dir = filepath.Dir(selfExe)
 		} else {
-			installDir = PreferredInstallDir()
+			dir = PreferredInstallDir()
 		}
 	}
-	absInstallDir, err := filepath.Abs(filepath.Clean(installDir))
+	absInstallDir, err = filepath.Abs(filepath.Clean(dir))
 	if err != nil {
-		return fmt.Errorf("resolve install directory: %w", err)
+		return "", "", false, fmt.Errorf("resolve install directory: %w", err)
+	}
+	uninstallExe = filepath.Join(absInstallDir, "Uninstall.exe")
+	if selfExe != "" {
+		if absSelf, selfErr := filepath.Abs(filepath.Clean(selfExe)); selfErr == nil {
+			runningFromUninstaller = strings.EqualFold(absSelf, uninstallExe)
+		}
+	}
+	return absInstallDir, uninstallExe, runningFromUninstaller, nil
+}
+
+func Uninstall(opts UninstallOptions) error {
+	absInstallDir, uninstallExe, runningFromUninstaller, err := ResolveUninstallTarget(opts.InstallDir, opts.SelfExePath)
+	if err != nil {
+		return err
 	}
 
 	if !opts.SkipStopDaemon {
 		reportProgress(opts.OnProgress, 10, "正在停止运行中的 MusicFox...")
-		stopRunningDaemon()
+		stopRunningDaemon(absInstallDir)
 	}
 
-	reportProgress(opts.OnProgress, 30, "正在移除快捷方式...")
+	// Remove core application binaries before deleting shortcuts and Windows registry metadata
+	// so a locked file never leaves a broken half-uninstalled installation.
+	reportProgress(opts.OnProgress, 30, "正在删除程序文件...")
+	appFiles := []string{
+		"MusicFox.exe",
+		"musicfox-core.exe",
+		"musicfox-ui.exe",
+		"musicfox-ctl.exe",
+		"README.md",
+		"portable.mode",
+	}
+	for _, name := range appFiles {
+		p := filepath.Join(absInstallDir, name)
+		if err := removeFileWithRetry(p, removeMaxAttempts, removeRetryDelay); err != nil {
+			return fmt.Errorf("remove %s: %w", name, err)
+		}
+	}
+	if err := removeAllWithRetry(filepath.Join(absInstallDir, "cache"), removeMaxAttempts, removeRetryDelay); err != nil {
+		return fmt.Errorf("remove cache directory: %w", err)
+	}
+
+	reportProgress(opts.OnProgress, 55, "正在移除快捷方式...")
 	startMenuDir := strings.TrimSpace(opts.StartMenuDir)
 	if startMenuDir == "" {
 		startMenuDir = DefaultStartMenuDir()
@@ -322,55 +361,30 @@ func Uninstall(opts UninstallOptions) error {
 	}
 
 	if opts.RegisterWindows {
-		reportProgress(opts.OnProgress, 50, "正在清理注册表项...")
+		reportProgress(opts.OnProgress, 70, "正在清理注册表项...")
 		if err := unregisterWindowsMetadata(); err != nil {
 			return fmt.Errorf("unregister Windows metadata: %w", err)
 		}
 	}
 
-	reportProgress(opts.OnProgress, 70, "正在删除程序文件...")
-	appFiles := []string{
-		"MusicFox.exe",
-		"musicfox-core.exe",
-		"musicfox-ui.exe",
-		"musicfox-ctl.exe",
-		"README.md",
-		"portable.mode",
-	}
-	for _, name := range appFiles {
-		p := filepath.Join(absInstallDir, name)
-		if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove %s: %w", name, err)
-		}
-	}
-	if err := os.RemoveAll(filepath.Join(absInstallDir, "cache")); err != nil {
-		return fmt.Errorf("remove cache directory: %w", err)
-	}
-
 	if opts.PurgeData {
 		reportProgress(opts.OnProgress, 85, "正在清理用户数据...")
 		if dir := appDataConfigDir(); dir != "" {
-			if err := os.RemoveAll(dir); err != nil {
+			if err := removeAllWithRetry(dir, removeMaxAttempts, removeRetryDelay); err != nil {
 				return fmt.Errorf("remove user data directory: %w", err)
 			}
 		}
 	}
 
-	uninstallExe := filepath.Join(absInstallDir, "Uninstall.exe")
-	runningFromUninstaller := false
-	if selfExe != "" {
-		if absSelf, err := filepath.Abs(filepath.Clean(selfExe)); err == nil {
-			runningFromUninstaller = strings.EqualFold(absSelf, uninstallExe)
-		}
-	}
-
 	reportProgress(opts.OnProgress, 95, "正在完成清理...")
 	if runningFromUninstaller {
-		if err := scheduleSelfDelete(uninstallExe, absInstallDir); err != nil {
-			return fmt.Errorf("schedule self-delete: %w", err)
+		if !opts.DeferSelfDelete {
+			if err := ScheduleSelfDelete(uninstallExe, absInstallDir); err != nil {
+				return fmt.Errorf("schedule self-delete: %w", err)
+			}
 		}
 	} else {
-		if err := os.Remove(uninstallExe); err != nil && !os.IsNotExist(err) {
+		if err := removeFileWithRetry(uninstallExe, removeMaxAttempts, removeRetryDelay); err != nil {
 			return fmt.Errorf("remove Uninstall.exe: %w", err)
 		}
 		// Only removes installDir if empty, preserving unrelated user files if any.
@@ -397,23 +411,26 @@ type daemonInfo struct {
 	PID   int    `json:"pid"`
 }
 
-func stopRunningDaemon() {
-	dir := appDataConfigDir()
-	if dir == "" {
-		return
+func stopRunningDaemon(absInstallDir string) {
+	var candidates []string
+	seen := make(map[string]struct{})
+	addCandidate := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		key := strings.ToLower(clean)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, clean)
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "daemon.json"))
-	if err != nil {
-		return
+	if dir := appDataConfigDir(); dir != "" {
+		addCandidate(filepath.Join(dir, "daemon.json"))
 	}
-	var info daemonInfo
-	if err := json.Unmarshal(raw, &info); err != nil {
-		return
-	}
-	addr := strings.TrimSpace(info.Addr)
-	token := strings.TrimSpace(info.Token)
-	if addr == "" || token == "" {
-		return
+	if absInstallDir != "" {
+		addCandidate(filepath.Join(absInstallDir, "data", "daemon.json"))
 	}
 
 	client := &http.Client{
@@ -424,34 +441,161 @@ func stopRunningDaemon() {
 	}
 	defer client.CloseIdleConnections()
 
-	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/control", bytes.NewReader([]byte(`{"action":"quit"}`)))
-	if err != nil {
-		return
-	}
-	req.Header.Set(tokenHeader, token)
-	req.Header.Set("Content-Type", "application/json")
+	stoppedAny := false
+	for _, daemonPath := range candidates {
+		raw, err := os.ReadFile(daemonPath)
+		if err != nil {
+			continue
+		}
+		var info daemonInfo
+		if err := json.Unmarshal(raw, &info); err != nil {
+			continue
+		}
+		addr := strings.TrimSpace(info.Addr)
+		token := strings.TrimSpace(info.Token)
+		if addr == "" || token == "" {
+			continue
+		}
+		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/control", bytes.NewReader([]byte(`{"action":"quit"}`)))
+		if err != nil {
+			continue
+		}
+		req.Header.Set(tokenHeader, token)
+		req.Header.Set("Content-Type", "application/json")
 
-	resp, err := client.Do(req)
-	if err != nil {
-		return
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			stoppedAny = true
+			if info.PID > 0 && info.PID != os.Getpid() {
+				waitPIDExit(info.PID, 3*time.Second)
+			} else {
+				time.Sleep(300 * time.Millisecond)
+			}
+		}
 	}
-	_ = resp.Body.Close()
 
-	if info.PID > 0 && info.PID != os.Getpid() {
-		waitPIDExit(info.PID, 3*time.Second)
-	} else {
-		time.Sleep(300 * time.Millisecond)
+	if absInstallDir != "" {
+		if waitDirProcessesExit(absInstallDir, 3*time.Second, "musicfox-ui.exe", "musicfox-core.exe") {
+			stoppedAny = true
+		}
 	}
-	time.Sleep(150 * time.Millisecond)
+	if stoppedAny {
+		time.Sleep(150 * time.Millisecond)
+	}
 }
 
 func waitPIDExit(pid int, timeout time.Duration) {
-	h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+	if pid <= 0 || pid == os.Getpid() {
+		return
+	}
+	if h, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid)); err == nil {
+		defer windows.CloseHandle(h)
+		_, _ = windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
+		return
+	}
+
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
 		return
 	}
 	defer windows.CloseHandle(h)
-	_, _ = windows.WaitForSingleObject(h, uint32(timeout.Milliseconds()))
+
+	const stillActive = 259 // STILL_ACTIVE
+	deadline := time.Now().Add(timeout)
+	for {
+		var exitCode uint32
+		if err := windows.GetExitCodeProcess(h, &exitCode); err != nil || exitCode != stillActive {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+func isPathInsideDir(filePath, dirPath string) bool {
+	if filePath == "" || dirPath == "" {
+		return false
+	}
+	cleanFile := filepath.Clean(filePath)
+	cleanDir := filepath.Clean(dirPath)
+	if absF, err := filepath.Abs(cleanFile); err == nil {
+		cleanFile = absF
+	}
+	if absD, err := filepath.Abs(cleanDir); err == nil {
+		cleanDir = absD
+	}
+	rel, err := filepath.Rel(strings.ToLower(cleanDir), strings.ToLower(cleanFile))
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+func findProcessesInDir(absInstallDir string, exeNames ...string) []int {
+	if absInstallDir == "" || len(exeNames) == 0 {
+		return nil
+	}
+	want := make(map[string]struct{}, len(exeNames))
+	for _, name := range exeNames {
+		want[strings.ToLower(name)] = struct{}{}
+	}
+
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+
+	var pe windows.ProcessEntry32
+	pe.Size = uint32(unsafe.Sizeof(pe))
+	if err := windows.Process32First(snap, &pe); err != nil {
+		return nil
+	}
+
+	selfPID := uint32(os.Getpid())
+	var pids []int
+	for {
+		if pe.ProcessID != 0 && pe.ProcessID != selfPID {
+			exeBase := strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))
+			if _, ok := want[exeBase]; ok {
+				if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pe.ProcessID); err == nil {
+					var buf [1024]uint16
+					sz := uint32(len(buf))
+					qErr := windows.QueryFullProcessImageName(h, 0, &buf[0], &sz)
+					_ = windows.CloseHandle(h)
+					if qErr == nil && sz > 0 {
+						imgPath := windows.UTF16ToString(buf[:sz])
+						if isPathInsideDir(imgPath, absInstallDir) {
+							pids = append(pids, int(pe.ProcessID))
+						}
+					}
+				}
+			}
+		}
+		if err := windows.Process32Next(snap, &pe); err != nil {
+			break
+		}
+	}
+	return pids
+}
+
+func waitDirProcessesExit(absInstallDir string, timeout time.Duration, exeNames ...string) bool {
+	pids := findProcessesInDir(absInstallDir, exeNames...)
+	if len(pids) == 0 {
+		return false
+	}
+	deadline := time.Now().Add(timeout)
+	for _, pid := range pids {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			break
+		}
+		waitPIDExit(pid, rem)
+	}
+	return true
 }
 
 func extractPayloadZip(payload []byte, absInstallDir string, onProgress func(int, string)) error {
@@ -618,6 +762,8 @@ func copySetupAsUninstaller(setupExePath, uninstallExe string) error {
 const (
 	writeOpenMaxAttempts = 25
 	writeOpenRetryDelay  = 150 * time.Millisecond
+	removeMaxAttempts    = 20
+	removeRetryDelay     = 120 * time.Millisecond
 )
 
 func isTransientWriteOpenError(err error) bool {
@@ -628,6 +774,48 @@ func isTransientWriteOpenError(err error) bool {
 	return errno == windows.ERROR_SHARING_VIOLATION ||
 		errno == windows.ERROR_LOCK_VIOLATION ||
 		errno == windows.ERROR_ACCESS_DENIED
+}
+
+func removeFileWithRetry(path string, maxAttempts int, delay time.Duration) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := os.Remove(path)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+		lastErr = err
+		if !isTransientWriteOpenError(err) || attempt == maxAttempts-1 {
+			break
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
+}
+
+func removeAllWithRetry(path string, maxAttempts int, delay time.Duration) error {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		err := os.RemoveAll(path)
+		if err == nil || os.IsNotExist(err) {
+			return nil
+		}
+		lastErr = err
+		if !isTransientWriteOpenError(err) || attempt == maxAttempts-1 {
+			break
+		}
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+	}
+	return lastErr
 }
 
 func openFileForWriteWithRetry(path string, perm os.FileMode, maxAttempts int, delay time.Duration) (*os.File, error) {
@@ -672,7 +860,7 @@ func registerWindowsMetadata(installDir, targetExe, uninstallExe string) error {
 	if err := kUninst.SetStringValue("DisplayName", AppDisplayName); err != nil {
 		return err
 	}
-	if err := kUninst.SetStringValue("DisplayVersion", appVersion); err != nil {
+	if err := kUninst.SetStringValue("DisplayVersion", config.AppVersion); err != nil {
 		return err
 	}
 	if err := kUninst.SetStringValue("Publisher", appPublisher); err != nil {
@@ -706,10 +894,49 @@ func unregisterWindowsMetadata() error {
 	return nil
 }
 
-func scheduleSelfDelete(uninstallExe, installDir string) error {
-	cmdLine := fmt.Sprintf(`cmd.exe /C "ping 127.0.0.1 -n 2 > nul & del /f /q "%s" & rmdir "%s""`, uninstallExe, installDir)
+func withEnvVars(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	upperKeys := make(map[string]struct{}, len(overrides))
+	for k := range overrides {
+		upperKeys[strings.ToUpper(k)] = struct{}{}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, drop := upperKeys[strings.ToUpper(k)]; drop {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+// ScheduleSelfDelete spawns a detached cmd.exe loop that deletes Uninstall.exe and removes
+// absInstallDir once the current uninstaller process exits and releases its file lock.
+func ScheduleSelfDelete(uninstallExe, absInstallDir string) error {
+	cleanExe := filepath.Clean(strings.TrimSpace(uninstallExe))
+	cleanDir := filepath.Clean(strings.TrimSpace(absInstallDir))
+	if abs, err := filepath.Abs(cleanExe); err == nil {
+		cleanExe = abs
+	}
+	if abs, err := filepath.Abs(cleanDir); err == nil {
+		cleanDir = abs
+	}
+
+	const cmdLine = `cmd.exe /D /C "for /L %i in (1,1,25) do @(del /f /q "%MF_UNINST%" >nul 2>&1 & if not exist "%MF_UNINST%" (rmdir "%MF_DIR%" >nul 2>&1 & exit /b 0) else (ping 127.0.0.1 -n 2 >nul))"`
 	cmd := exec.Command("cmd.exe")
 	cmd.Dir = os.TempDir()
+	cmd.Env = withEnvVars(os.Environ(), map[string]string{
+		"MF_UNINST": cleanExe,
+		"MF_DIR":    cleanDir,
+	})
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CmdLine:       cmdLine,
 		HideWindow:    true,
@@ -1053,7 +1280,10 @@ func BrowseInstallDir(title, initialDir string) (string, bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
-	const coinitApartmentThreaded = 0x2
+	const (
+		coinitApartmentThreaded = 0x2
+		rpcEChangedMode         = 0x80010106
+	)
 	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded)
 	if hr == 0 || hr == 1 {
 		defer procCoUninitialize.Call()
@@ -1081,11 +1311,15 @@ func BrowseInstallDir(title, initialDir string) (string, bool) {
 		bifEditBox          = 0x0010
 		bifNewDialogStyle   = 0x0040
 	)
+	flags := uint32(bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle)
+	if uint32(hr) == rpcEChangedMode {
+		flags &^= bifNewDialogStyle
+	}
 	bi := browseInfoW{
 		hwndOwner:      owner,
 		pszDisplayName: &displayBuf[0],
 		lpszTitle:      titlePtr,
-		ulFlags:        bifReturnOnlyFSDirs | bifEditBox | bifNewDialogStyle,
+		ulFlags:        flags,
 		lpfn:           browseFolderCB,
 		lParam:         uintptr(unsafe.Pointer(initPtr)),
 	}
@@ -1144,19 +1378,22 @@ func LaunchApp(exePath string) error {
 	if clean == "" || clean == "." {
 		return os.ErrInvalid
 	}
+	absExe, err := filepath.Abs(clean)
+	if err != nil {
+		return err
+	}
 	verbPtr, err := windows.UTF16PtrFromString("open")
 	if err != nil {
 		return err
 	}
-	exePtr, err := windows.UTF16PtrFromString(clean)
+	exePtr, err := windows.UTF16PtrFromString(absExe)
 	if err != nil {
 		return err
 	}
-	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(clean))
+	dirPtr, err := windows.UTF16PtrFromString(filepath.Dir(absExe))
 	if err != nil {
 		return err
 	}
-	// ShellExecute triggers UAC elevation cleanly when MusicFox.exe requires admin.
 	return windows.ShellExecute(0, verbPtr, exePtr, nil, dirPtr, windows.SW_SHOWNORMAL)
 }
 

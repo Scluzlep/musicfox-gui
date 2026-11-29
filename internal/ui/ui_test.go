@@ -8,7 +8,9 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1535,4 +1537,456 @@ func TestSettingsStickyQuickJumpBottomAnchors(t *testing.T) {
 	if a.settingsActiveAnchor >= 5 {
 		t.Fatalf("expected scrolling back up to update settingsActiveAnchor < 5, got %d (pos=%+v)", a.settingsActiveAnchor, a.settingsList.List.Position)
 	}
+}
+
+func TestTopBar860dpLargeFontLoggedInNoOverflow(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.snap.UIFontSize = 18
+	a.snap.User = &protocol.UserProfile{
+		UserID:   42,
+		Nickname: "VeryLongLoggedInNicknameUser",
+	}
+
+	var ops op.Ops
+	var r input.Router
+	now := time.Now()
+	v := a.snapshotView()
+	topGtx := layout.Context{
+		Ops:         &ops,
+		Source:      r.Source(),
+		Now:         now,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1.06},
+		Constraints: layout.Exact(image.Pt(860, 580)),
+	}
+	dims := a.layoutTopBar(topGtx, v)
+	if dims.Size.X > 860 {
+		t.Fatalf("layoutTopBar width %d exceeds 860", dims.Size.X)
+	}
+
+	var fr input.Router
+	renderTestFrameSize(a, &fr, now, 860, 580)
+	closeBox := probeButtonBox(a, &fr, &now, 860, 580, &a.btnWinClose)
+	if closeBox.Empty() {
+		t.Fatalf("expected btnWinClose to have non-empty hit box at 860x580")
+	}
+	if closeBox.Max.X > 860 {
+		t.Fatalf("expected btnWinClose to fit inside 860px width, got Max.X=%d (box=%v)", closeBox.Max.X, closeBox)
+	}
+}
+
+func TestBuildCoverHTTPClientProxyAndTimeout(t *testing.T) {
+	direct := buildCoverHTTPClient("direct")
+	dtr, ok := direct.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport for direct, got %T", direct.Transport)
+	}
+	if dtr.TLSHandshakeTimeout != 8*time.Second {
+		t.Fatalf("expected direct TLSHandshakeTimeout=8s, got %v", dtr.TLSHandshakeTimeout)
+	}
+	if dtr.Proxy != nil {
+		t.Fatalf("expected direct Proxy == nil")
+	}
+
+	sys := buildCoverHTTPClient("system")
+	str, ok := sys.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport for system, got %T", sys.Transport)
+	}
+	if str.TLSHandshakeTimeout != 8*time.Second {
+		t.Fatalf("expected system TLSHandshakeTimeout=8s, got %v", str.TLSHandshakeTimeout)
+	}
+	if str.Proxy == nil || reflect.ValueOf(str.Proxy).Pointer() != reflect.ValueOf(config.SystemProxyForRequest).Pointer() {
+		t.Fatalf("expected system Proxy == config.SystemProxyForRequest")
+	}
+}
+
+func TestNowPlayingSeekBarDragAndFontPickerTarget(t *testing.T) {
+	reqCh := make(chan protocol.ControlRequest, 8)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/control" {
+			var req protocol.ControlRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				reqCh <- req
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.snap.Playing = true
+	a.snap.DurationMs = 200000
+	a.snap.PositionMs = 20000
+	a.snap.Current = &protocol.Track{ID: 1, Name: "Song", Artist: "Artist", DurationMs: 200000}
+
+	var r input.Router
+	now := time.Now()
+	drawSeek := func(t time.Time) {
+		var ops op.Ops
+		v := a.snapshotView()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         t,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(400, 40)),
+		}
+		a.layoutNpSeekBar(gtx, v, color.NRGBA{R: 255, G: 255, B: 255, A: 200})
+		r.Frame(&ops)
+	}
+
+	drawSeek(now)
+
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(200, 9), PointerID: 1})
+	drawSeek(now)
+	if !a.npSeeking || a.seeking {
+		t.Fatalf("expected npSeeking=true and seeking=false on NowPlaying seek press, got np=%v mini=%v", a.npSeeking, a.seeking)
+	}
+	if math.Abs(float64(a.seekFloat.Value-0.5)) > 0.01 {
+		t.Fatalf("expected seekFloat.Value ~= 0.5 after press, got %v", a.seekFloat.Value)
+	}
+
+	// Simulate incoming snapshot tick and Drag; updateSeekFloat must NOT cancel npSeeking or overwrite seekFloat.Value.
+	a.mu.Lock()
+	a.snap.PositionMs = 40000
+	a.mu.Unlock()
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(300, 9), PointerID: 1})
+	drawSeek(now)
+	if !a.npSeeking {
+		t.Fatalf("expected npSeeking to stay true across frame update during drag")
+	}
+	if math.Abs(float64(a.seekFloat.Value-0.75)) > 0.01 {
+		t.Fatalf("expected seekFloat.Value ~= 0.75 during drag, got %v", a.seekFloat.Value)
+	}
+
+	// Idle frame during drag must preserve preview without reverting to snap.PositionMs (0.20).
+	now = now.Add(16 * time.Millisecond)
+	drawSeek(now)
+	if !a.npSeeking || math.Abs(float64(a.seekFloat.Value-0.75)) > 0.01 {
+		t.Fatalf("expected idle frame while dragging to keep npSeeking=true and Value=0.75, got np=%v val=%v", a.npSeeking, a.seekFloat.Value)
+	}
+
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(300, 9), PointerID: 1})
+	drawSeek(now)
+	if a.npSeeking {
+		t.Fatalf("expected npSeeking=false after release")
+	}
+	select {
+	case req := <-reqCh:
+		if req.Action != "seek" || req.Position < 149000 || req.Position > 151000 {
+			t.Fatalf("expected seek to ~150000ms, got %+v", req)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for NowPlaying seek control")
+	}
+
+	a.npSeeking = true
+	a.setShowNowPlaying(false)
+	if a.npSeeking {
+		t.Fatalf("expected closing NowPlaying to clear npSeeking")
+	}
+
+	a.openFontPicker("Consolas", "np_lyric")
+	if a.fontPickerTarget != "np_lyric" {
+		t.Fatalf("expected fontPickerTarget=np_lyric, got %q", a.fontPickerTarget)
+	}
+	a.openFontPicker("Segoe UI", "ui")
+	if a.fontPickerTarget != "ui" {
+		t.Fatalf("expected fontPickerTarget=ui, got %q", a.fontPickerTarget)
+	}
+	a.openFontPicker("SimHei", "unknown")
+	if a.fontPickerTarget != "lyric" {
+		t.Fatalf("expected unknown target to default to lyric, got %q", a.fontPickerTarget)
+	}
+}
+
+func TestModalAndQueueDrawerBlockClickAndScrollThrough(t *testing.T) {
+	a := newHeadlessTestApp()
+	tracks := make([]protocol.Track, 60)
+	for i := range tracks {
+		tracks[i] = protocol.Track{ID: int64(i + 1), Name: fmt.Sprintf("Track %d", i), Artist: "Artist", DurationMs: 180000}
+	}
+	pl := protocol.Playlist{ID: 88, Name: "Scrollable PL", Creator: "Tester"}
+	a.selectedPlaylist = &pl
+	a.playlistTracks = tracks
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &pl}}
+	a.navIdx = 0
+	a.snap.Queue = tracks
+	a.snap.Current = &tracks[0]
+	a.detailList.List.Position = layout.Position{First: 10, Offset: 0}
+
+	// Open font picker modal over scrollable playlist.
+	a.openFontPicker("Segoe UI", "ui")
+	a.modalAnim = 1
+	a.systemFonts = []string{"Microsoft YaHei UI", "Segoe UI"}
+	a.filteredFonts = a.systemFonts
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrameSize(a, &r, now, 1120, 740)
+
+	// Scroll & click over scrim (80, 350) and over empty modal header area (560, 145) must not scroll underlying detailList.
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(80, 350), Scroll: f32.Pt(0, 360), PointerID: 1})
+	r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(80, 350), PointerID: 1})
+	r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(80, 350), PointerID: 1})
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(560, 145), Scroll: f32.Pt(0, 360), PointerID: 1})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 1120, 740)
+	if a.detailList.List.Position.First != 10 {
+		t.Fatalf("expected modal scrim/card to block scroll-through, got First=%d", a.detailList.List.Position.First)
+	}
+	for i := range a.detailRowState {
+		if a.detailRowState[i].playBtn.Clicked(layout.Context{}) {
+			t.Fatalf("underlying track row %d should not be clickable through modal", i)
+		}
+	}
+
+	// Close modal, open 360dp Queue Drawer, and verify scrolling on the drawer header does not scroll detailList behind it.
+	a.fontPickerVisible = false
+	a.queueOpen = true
+	a.queueAnim = 1
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 1120, 740)
+
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(950, 100), Scroll: f32.Pt(0, 360), PointerID: 1})
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(200, 350), Scroll: f32.Pt(0, 360), PointerID: 1})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 1120, 740)
+	if a.detailList.List.Position.First != 10 {
+		t.Fatalf("expected queue drawer to block scroll-through, got First=%d", a.detailList.List.Position.First)
+	}
+}
+
+func TestDroppedSSESnapshotTriggersRefreshAndRetainsVersion(t *testing.T) {
+	gate := make(chan struct{})
+	fullTracks := []protocol.Track{
+		{ID: 1, Name: "A", Artist: "X"},
+		{ID: 2, Name: "B", Artist: "Y"},
+		{ID: 3, Name: "C", Artist: "Z"},
+	}
+	fullLyrics := []protocol.LyricLine{{StartMs: 1000, Text: "Updated line"}}
+	ctrlCh := make(chan string, 8)
+	var stateHits atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/state":
+			<-gate
+			stateHits.Add(1)
+			snap := protocol.PlayerSnapshot{
+				Playing:   true,
+				Current:   &fullTracks[0],
+				Queue:     fullTracks,
+				OrigQueue: fullTracks,
+				QueueVer:  2,
+				Lyrics:    fullLyrics,
+				LyricsVer: 4,
+			}
+			_ = json.NewEncoder(w).Encode(snap)
+		case "/api/control":
+			var req protocol.ControlRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err == nil {
+				ctrlCh <- req.Action
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.snap = protocol.PlayerSnapshot{
+		Playing:   true,
+		Current:   &fullTracks[0],
+		Queue:     fullTracks[:1],
+		OrigQueue: fullTracks[:1],
+		QueueVer:  1,
+		Lyrics:    []protocol.LyricLine{{StartMs: 500, Text: "Old"}},
+		LyricsVer: 3,
+	}
+
+	// Simulate lite SSE snapshot whose QueueVer and LyricsVer bumped (dropped full SSE event).
+	a.applySnapshot(protocol.PlayerSnapshot{
+		Playing:   true,
+		Current:   &fullTracks[0],
+		QueueVer:  2,
+		LyricsVer: 4,
+	})
+
+	a.mu.Lock()
+	if a.snap.Queue != nil || a.snap.OrigQueue != nil {
+		a.mu.Unlock()
+		t.Fatalf("expected stale Queue/OrigQueue not to be carried forward on QueueVer mismatch")
+	}
+	if a.snap.QueueVer != 1 || a.snap.LyricsVer != 3 {
+		qv, lv := a.snap.QueueVer, a.snap.LyricsVer
+		a.mu.Unlock()
+		t.Fatalf("expected QueueVer=1 and LyricsVer=3 retained until refreshState completes, got qv=%d lv=%d", qv, lv)
+	}
+	a.mu.Unlock()
+
+	close(gate)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		ok := a.snap.QueueVer == 2 && len(a.snap.Queue) == 3 && a.snap.LyricsVer == 4 && len(a.snap.Lyrics) == 1
+		a.mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	a.mu.Lock()
+	if a.snap.QueueVer != 2 || len(a.snap.Queue) != 3 || a.snap.LyricsVer != 4 || len(a.snap.Lyrics) != 1 {
+		t.Fatalf("expected refreshState to sync full snapshot, got qv=%d qlen=%d lv=%d llen=%d",
+			a.snap.QueueVer, len(a.snap.Queue), a.snap.LyricsVer, len(a.snap.Lyrics))
+	}
+	a.mu.Unlock()
+
+	// Verify sendControl triggers refreshState for play_next, play_orig_index, and mode.
+	for _, act := range []string{"play_next", "play_orig_index", "mode"} {
+		before := stateHits.Load()
+		a.sendControl(protocol.ControlRequest{Action: act})
+		select {
+		case got := <-ctrlCh:
+			if got != act {
+				t.Fatalf("expected control %q, got %q", act, got)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for control %q", act)
+		}
+		dl := time.Now().Add(time.Second)
+		for time.Now().Before(dl) && stateHits.Load() == before {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if stateHits.Load() == before {
+			t.Fatalf("expected action %q to trigger refreshState", act)
+		}
+	}
+}
+
+func TestPendingSourceRouteSearchSeqDynamicBgAndLifecycle(t *testing.T) {
+	firstSearchGate := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/search" {
+			typ := r.URL.Query().Get("type")
+			if typ == "1" {
+				<-firstSearchGate
+				_ = json.NewEncoder(w).Encode(protocol.SearchResponse{
+					Songs: []protocol.Track{{ID: 1, Name: "StaleSong"}},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(protocol.SearchResponse{
+				Playlists: []protocol.Playlist{{ID: 9, Name: "NewPlaylist"}},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+
+	// 1. pendingSourceRoute prevents underlying routeCloud from consuming pendingSourceLocate for routeAlbum.
+	tracks := make([]protocol.Track, 20)
+	for i := range tracks {
+		tracks[i] = protocol.Track{ID: int64(100 + i), Name: fmt.Sprintf("S%d", i), Artist: "A"}
+	}
+	a.navHistory = []navEntry{{kind: routeCloud}}
+	a.navIdx = 0
+	a.cloudLoaded = true
+	a.cloudTracks = tracks
+	a.pendingSourceLocate = true
+	a.pendingSourceRoute = routeAlbum
+	a.pendingSourceTrackID = tracks[12].ID
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if !a.pendingSourceLocate || a.pendingSourceRoute != routeAlbum {
+		t.Fatalf("expected routeCloud not to consume pendingSourceLocate targeting routeAlbum")
+	}
+
+	alb := protocol.Album{ID: 77, Name: "Alb"}
+	a.selectedAlbum = &alb
+	a.albumTracks = tracks
+	a.navHistory = []navEntry{{kind: routeAlbum, album: &alb}}
+	a.navIdx = 0
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.pendingSourceLocate || a.locateFlashID != tracks[12].ID || a.locateFlashAnim <= 0 {
+		t.Fatalf("expected routeAlbum to consume pendingSourceLocate and flash %d, got pending=%v flashID=%d anim=%v",
+			tracks[12].ID, a.pendingSourceLocate, a.locateFlashID, a.locateFlashAnim)
+	}
+
+	// 2. runSearchWithQuery searchSeq never drops newer tab search and drops stale response.
+	a.runSearchWithQuery("q", 1)
+	a.runSearchWithQuery("q", 1000)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		done := !a.searchLoading && len(a.searchPlaylists) == 1
+		a.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(firstSearchGate)
+	time.Sleep(30 * time.Millisecond)
+	a.mu.Lock()
+	if a.searchType != 1000 || len(a.searchPlaylists) != 1 || len(a.searchSongs) != 0 {
+		t.Fatalf("expected searchSeq to keep type=1000 playlists and discard stale type=1 songs, got typ=%d pls=%d songs=%d",
+			a.searchType, len(a.searchPlaylists), len(a.searchSongs))
+	}
+	a.mu.Unlock()
+
+	// 3. NewThemeWithFonts, resetDetailSearchAndScroll deferred reset, and doLogout clearing subAlbums/subArtists.
+	th, uiTF, npTF := NewThemeWithFonts("", 400, "", 600)
+	if th == nil || th.Shaper == nil || uiTF == "" || npTF == "" {
+		t.Fatalf("expected NewThemeWithFonts to return valid theme and typefaces")
+	}
+	a.detailList.List.Position = layout.Position{First: 5, Offset: 10}
+	a.resetDetailSearchAndScroll()
+	if !a.pendingDetailScrollReset || a.detailList.List.Position.First != 5 {
+		t.Fatalf("expected resetDetailSearchAndScroll to defer Position reset to renderFrame")
+	}
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.pendingDetailScrollReset || a.detailList.List.Position != (layout.Position{}) {
+		t.Fatalf("expected renderFrame to apply pendingDetailScrollReset, got pending=%v pos=%+v",
+			a.pendingDetailScrollReset, a.detailList.List.Position)
+	}
+
+	a.subAlbums = []protocol.Album{{ID: 1, Name: "A"}}
+	a.subAlbumsLoaded = true
+	a.subArtists = []protocol.Artist{{ID: 2, Name: "B"}}
+	a.subArtistsLoaded = true
+	a.doLogout()
+	dl := time.Now().Add(time.Second)
+	for time.Now().Before(dl) {
+		a.mu.Lock()
+		cleared := !a.subAlbumsLoaded && len(a.subAlbums) == 0 && !a.subArtistsLoaded && len(a.subArtists) == 0
+		a.mu.Unlock()
+		if cleared {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	a.mu.Lock()
+	if a.subAlbumsLoaded || len(a.subAlbums) != 0 || a.subArtistsLoaded || len(a.subArtists) != 0 {
+		t.Fatalf("expected doLogout to reset subAlbums and subArtists")
+	}
+	a.mu.Unlock()
 }

@@ -55,6 +55,7 @@ type window struct {
 	frameDims      image.Point
 	savedRect      windows.Rect
 	savedMax       bool
+	lastDPI        int
 	configured     bool
 	suppressUpdate bool
 	loop           *eventLoop
@@ -288,6 +289,24 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 		// The message is processed.
 		return windows.TRUE
 	case windows.WM_DPICHANGED:
+		newDPI := int(loWord(uint32(wParam)))
+		if newDPI > 0 && w.lastDPI > 0 && newDPI != w.lastDPI {
+			if w.config.MinSize.X > 0 {
+				w.config.MinSize.X = (w.config.MinSize.X*newDPI + w.lastDPI/2) / w.lastDPI
+			}
+			if w.config.MinSize.Y > 0 {
+				w.config.MinSize.Y = (w.config.MinSize.Y*newDPI + w.lastDPI/2) / w.lastDPI
+			}
+			if w.config.MaxSize.X > 0 {
+				w.config.MaxSize.X = (w.config.MaxSize.X*newDPI + w.lastDPI/2) / w.lastDPI
+			}
+			if w.config.MaxSize.Y > 0 {
+				w.config.MaxSize.Y = (w.config.MaxSize.Y*newDPI + w.lastDPI/2) / w.lastDPI
+			}
+			w.lastDPI = newDPI
+		} else if newDPI > 0 && w.lastDPI == 0 {
+			w.lastDPI = newDPI
+		}
 		// Windows provides a rectangle scaled for the new monitor DPI.
 		r := (*windows.Rect)(unsafe.Pointer(lParam))
 		windows.SetWindowPos(
@@ -895,6 +914,7 @@ func (w *window) clearFullscreenRestore() {
 
 func (w *window) Configure(options []Option) {
 	dpi := windows.GetWindowDPI(w.hwnd)
+	w.lastDPI = dpi
 	metric := configForDPI(dpi)
 	cnf := w.config
 	cnf.apply(metric, options)
@@ -930,10 +950,19 @@ func (w *window) Configure(options []Option) {
 	switch cnf.Mode {
 	case Minimized:
 		style |= winStyle
-		swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		showMode = windows.SW_SHOWMINIMIZED
 		if wasFullscreen {
+			if w.savedRect.Right > w.savedRect.Left && w.savedRect.Bottom > w.savedRect.Top {
+				x = w.savedRect.Left
+				y = w.savedRect.Top
+				width = w.savedRect.Right - w.savedRect.Left
+				height = w.savedRect.Bottom - w.savedRect.Top
+			} else {
+				swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
+			}
 			w.clearFullscreenRestore()
+		} else {
+			swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		}
 
 	case Maximized:
@@ -994,6 +1023,7 @@ func (w *window) Configure(options []Option) {
 		}
 
 	case Fullscreen:
+		windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{})
 		showMode = windows.SW_SHOWNORMAL
 		swpStyle |= windows.SWP_SHOWWINDOW
 		place := windows.GetWindowPlacement(w.hwnd)

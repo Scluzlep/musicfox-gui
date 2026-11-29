@@ -2,8 +2,11 @@ package config
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -372,5 +375,145 @@ func TestNormalizeV201AppearanceAndTypographyConfig(t *testing.T) {
 		if got := NormalizeLyricsBackground(in); got != want {
 			t.Fatalf("NormalizeLyricsBackground(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestLoadConfigPreservesCorruptAndNormalizesPlayMode(t *testing.T) {
+	exeDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_EXE_DIR", exeDir)
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	for in, want := range map[string]string{
+		"":           "list",
+		"LIST":       "list",
+		"single":     "single",
+		"repeat_one": "single",
+		" SHUFFLE ":  "shuffle",
+		"unknown":    "list",
+	} {
+		if got := NormalizePlayMode(in); got != want {
+			t.Fatalf("NormalizePlayMode(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	cfgPath := filepath.Join(dataDir, "config.json")
+	// Missing file creates default config on disk.
+	_ = LoadConfig()
+	if _, err := os.Stat(cfgPath); err != nil {
+		t.Fatalf("expected missing config.json to be created: %v", err)
+	}
+
+	// Corrupt file must NOT be overwritten by LoadConfig.
+	corruptRaw := []byte("{not-valid-json")
+	if err := os.WriteFile(cfgPath, corruptRaw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := LoadConfig()
+	if got.PlayMode != "list" {
+		t.Fatalf("corrupt fallback PlayMode = %q, want list", got.PlayMode)
+	}
+	diskAfter, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(diskAfter) != string(corruptRaw) {
+		t.Fatalf("corrupt config.json was overwritten: got %q", string(diskAfter))
+	}
+}
+
+func TestLoadDaemonInfoLoopbackValidation(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	validAddrs := []string{"127.0.0.1:45678", "[::1]:45678", "localhost:45678"}
+	for _, addr := range validAddrs {
+		if err := SaveDaemonInfo(DaemonInfo{Addr: addr, Token: "tok", PID: 123}); err != nil {
+			t.Fatalf("SaveDaemonInfo(%q): %v", addr, err)
+		}
+		info, err := LoadDaemonInfo()
+		if err != nil || info.Addr != addr {
+			t.Fatalf("LoadDaemonInfo(%q) = (%+v, %v)", addr, info, err)
+		}
+	}
+
+	invalidAddrs := []string{"192.168.1.10:45678", "0.0.0.0:45678", "example.com:45678", "127.0.0.1"}
+	for _, addr := range invalidAddrs {
+		if err := SaveDaemonInfo(DaemonInfo{Addr: addr, Token: "tok", PID: 123}); err != nil {
+			t.Fatalf("SaveDaemonInfo(%q): %v", addr, err)
+		}
+		if _, err := LoadDaemonInfo(); err == nil {
+			t.Fatalf("expected LoadDaemonInfo to reject non-loopback/invalid addr %q", addr)
+		}
+	}
+}
+
+func TestWriteJSONAtomicAndParseProxyServer(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "state.json")
+	if err := WriteJSONAtomic(target, map[string]int{"v": 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(v int) {
+			defer wg.Done()
+			_ = WriteJSONAtomic(target, map[string]int{"v": v})
+		}(i)
+	}
+	wg.Wait()
+
+	var out map[string]int
+	if err := ReadJSON(target, &out); err != nil {
+		t.Fatalf("ReadJSON after concurrent WriteJSONAtomic: %v", err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "*.tmp"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) != 0 {
+		t.Fatalf("expected no lingering temp files, got %v", matches)
+	}
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"127.0.0.1:7890", "http://127.0.0.1:7890"},
+		{"http=127.0.0.1:7890;https=127.0.0.1:7891;socks=127.0.0.1:7892", "http://127.0.0.1:7891"},
+		{"http=127.0.0.1:7890;socks=127.0.0.1:7892", "http://127.0.0.1:7890"},
+		{"socks=127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"socks5://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"socks4://127.0.0.1:1080", ""},
+		{"socks4=127.0.0.1:1080", ""},
+		{"http=socks4://127.0.0.1:1080;socks=127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"ftp=127.0.0.1:21", ""},
+	}
+	for _, tc := range cases {
+		if got := ParseProxyServer(tc.in); got != tc.want {
+			t.Fatalf("ParseProxyServer(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPersistentCookieJarNormalizesPath(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	jar, err := NewPersistentCookieJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse("https://music.163.com/weapi/login/qrcode/client/get")
+	jar.SetCookies(u, []*http.Cookie{
+		{Name: "MUSIC_U", Value: "secret-token"},
+	})
+	rootURL, _ := url.Parse("https://music.163.com/")
+	cookies := jar.Cookies(rootURL)
+	if len(cookies) != 1 || cookies[0].Name != "MUSIC_U" || cookies[0].Value != "secret-token" {
+		t.Fatalf("expected root path cookie immediately after SetCookies, got %+v", cookies)
 	}
 }

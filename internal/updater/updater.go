@@ -18,11 +18,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 const (
@@ -34,6 +38,12 @@ const (
 	checkHeaderTimeout    = 8 * time.Second
 	downloadHeaderTimeout = 12 * time.Second
 	progressInterval      = 80 * time.Millisecond
+)
+
+var (
+	proxyMetadataTimeout = 12 * time.Second
+	proxyHeaderTimeout   = 12 * time.Second
+	downloadStallTimeout = 20 * time.Second
 )
 
 // ReleaseInfo describes a GitHub release and its selected downloadable asset.
@@ -104,59 +114,7 @@ func readWindowsProxyFromRegistry() string {
 }
 
 func parseProxyServer(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if strings.Contains(raw, "=") {
-		entries := make(map[string]string)
-		for _, part := range strings.Split(raw, ";") {
-			part = strings.TrimSpace(part)
-			if part == "" {
-				continue
-			}
-			k, v, ok := strings.Cut(part, "=")
-			if !ok {
-				continue
-			}
-			k = strings.ToLower(strings.TrimSpace(k))
-			v = strings.TrimSpace(v)
-			if v != "" {
-				entries[k] = v
-			}
-		}
-		for _, key := range []string{"https", "http"} {
-			if val, ok := entries[key]; ok {
-				if u := normalizeProxyURL(val, "http"); u != "" {
-					return u
-				}
-			}
-		}
-		for _, key := range []string{"socks", "socks5", "socks4"} {
-			if val, ok := entries[key]; ok {
-				if u := normalizeProxyURL(val, "socks5"); u != "" {
-					return u
-				}
-			}
-		}
-		return ""
-	}
-	return normalizeProxyURL(raw, "http")
-}
-
-func normalizeProxyURL(raw, defaultScheme string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = defaultScheme + "://" + raw
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Host == "" {
-		return ""
-	}
-	return u.String()
+	return config.ParseProxyServer(raw)
 }
 
 // CompareVersions compares two semantic version strings (ignoring leading 'v'/'V' and '+build').
@@ -282,8 +240,14 @@ func checkLatestFromURL(ctx context.Context, apiURL, currentVersion string, isPo
 	var rel githubRelease
 	var usedVia string
 
-	err := doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), checkHeaderTimeout, func(client *http.Client, via string) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
+	err := doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), checkHeaderTimeout, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
+		reqCtx := attemptCtx
+		if isProxy {
+			var cancel context.CancelFunc
+			reqCtx, cancel = context.WithTimeout(attemptCtx, proxyMetadataTimeout)
+			defer cancel()
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, apiURL, nil)
 		if err != nil {
 			return err
 		}
@@ -381,8 +345,8 @@ func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, 
 	finalPath := filepath.Join(updateDir, safeName)
 	partPath := finalPath + ".part"
 
-	err = doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), downloadHeaderTimeout, func(client *http.Client, via string) error {
-		return downloadAttempt(ctx, client, via, info, safeName, partPath, finalPath, onProgress)
+	err = doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), downloadHeaderTimeout, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
+		return downloadAttempt(attemptCtx, client, via, isProxy, info, safeName, partPath, finalPath, onProgress)
 	})
 	if err != nil {
 		return "", err
@@ -390,10 +354,80 @@ func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, 
 	return finalPath, nil
 }
 
+type idleTimeoutReader struct {
+	rc        io.ReadCloser
+	timeout   time.Duration
+	onStall   func()
+	mu        sync.Mutex
+	timer     *time.Timer
+	closed    bool
+	stalled   atomic.Bool
+	closeOnce sync.Once
+}
+
+func newIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration, onStall func()) *idleTimeoutReader {
+	r := &idleTimeoutReader{
+		rc:      rc,
+		timeout: timeout,
+		onStall: onStall,
+	}
+	if timeout > 0 {
+		r.timer = time.AfterFunc(timeout, func() {
+			r.mu.Lock()
+			alreadyClosed := r.closed
+			r.mu.Unlock()
+			if alreadyClosed {
+				return
+			}
+			r.stalled.Store(true)
+			if r.onStall != nil {
+				r.onStall()
+			}
+			r.closeOnce.Do(func() {
+				_ = r.rc.Close()
+			})
+		})
+	}
+	return r
+}
+
+func (r *idleTimeoutReader) Read(p []byte) (int, error) {
+	if r.stalled.Load() {
+		return 0, errors.New("download stalled: read idle timeout")
+	}
+	n, err := r.rc.Read(p)
+	if r.stalled.Load() {
+		return n, errors.New("download stalled: read idle timeout")
+	}
+	if n > 0 && r.timer != nil {
+		r.mu.Lock()
+		if !r.closed {
+			r.timer.Reset(r.timeout)
+		}
+		r.mu.Unlock()
+	}
+	return n, err
+}
+
+func (r *idleTimeoutReader) Close() error {
+	r.mu.Lock()
+	r.closed = true
+	if r.timer != nil {
+		r.timer.Stop()
+	}
+	r.mu.Unlock()
+	var err error
+	r.closeOnce.Do(func() {
+		err = r.rc.Close()
+	})
+	return err
+}
+
 func downloadAttempt(
 	ctx context.Context,
 	client *http.Client,
 	via string,
+	isProxy bool,
 	info ReleaseInfo,
 	safeName string,
 	partPath string,
@@ -402,17 +436,41 @@ func downloadAttempt(
 ) error {
 	_ = os.Remove(partPath)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, info.AssetURL, nil)
+	attemptCtx, attemptCancel := context.WithCancel(ctx)
+	defer attemptCancel()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, info.AssetURL, nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("User-Agent", RepoName+"-updater")
 
+	var headerTimedOut atomic.Bool
+	var headerTimer *time.Timer
+	if isProxy && proxyHeaderTimeout > 0 {
+		headerTimer = time.AfterFunc(proxyHeaderTimeout, func() {
+			headerTimedOut.Store(true)
+			attemptCancel()
+		})
+	}
+
 	resp, err := client.Do(req)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
+		if headerTimedOut.Load() && ctx.Err() == nil {
+			return context.DeadlineExceeded
+		}
 		return err
 	}
-	defer resp.Body.Close()
+	if headerTimedOut.Load() {
+		_ = resp.Body.Close()
+		return context.DeadlineExceeded
+	}
+
+	body := newIdleTimeoutReader(resp.Body, downloadStallTimeout, attemptCancel)
+	defer body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("download HTTP %d", resp.StatusCode)
@@ -461,7 +519,7 @@ func downloadAttempt(
 	}
 
 	for {
-		n, readErr := resp.Body.Read(buf)
+		n, readErr := body.Read(buf)
 		if n > 0 {
 			if _, wErr := f.Write(buf[:n]); wErr != nil {
 				cleanupPart()
@@ -550,19 +608,22 @@ func doWithProxyFallback(
 	ctx context.Context,
 	proxyRaw string,
 	headerTimeout time.Duration,
-	fn func(client *http.Client, via string) error,
+	fn func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error,
 ) error {
 	var proxyErr error
 	if proxyRaw != "" {
 		if u, err := url.Parse(proxyRaw); err == nil && u.Scheme != "" && u.Host != "" {
-			client := &http.Client{
-				Transport: &http.Transport{
-					Proxy:                 http.ProxyURL(u),
-					DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
-					ResponseHeaderTimeout: headerTimeout,
-				},
+			proxyTransport := &http.Transport{
+				Proxy:                 http.ProxyURL(u),
+				DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+				TLSHandshakeTimeout:   6 * time.Second,
+				ResponseHeaderTimeout: headerTimeout,
 			}
-			proxyErr = fn(client, "代理 ("+u.Host+")")
+			defer proxyTransport.CloseIdleConnections()
+			client := &http.Client{
+				Transport: proxyTransport,
+			}
+			proxyErr = fn(ctx, client, "代理 ("+u.Host+")", true)
 			if proxyErr == nil {
 				return nil
 			}
@@ -572,14 +633,17 @@ func doWithProxyFallback(
 		}
 	}
 
-	directClient := &http.Client{
-		Transport: &http.Transport{
-			Proxy:                 nil,
-			DialContext:           (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
-			ResponseHeaderTimeout: headerTimeout,
-		},
+	directTransport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 8 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   6 * time.Second,
+		ResponseHeaderTimeout: headerTimeout,
 	}
-	if err := fn(directClient, "直连"); err != nil {
+	defer directTransport.CloseIdleConnections()
+	directClient := &http.Client{
+		Transport: directTransport,
+	}
+	if err := fn(ctx, directClient, "直连", false); err != nil {
 		if proxyErr != nil {
 			return fmt.Errorf("proxy failed (%v); direct failed: %w", proxyErr, err)
 		}
@@ -588,8 +652,51 @@ func doWithProxyFallback(
 	return nil
 }
 
-// ApplyUpdate launches the downloaded installer or extracts and applies a portable zip,
-// then invokes beforeExit and terminates the process with exit code 0.
+func needsElevationForDir(dir string) bool {
+	f, err := os.CreateTemp(dir, ".musicfox-write-probe-*")
+	if err != nil {
+		var errno syscall.Errno
+		if errors.As(err, &errno) && errno == windows.ERROR_ACCESS_DENIED {
+			return true
+		}
+		return os.IsPermission(err)
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return false
+}
+
+func buildSetupApplyArgs(exeDir string) string {
+	return "/S --launch " + syscall.EscapeArg("--dir="+exeDir)
+}
+
+func withEnvVars(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	upperKeys := make(map[string]struct{}, len(overrides))
+	for k := range overrides {
+		upperKeys[strings.ToUpper(k)] = struct{}{}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, drop := upperKeys[strings.ToUpper(k)]; drop {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	for k, v := range overrides {
+		out = append(out, k+"="+v)
+	}
+	return out
+}
+
+// ApplyUpdate invokes beforeExit, then launches the downloaded installer or extracts and applies
+// a portable zip, and terminates the process with exit code 0.
 func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit func()) error {
 	if strings.TrimSpace(exeDir) == "" {
 		exePath, err := os.Executable()
@@ -599,59 +706,84 @@ func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit fu
 		exeDir = filepath.Dir(exePath)
 	}
 	exeDir = filepath.Clean(exeDir)
+	if absDir, err := filepath.Abs(exeDir); err == nil {
+		exeDir = absDir
+	}
 
 	if !isPortable {
-		verb, err := windows.UTF16PtrFromString("open")
+		absAsset, err := filepath.Abs(filepath.Clean(strings.TrimSpace(assetPath)))
+		if err != nil {
+			return fmt.Errorf("resolve installer path: %w", err)
+		}
+		if info, err := os.Stat(absAsset); err != nil || info.IsDir() {
+			if err != nil {
+				return fmt.Errorf("installer not accessible: %w", err)
+			}
+			return errors.New("installer path is a directory")
+		}
+
+		verbName := "open"
+		if needsElevationForDir(exeDir) {
+			verbName = "runas"
+		}
+		verb, err := windows.UTF16PtrFromString(verbName)
 		if err != nil {
 			return err
 		}
-		file, err := windows.UTF16PtrFromString(assetPath)
+		file, err := windows.UTF16PtrFromString(absAsset)
 		if err != nil {
 			return err
 		}
-		args, err := windows.UTF16PtrFromString(`/S --launch "/D=` + exeDir + `"`)
+		args, err := windows.UTF16PtrFromString(buildSetupApplyArgs(exeDir))
 		if err != nil {
 			return err
 		}
-		dir, err := windows.UTF16PtrFromString(filepath.Dir(assetPath))
+		dir, err := windows.UTF16PtrFromString(filepath.Dir(absAsset))
 		if err != nil {
 			return err
+		}
+
+		if beforeExit != nil {
+			beforeExit()
 		}
 		if err := windows.ShellExecute(0, verb, file, args, dir, windows.SW_SHOWNORMAL); err != nil {
 			return fmt.Errorf("launch installer: %w", err)
-		}
-		if beforeExit != nil {
-			beforeExit()
 		}
 		os.Exit(0)
 		return nil
 	}
 
 	updateDir := filepath.Join(os.TempDir(), "musicfox-update")
-	stagedDir := filepath.Join(updateDir, "staged")
+	stagedDir := filepath.Clean(filepath.Join(updateDir, "staged"))
+	if absStage, err := filepath.Abs(stagedDir); err == nil {
+		stagedDir = absStage
+	}
 	if err := extractPortableZip(assetPath, stagedDir); err != nil {
 		return err
 	}
 
 	scriptPath := filepath.Join(updateDir, "apply.cmd")
-	scriptContent := buildPortableApplyScript(stagedDir, exeDir)
+	scriptContent := buildPortableApplyScript()
 	if err := os.WriteFile(scriptPath, []byte(scriptContent), 0o644); err != nil {
 		return fmt.Errorf("write apply script: %w", err)
 	}
 
-	cmd := exec.Command("cmd.exe", "/C", scriptPath)
+	cmd := exec.Command("cmd.exe", "/D", "/C", scriptPath)
+	cmd.Env = withEnvVars(os.Environ(), map[string]string{
+		"MF_STAGE": stagedDir,
+		"MF_DEST":  exeDir,
+	})
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
+	}
+	if beforeExit != nil {
+		beforeExit()
 	}
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start portable updater: %w", err)
 	}
 	_ = cmd.Process.Release()
-
-	if beforeExit != nil {
-		beforeExit()
-	}
 	os.Exit(0)
 	return nil
 }
@@ -743,14 +875,14 @@ func isProtectedPortablePath(rel string) bool {
 	}
 }
 
-func buildPortableApplyScript(stagedDir, exeDir string) string {
+func buildPortableApplyScript() string {
 	var b strings.Builder
 	b.WriteString("@echo off\r\n")
 	b.WriteString("chcp 65001 > nul\r\n")
 	b.WriteString("ping 127.0.0.1 -n 3 > nul\r\n")
-	b.WriteString(fmt.Sprintf("robocopy \"%s\" \"%s\" /E /IS /IT /R:5 /W:1 /XF portable.mode /XD data cache > nul\r\n", stagedDir, exeDir))
-	b.WriteString(fmt.Sprintf("start \"\" /D \"%s\" \"%s\"\r\n", exeDir, filepath.Join(exeDir, "MusicFox.exe")))
-	b.WriteString(fmt.Sprintf("rmdir /S /Q \"%s\" > nul 2>&1\r\n", stagedDir))
+	b.WriteString("robocopy \"%MF_STAGE%\\.\" \"%MF_DEST%\\.\" /E /IS /IT /R:5 /W:1 /XF portable.mode /XD data cache > nul\r\n")
+	b.WriteString("start \"\" /D \"%MF_DEST%\\.\" \"%MF_DEST%\\MusicFox.exe\"\r\n")
+	b.WriteString("rmdir /S /Q \"%MF_STAGE%\\.\" > nul 2>&1\r\n")
 	b.WriteString("(goto) 2>nul & del \"%~f0\"\r\n")
 	return b.String()
 }

@@ -13,6 +13,8 @@ import (
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 const AppUserModelID = "MusicFox"
@@ -194,7 +196,7 @@ func createShortcutOnCOMThread(absLnk, targetExe, args, workDir, desc, iconPath 
 // EnsureAppIdentity registers HKCU AppUserModelId metadata and ensures a Start Menu
 // shortcut exists so Windows SMTC displays the application name and icon instead of "未知应用".
 func EnsureAppIdentity(aumid, displayName, targetExe, iconPath string) {
-	if os.Getenv("MUSICFOX_SKIP_SHELL_IDENTITY") == "1" {
+	if os.Getenv("MUSICFOX_SKIP_SHELL_IDENTITY") == "1" || config.IsPortableMode() {
 		return
 	}
 	if aumid == "" {

@@ -1,24 +1,32 @@
 package pinyin
 
 import (
+	"math/bits"
 	"strings"
 	"unicode"
 )
 
-const maxVariants = 8
+type seg struct {
+	full []string
+	init []string
+}
 
 // FieldIndex holds searchable representations for a single track metadata field.
 type FieldIndex struct {
-	Raw      string   // lowercased original text
-	Compact  string   // lowercased alphanumeric+hanzi without spaces/punctuation
-	Full     []string // contiguous full-pinyin strings (bounded polyphone combinations, e.g. up to 8)
-	Initials []string // contiguous initial-letter strings (bounded polyphone combinations, e.g. up to 8)
+	Raw     string // lowercased, fullwidth-folded original text
+	Compact string // lowercased alphanumeric+hanzi without spaces/punctuation
+	segs    []seg
 }
 
 // TrackIndex indexes the four primary searchable metadata fields of a track.
 type TrackIndex struct {
 	Fields [4]FieldIndex // Name, Alias, Artist, Album
 }
+
+var (
+	lingFull = []string{"ling"}
+	lingInit = []string{"l"}
+)
 
 // polyphones overrides or expands table readings for common music/name polyphones.
 var polyphones = map[rune][]string{
@@ -60,6 +68,14 @@ var polyphones = map[rune][]string{
 	'为': {"wei"},
 	'曲': {"qu"},
 	'少': {"shao"},
+	'靓': {"liang", "jing"},
+	'着': {"zhe", "zhuo", "zhao"},
+	'了': {"le", "liao"},
+	'恶': {"e", "wu"},
+	'没': {"mei", "mo"},
+	'角': {"jiao", "jue"},
+	'强': {"qiang", "jiang"},
+	'差': {"cha", "chai", "ci"},
 }
 
 // BuildTrackIndex constructs a TrackIndex for a track's name, alias, artist, and album.
@@ -79,12 +95,13 @@ func ParseQueryTokens(rawQuery string) []string {
 	if rawQuery == "" {
 		return nil
 	}
-	return strings.Fields(strings.ToLower(rawQuery))
+	return strings.Fields(foldQuery(rawQuery))
 }
 
 // MatchTokens reports whether every token matches at least one field of idx.
 func MatchTokens(idx TrackIndex, tokens []string) bool {
 	for _, tok := range tokens {
+		tok = foldQuery(tok)
 		if tok == "" {
 			continue
 		}
@@ -100,8 +117,8 @@ func MatchQuery(idx TrackIndex, rawQuery string) bool {
 	if rawQuery == "" {
 		return true
 	}
-	if !strings.ContainsAny(rawQuery, " \t\n\r\v\f") {
-		tok := strings.ToLower(rawQuery)
+	if !hasWhitespace(rawQuery) {
+		tok := foldQuery(rawQuery)
 		return matchTrackToken(idx, tok, isASCII(tok))
 	}
 	return MatchTokens(idx, ParseQueryTokens(rawQuery))
@@ -120,15 +137,8 @@ func matchTrackToken(idx TrackIndex, tok string, ascii bool) bool {
 			return true
 		}
 		if ascii {
-			for _, full := range f.Full {
-				if strings.Contains(full, tok) {
-					return true
-				}
-			}
-			for _, init := range f.Initials {
-				if strings.Contains(init, tok) {
-					return true
-				}
+			if matchSegs(f.segs, false, tok) || matchSegs(f.segs, true, tok) {
+				return true
 			}
 		}
 	}
@@ -139,17 +149,12 @@ func buildFieldIndex(raw string) FieldIndex {
 	if raw == "" {
 		return FieldIndex{}
 	}
-	lower := strings.ToLower(raw)
+	folded := foldQuery(raw)
 	var compactBuf strings.Builder
-	compactBuf.Grow(len(lower))
+	compactBuf.Grow(len(folded))
 
-	type seg struct {
-		full []string
-		init []string
-	}
 	var segs []seg
 	var asciiBuf strings.Builder
-	hasBranch := false
 
 	flushASCII := func() {
 		if asciiBuf.Len() == 0 {
@@ -161,8 +166,7 @@ func buildFieldIndex(raw string) FieldIndex {
 		segs = append(segs, seg{full: opt, init: opt})
 	}
 
-	for _, r := range lower {
-		r = foldFullwidthASCII(r)
+	for _, r := range folded {
 		if isASCIIAlnum(r) {
 			compactBuf.WriteByte(byte(r))
 			asciiBuf.WriteByte(byte(r))
@@ -170,13 +174,10 @@ func buildFieldIndex(raw string) FieldIndex {
 		}
 		flushASCII()
 
-		if r >= cjkStart && r <= cjkEnd {
+		if r == '〇' || (r >= cjkStart && r <= cjkEnd) {
 			compactBuf.WriteRune(r)
 			fullOpts, initOpts := runePinyin(r)
 			if len(fullOpts) > 0 {
-				if len(fullOpts) > 1 || len(initOpts) > 1 {
-					hasBranch = true
-				}
 				segs = append(segs, seg{full: fullOpts, init: initOpts})
 			}
 			continue
@@ -188,41 +189,24 @@ func buildFieldIndex(raw string) FieldIndex {
 	}
 	flushASCII()
 
-	fi := FieldIndex{
-		Raw:     lower,
+	return FieldIndex{
+		Raw:     folded,
 		Compact: compactBuf.String(),
+		segs:    segs,
 	}
-	if len(segs) == 0 {
-		return fi
-	}
-
-	if !hasBranch {
-		var fullB, initB strings.Builder
-		for _, s := range segs {
-			fullB.WriteString(s.full[0])
-			initB.WriteString(s.init[0])
-		}
-		fi.Full = []string{fullB.String()}
-		fi.Initials = []string{initB.String()}
-		return fi
-	}
-
-	fullVariants := []string{""}
-	initVariants := []string{""}
-	for _, s := range segs {
-		fullVariants = expandVariants(fullVariants, s.full, maxVariants)
-		initVariants = expandVariants(initVariants, s.init, maxVariants)
-	}
-	fi.Full = fullVariants
-	fi.Initials = initVariants
-	return fi
 }
 
 func runePinyin(r rune) (full []string, initials []string) {
+	if r == '〇' {
+		return lingFull, lingInit
+	}
 	var raw []string
 	if p, ok := polyphones[r]; ok {
 		raw = p
 	} else {
+		if r < cjkStart || r > cjkEnd {
+			return nil, nil
+		}
 		idx := pinyinTable[r-cjkStart]
 		if idx == 0 {
 			return nil, nil
@@ -246,29 +230,99 @@ func runePinyin(r rune) (full []string, initials []string) {
 	return full, initials
 }
 
-func expandVariants(cur []string, opts []string, limit int) []string {
-	if len(opts) == 0 {
-		return cur
+func matchSegs(segs []seg, useInit bool, tok string) bool {
+	if tok == "" {
+		return true
 	}
-	if len(opts) == 1 {
-		suffix := opts[0]
-		for i := range cur {
-			cur[i] += suffix
-		}
-		return cur
+	if len(segs) == 0 {
+		return false
+	}
+	if len(tok) > 64 {
+		return matchSegsLong(segs, useInit, tok)
 	}
 
-	next := make([]string, 0, min(len(cur)*len(opts), limit))
-	// Emit primary option first across existing variants so primary reading is never dropped under cap.
-	for _, opt := range opts {
-		for _, prefix := range cur {
-			next = appendUnique(next, prefix+opt)
-			if len(next) >= limit {
-				return next
+	var active uint64
+	for i := range segs {
+		opts := segs[i].full
+		if useInit {
+			opts = segs[i].init
+		}
+		var nextActive uint64
+		for _, opt := range opts {
+			if opt == "" {
+				continue
+			}
+			for m := active; m != 0; m &= m - 1 {
+				p := bits.TrailingZeros64(m)
+				rem := tok[p:]
+				if len(opt) >= len(rem) {
+					if strings.HasPrefix(opt, rem) {
+						return true
+					}
+				} else if strings.HasPrefix(rem, opt) {
+					nextActive |= uint64(1) << (p + len(opt))
+				}
+			}
+			if len(opt) >= len(tok) && strings.Contains(opt, tok) {
+				return true
+			}
+			maxK := len(tok) - 1
+			if len(opt) < maxK {
+				maxK = len(opt)
+			}
+			for k := 1; k <= maxK; k++ {
+				if opt[len(opt)-k:] == tok[:k] {
+					nextActive |= uint64(1) << k
+				}
 			}
 		}
+		active = nextActive
 	}
-	return next
+	return false
+}
+
+func matchSegsLong(segs []seg, useInit bool, tok string) bool {
+	active := make([]bool, len(tok))
+	nextActive := make([]bool, len(tok))
+	for i := range segs {
+		opts := segs[i].full
+		if useInit {
+			opts = segs[i].init
+		}
+		clear(nextActive)
+		for _, opt := range opts {
+			if opt == "" {
+				continue
+			}
+			for p := 1; p < len(tok); p++ {
+				if !active[p] {
+					continue
+				}
+				rem := tok[p:]
+				if len(opt) >= len(rem) {
+					if strings.HasPrefix(opt, rem) {
+						return true
+					}
+				} else if strings.HasPrefix(rem, opt) {
+					nextActive[p+len(opt)] = true
+				}
+			}
+			if len(opt) >= len(tok) && strings.Contains(opt, tok) {
+				return true
+			}
+			maxK := len(tok) - 1
+			if len(opt) < maxK {
+				maxK = len(opt)
+			}
+			for k := 1; k <= maxK; k++ {
+				if opt[len(opt)-k:] == tok[:k] {
+					nextActive[k] = true
+				}
+			}
+		}
+		active, nextActive = nextActive, active
+	}
+	return false
 }
 
 func appendUnique(dst []string, val string) []string {
@@ -278,6 +332,56 @@ func appendUnique(dst []string, val string) []string {
 		}
 	}
 	return append(dst, val)
+}
+
+func foldQuery(s string) string {
+	needsFold := false
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 'A' && b <= 'Z' {
+			needsFold = true
+			break
+		}
+		if b >= 0x80 {
+			for _, r := range s[i:] {
+				if unicode.IsUpper(r) || foldFullwidthASCII(r) != r {
+					needsFold = true
+					break
+				}
+			}
+			break
+		}
+	}
+	if !needsFold {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		r = unicode.ToLower(r)
+		r = foldFullwidthASCII(r)
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func hasWhitespace(s string) bool {
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		if b >= 0x80 {
+			for _, r := range s[i:] {
+				if unicode.IsSpace(r) {
+					return true
+				}
+			}
+			return false
+		}
+		switch b {
+		case ' ', '\t', '\n', '\r', '\v', '\f':
+			return true
+		}
+	}
+	return false
 }
 
 func foldFullwidthASCII(r rune) rune {

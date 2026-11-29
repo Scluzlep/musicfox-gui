@@ -211,3 +211,20 @@ func TestManagerUpdateLyricDedupAndSweepQuantization(t *testing.T) {
 		t.Fatalf("ApplyConfig failed to sync state")
 	}
 }
+
+func TestCreateTopDownDIBValidationAndCreateTrayIcon(t *testing.T) {
+	if dc, bmp, oldBmp, bits := createTopDownDIB(0, 0, 10); dc != 0 || bmp != 0 || oldBmp != 0 || bits != nil {
+		t.Fatalf("expected invalid width to return zero DIB resources")
+	}
+	if dc, bmp, oldBmp, bits := createTopDownDIB(0, 10, 0); dc != 0 || bmp != 0 || oldBmp != 0 || bits != nil {
+		t.Fatalf("expected invalid height to return zero DIB resources")
+	}
+	hIcon := createTrayIcon()
+	if hIcon == 0 {
+		t.Fatal("createTrayIcon returned 0")
+	}
+	r, _, _ := procDestroyIcon.Call(hIcon)
+	if r == 0 {
+		t.Fatal("DestroyIcon failed on icon from createTrayIcon")
+	}
+}

@@ -5,7 +5,9 @@ package smtc
 import (
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
+	"unicode/utf16"
 	"unsafe"
 
 	"github.com/go-ole/go-ole"
@@ -23,9 +25,183 @@ const (
 )
 
 var (
-	modCombase         = windows.NewLazySystemDLL("combase.dll")
-	procRoUninitialize = modCombase.NewProc("RoUninitialize")
+	modCombase                 = windows.NewLazySystemDLL("combase.dll")
+	procRoUninitialize         = modCombase.NewProc("RoUninitialize")
+	procRoGetActivationFactory = modCombase.NewProc("RoGetActivationFactory")
+	procWindowsCreateString    = modCombase.NewProc("WindowsCreateString")
+	procWindowsDeleteString    = modCombase.NewProc("WindowsDeleteString")
 )
+
+type iDisplayUpdaterVtbl struct {
+	ole.IInspectableVtbl
+	GetType            uintptr
+	SetType            uintptr
+	GetAppMediaId      uintptr
+	SetAppMediaId      uintptr
+	GetThumbnail       uintptr
+	SetThumbnail       uintptr
+	GetMusicProperties uintptr
+	GetVideoProperties uintptr
+	GetImageProperties uintptr
+	CopyFromFileAsync  uintptr
+	ClearAll           uintptr
+	Update             uintptr
+}
+
+type iMusicDisplayPropsVtbl struct {
+	ole.IInspectableVtbl
+	GetTitle       uintptr
+	SetTitle       uintptr
+	GetAlbumArtist uintptr
+	SetAlbumArtist uintptr
+	GetArtist      uintptr
+	SetArtist      uintptr
+}
+
+type iMusicDisplayProps2Vtbl struct {
+	ole.IInspectableVtbl
+	GetAlbumTitle  uintptr
+	SetAlbumTitle  uintptr
+	GetTrackNumber uintptr
+	SetTrackNumber uintptr
+	GetGenres      uintptr
+}
+
+type iUriRuntimeClassFactoryVtbl struct {
+	ole.IInspectableVtbl
+	CreateUri             uintptr
+	CreateWithRelativeUri uintptr
+}
+
+type iRandomAccessStreamReferenceStaticsVtbl struct {
+	ole.IInspectableVtbl
+	CreateFromFile   uintptr
+	CreateFromUri    uintptr
+	CreateFromStream uintptr
+}
+
+type iButtonPressedEventArgsVtbl struct {
+	ole.IInspectableVtbl
+	GetButton uintptr
+}
+
+func newHString(s string) (uintptr, error) {
+	u16 := utf16.Encode([]rune(s))
+	var src uintptr
+	if len(u16) > 0 {
+		src = uintptr(unsafe.Pointer(&u16[0]))
+	} else {
+		var empty [1]uint16
+		src = uintptr(unsafe.Pointer(&empty[0]))
+		defer runtime.KeepAlive(&empty)
+	}
+	var hs uintptr
+	hr, _, _ := procWindowsCreateString.Call(
+		src,
+		uintptr(uint32(len(u16))),
+		uintptr(unsafe.Pointer(&hs)),
+	)
+	runtime.KeepAlive(u16)
+	if hr != 0 {
+		return 0, ole.NewError(hr)
+	}
+	return hs, nil
+}
+
+func deleteHString(h uintptr) {
+	if h != 0 {
+		_, _, _ = procWindowsDeleteString.Call(h)
+	}
+}
+
+func setHStringProperty(obj unsafe.Pointer, method uintptr, value string) error {
+	hs, err := newHString(value)
+	if err != nil {
+		return err
+	}
+	defer deleteHString(hs)
+	hr, _, _ := syscall.SyscallN(method, uintptr(obj), hs)
+	if hr != 0 {
+		return ole.NewError(hr)
+	}
+	return nil
+}
+
+func roGetActivationFactory(className string, iid *ole.GUID) (*ole.IInspectable, error) {
+	hs, err := newHString(className)
+	if err != nil {
+		return nil, err
+	}
+	defer deleteHString(hs)
+
+	var factory *ole.IInspectable
+	hr, _, _ := procRoGetActivationFactory.Call(
+		hs,
+		uintptr(unsafe.Pointer(iid)),
+		uintptr(unsafe.Pointer(&factory)),
+	)
+	if hr != 0 {
+		return nil, ole.NewError(hr)
+	}
+	if factory == nil {
+		return nil, ole.NewError(ole.E_POINTER)
+	}
+	return factory, nil
+}
+
+func createWinRTUri(rawURI string) (*foundation.Uri, error) {
+	factory, err := roGetActivationFactory(
+		"Windows.Foundation.Uri",
+		ole.NewGUID(foundation.GUIDiUriRuntimeClassFactory),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer factory.Release()
+
+	hs, err := newHString(rawURI)
+	if err != nil {
+		return nil, err
+	}
+	defer deleteHString(hs)
+
+	vtbl := (*iUriRuntimeClassFactoryVtbl)(unsafe.Pointer(factory.RawVTable))
+	var out *foundation.Uri
+	hr, _, _ := syscall.SyscallN(
+		vtbl.CreateUri,
+		uintptr(unsafe.Pointer(factory)),
+		hs,
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if hr != 0 {
+		return nil, ole.NewError(hr)
+	}
+	return out, nil
+}
+
+func createRandomAccessStreamRefFromUri(uri *foundation.Uri) (*streams.RandomAccessStreamReference, error) {
+	factory, err := roGetActivationFactory(
+		"Windows.Storage.Streams.RandomAccessStreamReference",
+		ole.NewGUID(streams.GUIDiRandomAccessStreamReferenceStatics),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer factory.Release()
+
+	vtbl := (*iRandomAccessStreamReferenceStaticsVtbl)(unsafe.Pointer(factory.RawVTable))
+	var out *streams.RandomAccessStreamReference
+	hr, _, _ := syscall.SyscallN(
+		vtbl.CreateFromUri,
+		uintptr(unsafe.Pointer(factory)),
+		uintptr(unsafe.Pointer(uri)),
+		uintptr(unsafe.Pointer(&out)),
+	)
+	if hr != 0 {
+		return nil, ole.NewError(hr)
+	}
+	return out, nil
+}
 
 type Callbacks struct {
 	OnPlay  func()
@@ -277,12 +453,27 @@ func (c *Controller) run(ready chan<- struct{}) {
 	handler := foundation.NewTypedEventHandler(
 		ole.NewGUID(buttonPressedIID),
 		func(_ *foundation.TypedEventHandler, _ unsafe.Pointer, args unsafe.Pointer) {
+			defer func() {
+				_ = recover()
+			}()
 			if args == nil {
 				return
 			}
-			evArgs := (*media.SystemMediaTransportControlsButtonPressedEventArgs)(args)
-			btn, err := evArgs.GetButton()
-			if err != nil {
+			unk := (*ole.IUnknown)(args)
+			itf, err := unk.QueryInterface(ole.NewGUID(media.GUIDiSystemMediaTransportControlsButtonPressedEventArgs))
+			if err != nil || itf == nil {
+				return
+			}
+			defer itf.Release()
+
+			vtbl := (*iButtonPressedEventArgsVtbl)(unsafe.Pointer(itf.RawVTable))
+			var btn media.SystemMediaTransportControlsButton
+			hr, _, _ := syscall.SyscallN(
+				vtbl.GetButton,
+				uintptr(unsafe.Pointer(itf)),
+				uintptr(unsafe.Pointer(&btn)),
+			)
+			if hr != 0 {
 				return
 			}
 			switch btn {
@@ -345,38 +536,63 @@ func applyTrack(ctrl *media.SystemMediaTransportControls, tr *trackCmd) {
 	}
 	defer updater.Release()
 
-	_ = updater.ClearAll()
-	_ = updater.SetAppMediaId("MusicFox")
+	itf, err := updater.QueryInterface(ole.NewGUID(media.GUIDiSystemMediaTransportControlsDisplayUpdater))
+	if err != nil || itf == nil {
+		return
+	}
+	defer itf.Release()
+	vtbl := (*iDisplayUpdaterVtbl)(unsafe.Pointer(itf.RawVTable))
+	updaterPtr := uintptr(unsafe.Pointer(itf))
+
+	_, _, _ = syscall.SyscallN(vtbl.ClearAll, updaterPtr)
+	_ = setHStringProperty(unsafe.Pointer(itf), vtbl.SetAppMediaId, "MusicFox")
 	if tr.id == 0 && tr.title == "" {
-		_ = updater.Update()
+		_, _, _ = syscall.SyscallN(vtbl.Update, updaterPtr)
 		return
 	}
 
-	_ = updater.SetType(media.MediaPlaybackTypeMusic)
-	if props, err := updater.GetMusicProperties(); err == nil && props != nil {
-		if tr.title != "" {
-			_ = props.SetTitle(tr.title)
-		}
-		if tr.artist != "" {
-			_ = props.SetArtist(tr.artist)
-		}
-		if tr.album != "" {
-			_ = props.SetAlbumTitle(tr.album)
-		}
+	_, _, _ = syscall.SyscallN(vtbl.SetType, updaterPtr, uintptr(media.MediaPlaybackTypeMusic))
+
+	var props *media.MusicDisplayProperties
+	hr, _, _ := syscall.SyscallN(vtbl.GetMusicProperties, updaterPtr, uintptr(unsafe.Pointer(&props)))
+	if hr == 0 && props != nil {
+		setMusicProperties(props, tr.title, tr.artist, tr.album)
 		props.Release()
 	}
 
 	if tr.picURL != "" {
-		if uri, err := foundation.UriCreateUri(tr.picURL); err == nil && uri != nil {
-			if thumb, err := streams.RandomAccessStreamReferenceCreateFromUri(uri); err == nil && thumb != nil {
-				_ = updater.SetThumbnail(thumb)
+		if uri, err := createWinRTUri(tr.picURL); err == nil && uri != nil {
+			if thumb, err := createRandomAccessStreamRefFromUri(uri); err == nil && thumb != nil {
+				_, _, _ = syscall.SyscallN(vtbl.SetThumbnail, updaterPtr, uintptr(unsafe.Pointer(thumb)))
 				thumb.Release()
 			}
 			uri.Release()
 		}
 	}
 
-	_ = updater.Update()
+	_, _, _ = syscall.SyscallN(vtbl.Update, updaterPtr)
+}
+
+func setMusicProperties(props *media.MusicDisplayProperties, title, artist, album string) {
+	if title != "" || artist != "" {
+		if itf, err := props.QueryInterface(ole.NewGUID(media.GUIDiMusicDisplayProperties)); err == nil && itf != nil {
+			vtbl := (*iMusicDisplayPropsVtbl)(unsafe.Pointer(itf.RawVTable))
+			if title != "" {
+				_ = setHStringProperty(unsafe.Pointer(itf), vtbl.SetTitle, title)
+			}
+			if artist != "" {
+				_ = setHStringProperty(unsafe.Pointer(itf), vtbl.SetArtist, artist)
+			}
+			itf.Release()
+		}
+	}
+	if album != "" {
+		if itf2, err := props.QueryInterface(ole.NewGUID(media.GUIDiMusicDisplayProperties2)); err == nil && itf2 != nil {
+			vtbl2 := (*iMusicDisplayProps2Vtbl)(unsafe.Pointer(itf2.RawVTable))
+			_ = setHStringProperty(unsafe.Pointer(itf2), vtbl2.SetAlbumTitle, album)
+			itf2.Release()
+		}
+	}
 }
 
 func applyPlayback(ctrl *media.SystemMediaTransportControls, pb *playbackCmd) {

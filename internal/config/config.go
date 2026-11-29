@@ -4,12 +4,16 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -95,6 +99,9 @@ func ExeDir() string {
 		return absCleanPath(env)
 	}
 	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		if real, err := filepath.EvalSymlinks(exe); err == nil && strings.TrimSpace(real) != "" {
+			exe = real
+		}
 		return absCleanPath(filepath.Dir(exe))
 	}
 	return ""
@@ -148,20 +155,20 @@ type DaemonInfo struct {
 
 var fileMu sync.Mutex
 
+func ensureDataDir(dir string) (string, error) {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	restrictDirACL(dir)
+	return dir, nil
+}
+
 func DataDir() (string, error) {
 	if override := strings.TrimSpace(os.Getenv("MUSICFOX_DATA_DIR")); override != "" {
-		dir := absCleanPath(override)
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
-		}
-		return dir, nil
+		return ensureDataDir(absCleanPath(override))
 	}
 	if IsPortableMode() {
-		dir := absCleanPath(filepath.Join(ExeDir(), "data"))
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return "", err
-		}
-		return dir, nil
+		return ensureDataDir(absCleanPath(filepath.Join(ExeDir(), "data")))
 	}
 	base := strings.TrimSpace(os.Getenv("APPDATA"))
 	if base == "" {
@@ -171,11 +178,7 @@ func DataDir() (string, error) {
 			return "", err
 		}
 	}
-	dir := absCleanPath(filepath.Join(base, "musicfox-gui"))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	return dir, nil
+	return ensureDataDir(absCleanPath(filepath.Join(base, "musicfox-gui")))
 }
 
 func DefaultConfig() Config {
@@ -236,18 +239,29 @@ func LoadConfig() Config {
 		return cfg
 	}
 	path := filepath.Join(dir, "config.json")
-	data, err := os.ReadFile(path)
+	var data []byte
+	for attempt := 0; attempt < 4; attempt++ {
+		data, err = os.ReadFile(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		if attempt < 3 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	if err != nil {
-		_ = SaveConfig(cfg)
+		if errors.Is(err, os.ErrNotExist) {
+			_ = SaveConfig(cfg)
+		}
 		return cfg
 	}
-	_ = json.Unmarshal(data, &cfg)
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return DefaultConfig()
+	}
 	if cfg.Quality == "" {
 		cfg.Quality = "exhigh"
 	}
-	if cfg.PlayMode == "" {
-		cfg.PlayMode = "list"
-	}
+	cfg.PlayMode = NormalizePlayMode(cfg.PlayMode)
 	cfg.Theme = NormalizeTheme(cfg.Theme)
 	cfg.AccentColor = NormalizeAccentColor(cfg.AccentColor)
 	if cfg.ProxyMode != "direct" && cfg.ProxyMode != "system" {
@@ -284,6 +298,18 @@ func LoadConfig() Config {
 		_ = SaveConfig(cfg)
 	}
 	return cfg
+}
+
+// NormalizePlayMode returns "list", "single", or "shuffle" (default "list").
+func NormalizePlayMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "single", "repeat_one":
+		return "single"
+	case "shuffle":
+		return "shuffle"
+	default:
+		return "list"
+	}
 }
 
 // NormalizeTheme returns "light", "dark", or "system" (default fallback).
@@ -493,6 +519,22 @@ func SaveConfig(cfg Config) error {
 	return WriteJSONAtomic(filepath.Join(dir, "config.json"), cfg)
 }
 
+// IsLoopbackAddr reports whether addr is a valid host:port pointing strictly to localhost or a loopback IP.
+func IsLoopbackAddr(addr string) bool {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || strings.TrimSpace(port) == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if zone := strings.IndexByte(host, '%'); zone >= 0 {
+		host = host[:zone]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func LoadDaemonInfo() (DaemonInfo, error) {
 	var info DaemonInfo
 	dir, err := DataDir()
@@ -506,7 +548,7 @@ func LoadDaemonInfo() (DaemonInfo, error) {
 	if err := json.Unmarshal(data, &info); err != nil {
 		return info, err
 	}
-	if info.Addr == "" || info.Token == "" {
+	if info.Addr == "" || info.Token == "" || !IsLoopbackAddr(info.Addr) {
 		return info, fmt.Errorf("invalid daemon.json")
 	}
 	return info, nil
@@ -560,23 +602,61 @@ func NewToken() string {
 	return hex.EncodeToString(buf)
 }
 
-func WriteJSONAtomic(path string, v any) error {
+// WriteBytesAtomic writes data via a unique temp file + fsync + retried atomic rename without pre-removing target.
+func WriteBytesAtomic(path string, data []byte) error {
 	fileMu.Lock()
 	defer fileMu.Unlock()
 
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanupTmp := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	n, err := f.Write(data)
+	if err != nil {
+		cleanupTmp()
+		return err
+	}
+	if n != len(data) {
+		cleanupTmp()
+		return io.ErrShortWrite
+	}
+	if err := f.Sync(); err != nil {
+		cleanupTmp()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+
+	var renameErr error
+	for attempt := 0; attempt < 8; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		if attempt < 7 {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	_ = os.Remove(tmp)
+	return renameErr
+}
+
+func WriteJSONAtomic(path string, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(path)
-		return os.Rename(tmp, path)
-	}
-	return nil
+	return WriteBytesAtomic(path, data)
 }
 
 func ReadJSON(path string, dst any) error {

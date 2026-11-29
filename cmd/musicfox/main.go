@@ -24,39 +24,28 @@ func main() {
 	uiPath := filepath.Join(dir, "musicfox-ui.exe")
 
 	coreAlive := false
-	isAdmin := false
-	oldPID := 0
 	if info, err := config.LoadDaemonInfo(); err == nil {
-		oldPID = info.PID
 		c := protocol.NewClient(info.Addr, info.Token)
 		ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-		snap, err := c.State(ctx)
+		err := c.Ping(ctx)
 		cancel()
 		if err == nil {
 			coreAlive = true
-			isAdmin = snap.IsAdmin
 		}
 	}
 
-	if coreAlive && isAdmin {
+	if coreAlive {
 		focusOrStartUI(uiPath)
 		return
 	}
 
-	var args []string
-	requireNewPID := 0
-	if coreAlive && !isAdmin {
-		args = []string{"--elevated-relaunch"}
-		requireNewPID = oldPID
-	}
-
-	proc, err := win32.StartDetached(corePath, args...)
+	proc, err := win32.StartDetached(corePath)
 	if err != nil {
 		os.Exit(1)
 	}
 	_ = proc.Release()
 
-	_ = waitCoreReady(requireNewPID, 12*time.Second)
+	_ = waitCoreReady(0, 12*time.Second)
 	focusOrStartUI(uiPath)
 }
 

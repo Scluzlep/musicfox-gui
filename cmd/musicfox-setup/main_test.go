@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
+)
 
 func TestParseCLIArgsLaunch(t *testing.T) {
 	if cfg := parseCLIArgs(nil, ""); cfg.launch {
@@ -11,5 +15,14 @@ func TestParseCLIArgsLaunch(t *testing.T) {
 	}
 	if cfg := parseCLIArgs([]string{"/S", "-launch", "--dir=C:\\MusicFox"}, ""); !cfg.silent || !cfg.launch || cfg.installDir != `C:\MusicFox` {
 		t.Fatalf("unexpected cfg for -launch: %+v", cfg)
+	}
+	if cfg := parseCLIArgs([]string{`/S`, `/D="C:\Program Files\MusicFox"`, `--start-menu-dir="C:\SM"`, `--desktop-dir="C:\DT"`}, ""); cfg.installDir != `C:\Program Files\MusicFox` || cfg.startMenuDir != `C:\SM` || cfg.desktopDir != `C:\DT` {
+		t.Fatalf("expected quotes stripped from CLI dir args, got %+v", cfg)
+	}
+	if cfg := parseCLIArgs([]string{"--dir", `"D:\Apps\MusicFox"`}, ""); cfg.installDir != `D:\Apps\MusicFox` {
+		t.Fatalf("expected quotes stripped for --dir arg pair, got %+v", cfg)
+	}
+	if config.AppVersion == "" {
+		t.Fatal("expected non-empty config.AppVersion")
 	}
 }

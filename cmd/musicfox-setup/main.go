@@ -27,6 +27,7 @@ import (
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
 
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/installer"
 )
 
@@ -43,6 +44,10 @@ type cliConfig struct {
 	noRegister   bool
 	noShortcuts  bool
 	purgeData    bool
+}
+
+func stripSurroundingQuotes(s string) string {
+	return strings.TrimSpace(strings.Trim(strings.TrimSpace(s), `"`))
 }
 
 func parseCLIArgs(args []string, exePath string) cliConfig {
@@ -70,18 +75,18 @@ func parseCLIArgs(args []string, exePath string) cliConfig {
 		case lower == "--purge-data" || lower == "-purge-data":
 			cfg.purgeData = true
 		case strings.HasPrefix(lower, "/d="):
-			cfg.installDir = strings.TrimSpace(a[3:])
+			cfg.installDir = stripSurroundingQuotes(a[3:])
 		case strings.HasPrefix(lower, "--dir="):
-			cfg.installDir = strings.TrimSpace(a[6:])
+			cfg.installDir = stripSurroundingQuotes(a[6:])
 		case strings.HasPrefix(lower, "-dir="):
-			cfg.installDir = strings.TrimSpace(a[5:])
+			cfg.installDir = stripSurroundingQuotes(a[5:])
 		case (lower == "--dir" || lower == "-dir") && i+1 < len(args):
 			i++
-			cfg.installDir = strings.TrimSpace(args[i])
+			cfg.installDir = stripSurroundingQuotes(args[i])
 		case strings.HasPrefix(lower, "--start-menu-dir="):
-			cfg.startMenuDir = strings.TrimSpace(a[17:])
+			cfg.startMenuDir = stripSurroundingQuotes(a[17:])
 		case strings.HasPrefix(lower, "--desktop-dir="):
-			cfg.desktopDir = strings.TrimSpace(a[14:])
+			cfg.desktopDir = stripSurroundingQuotes(a[14:])
 		}
 	}
 	return cfg
@@ -119,6 +124,9 @@ func main() {
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
+			if cli.launch {
+				installer.InfoMessageBox("MusicFox 更新失败", fmt.Sprintf("安装更新失败：\n%v", err), true)
+			}
 			os.Exit(1)
 		}
 		if cli.launch {
@@ -140,12 +148,14 @@ func runUninstall(cli cliConfig, exePath string) {
 		}
 	}
 
+	absInstallDir, uninstallExe, runningFromUninstaller, resolveErr := installer.ResolveUninstallTarget(cli.installDir, exePath)
 	err := installer.Uninstall(installer.UninstallOptions{
 		InstallDir:      cli.installDir,
 		StartMenuDir:    cli.startMenuDir,
 		DesktopDir:      cli.desktopDir,
 		RegisterWindows: !cli.noRegister,
 		PurgeData:       cli.purgeData,
+		DeferSelfDelete: true,
 		SelfExePath:     exePath,
 	})
 	if err != nil {
@@ -158,6 +168,9 @@ func runUninstall(cli cliConfig, exePath string) {
 	}
 	if !cli.silent {
 		installer.InfoMessageBox("MusicFox 卸载", "MusicFox 已从您的计算机移除。", false)
+	}
+	if resolveErr == nil && runningFromUninstaller {
+		_ = installer.ScheduleSelfDelete(uninstallExe, absInstallDir)
 	}
 	os.Exit(0)
 }
@@ -412,7 +425,7 @@ func (w *wizardApp) layout(gtx layout.Context) layout.Dimensions {
 func (w *wizardApp) layoutHeader(gtx layout.Context) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v2.0.2")
+			lbl := material.Label(w.th, unit.Sp(18), "安装 MusicFox v"+strings.TrimLeft(config.AppVersion, "vV"))
 			lbl.Font.Weight = font.Bold
 			lbl.Color = w.pal.Text
 			return lbl.Layout(gtx)

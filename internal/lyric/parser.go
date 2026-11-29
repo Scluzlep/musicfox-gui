@@ -21,14 +21,18 @@ type RawLyricPayload struct {
 func ParseAll(raw RawLyricPayload) []protocol.LyricLine {
 	if strings.TrimSpace(raw.YRC) != "" {
 		if yrc := parseYRC(raw.YRC); len(yrc) > 0 {
+			alignedTrans := false
 			if raw.YTLRC != "" {
-				alignLRCByTime(yrc, raw.YTLRC, false)
-			} else if raw.TLRC != "" {
+				alignedTrans = alignLRCByTime(yrc, raw.YTLRC, false)
+			}
+			if !alignedTrans && raw.TLRC != "" {
 				alignTranslationFuzzy(yrc, raw.LRC, raw.TLRC)
 			}
+			alignedRomaji := false
 			if raw.YRomajiLRC != "" {
-				alignLRCByTime(yrc, raw.YRomajiLRC, true)
-			} else if raw.RomajiLRC != "" {
+				alignedRomaji = alignLRCByTime(yrc, raw.YRomajiLRC, true)
+			}
+			if !alignedRomaji && raw.RomajiLRC != "" {
 				alignLRCByTime(yrc, raw.RomajiLRC, true)
 			}
 			return yrc
@@ -68,7 +72,7 @@ func parseYRC(data string) []protocol.LyricLine {
 			}
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].StartMs < out[j].StartMs
 	})
 	fillEndTimes(out)
@@ -255,11 +259,31 @@ func parseLRC(data string) []protocol.LyricLine {
 			})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
+	sort.SliceStable(out, func(i, j int) bool {
 		return out[i].StartMs < out[j].StartMs
 	})
-	fillEndTimes(out)
-	return out
+	merged := make([]protocol.LyricLine, 0, len(out))
+	for _, item := range out {
+		if n := len(merged); n > 0 && merged[n-1].StartMs == item.StartMs && merged[n-1].Translation == "" {
+			merged[n-1].Translation = item.Text
+			continue
+		}
+		merged = append(merged, item)
+	}
+	fillEndTimes(merged)
+	return merged
+}
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseTimeTag(tag string) (int64, bool) {
@@ -267,29 +291,40 @@ func parseTimeTag(tag string) (int64, bool) {
 	if colon <= 0 {
 		return 0, false
 	}
-	minVal, err := strconv.ParseInt(strings.TrimSpace(tag[:colon]), 10, 64)
-	if err != nil {
+	minStr := strings.TrimSpace(tag[:colon])
+	if !isASCIIDigits(minStr) {
+		return 0, false
+	}
+	minVal, err := strconv.ParseInt(minStr, 10, 64)
+	if err != nil || minVal < 0 {
 		return 0, false
 	}
 	secPart := strings.TrimSpace(tag[colon+1:])
-	dot := strings.IndexByte(secPart, '.')
-	if dot == -1 {
+	sep := strings.IndexAny(secPart, ".:")
+	if sep == -1 {
+		if !isASCIIDigits(secPart) {
+			return 0, false
+		}
 		secVal, err := strconv.ParseInt(secPart, 10, 64)
-		if err != nil {
+		if err != nil || secVal < 0 {
 			return 0, false
 		}
 		return minVal*60000 + secVal*1000, true
 	}
-	secVal, err := strconv.ParseInt(secPart[:dot], 10, 64)
-	if err != nil {
+	secStr := secPart[:sep]
+	frac := secPart[sep+1:]
+	if !isASCIIDigits(secStr) || !isASCIIDigits(frac) {
 		return 0, false
 	}
-	frac := secPart[dot+1:]
+	secVal, err := strconv.ParseInt(secStr, 10, 64)
+	if err != nil || secVal < 0 {
+		return 0, false
+	}
 	if len(frac) > 3 {
 		frac = frac[:3]
 	}
 	msVal, err := strconv.ParseInt(frac, 10, 64)
-	if err != nil {
+	if err != nil || msVal < 0 {
 		return 0, false
 	}
 	switch len(frac) {
@@ -313,17 +348,20 @@ func fillEndTimes(lines []protocol.LyricLine) {
 	}
 }
 
-func alignLRCByTime(dst []protocol.LyricLine, lrcData string, isRomaji bool) {
+func alignLRCByTime(dst []protocol.LyricLine, lrcData string, isRomaji bool) bool {
 	parsed := parseLRC(lrcData)
 	if len(parsed) == 0 || len(dst) == 0 {
-		return
+		return false
 	}
 	byTime := make(map[int64]string, len(parsed))
 	for _, p := range parsed {
 		if p.Text != "" {
-			byTime[p.StartMs] = p.Text
+			if _, exists := byTime[p.StartMs]; !exists {
+				byTime[p.StartMs] = p.Text
+			}
 		}
 	}
+	matched := 0
 	for i := range dst {
 		if txt, ok := findNearestLineText(dst[i].StartMs, byTime, parsed, 80); ok {
 			if isRomaji {
@@ -331,8 +369,10 @@ func alignLRCByTime(dst []protocol.LyricLine, lrcData string, isRomaji bool) {
 			} else {
 				dst[i].Translation = txt
 			}
+			matched++
 		}
 	}
+	return len(parsed) > 0 && matched > 0
 }
 
 func alignTranslationFuzzy(yrc []protocol.LyricLine, origLRC, transLRC string) {

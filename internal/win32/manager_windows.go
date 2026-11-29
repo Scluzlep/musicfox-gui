@@ -63,8 +63,9 @@ const (
 )
 
 var (
-	procRegisterClassExW  = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW   = user32.NewProc("CreateWindowExW")
+	procRegisterClassExW       = user32.NewProc("RegisterClassExW")
+	procRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
+	procCreateWindowExW        = user32.NewProc("CreateWindowExW")
 	procDestroyWindow     = user32.NewProc("DestroyWindow")
 	procDefWindowProcW    = user32.NewProc("DefWindowProcW")
 	procGetMessageW       = user32.NewProc("GetMessageW")
@@ -122,6 +123,7 @@ type Manager struct {
 	hotkeys          *hotkeyManager
 	hotkeysSuspended bool
 	tray             *trayManager
+	msgTaskbarCreated uint32
 	cursorArrow   uintptr
 	cursorSizeWE  uintptr
 	cursorSizeAll uintptr
@@ -318,6 +320,14 @@ func (m *Manager) runLoop() {
 	m.tray = newTrayManager(hwnd, cfg, m.cb)
 	m.mu.Unlock()
 
+	taskbarMsgName := utf16Ptr("TaskbarCreated")
+	if msgID, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(taskbarMsgName))); msgID != 0 {
+		m.mu.Lock()
+		m.msgTaskbarCreated = uint32(msgID)
+		m.mu.Unlock()
+	}
+	runtime.KeepAlive(taskbarMsgName)
+
 	m.overlay.applyConfig(cfg)
 	m.overlay.render(m.snapshotState())
 	m.hotkeys.registerAll(cfg)
@@ -335,6 +345,10 @@ func (m *Manager) runLoop() {
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&message)))
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&message)))
 	}
+
+	m.mu.Lock()
+	m.hwnd = 0
+	m.mu.Unlock()
 
 	_, _, _ = procKillTimer.Call(hwnd, timerTopmostGuard)
 	if m.tray != nil {
@@ -413,6 +427,16 @@ func (m *Manager) finishDrag() {
 }
 
 func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+	m.mu.RLock()
+	taskbarMsg := m.msgTaskbarCreated
+	m.mu.RUnlock()
+	if taskbarMsg != 0 && uMsg == taskbarMsg {
+		if m.tray != nil {
+			m.tray.install()
+		}
+		return 0
+	}
+
 	switch uMsg {
 	case wmAppUpdateLyric:
 		m.overlay.render(m.snapshotState())
@@ -451,10 +475,18 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		}
 		return 0
 	case wmDpiChanged:
-		m.mu.RLock()
+		m.mu.Lock()
+		if m.dragging {
+			x := m.overlay.winX
+			if x == -1 {
+				x = -2
+			}
+			m.cfg.Lyric.X = x
+			m.cfg.Lyric.Y = m.overlay.winY
+		}
 		cfg := m.cfg
 		st := m.state
-		m.mu.RUnlock()
+		m.mu.Unlock()
 		m.overlay.applyConfig(cfg)
 		m.overlay.render(st)
 		return 0
@@ -580,6 +612,9 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 				if logicalW > 2400 {
 					logicalW = 2400
 				}
+				if newX == -1 {
+					newX = -2
+				}
 				m.mu.Lock()
 				m.cfg.Lyric.X = newX
 				m.cfg.Lyric.Width = logicalW
@@ -658,6 +693,9 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		}
 		return 0
 	case wmDestroy:
+		m.mu.Lock()
+		m.hwnd = 0
+		m.mu.Unlock()
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	default:

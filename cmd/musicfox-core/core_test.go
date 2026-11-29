@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -44,11 +45,15 @@ func newTestCoreService(t *testing.T) *coreService {
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, nil)
+	svc.player.SetOnStreamError(svc.onStreamError)
 	t.Cleanup(func() {
+		svc.shutdown()
+		if svc.saveQueueDone != nil {
+			<-svc.saveQueueDone
+		}
 		svc.player.Close()
 	})
 	svc.initCacheDir(&cfg)
-	svc.cfg = cfg
 	return svc
 }
 
@@ -619,5 +624,63 @@ func TestQueueVerMutationsAndPlaylistDetailRoute(t *testing.T) {
 	// /api/playlist/detail rejects invalid ID with 400.
 	if _, err := client.PlaylistDetail(ctx, 0); err == nil {
 		t.Fatal("expected error for invalid playlist id 0")
+	}
+}
+
+func TestCoreFlagsHTTPPostGuardsLogoutLikesAndStreamError(t *testing.T) {
+	flags := parseCoreFlags([]string{"--elevated-relaunch", "--wait-pid=4321", "--data-dir=C:\\tmp\\mf", "--reopen-ui"})
+	if !flags.elevatedRelaunch || flags.waitPID != 4321 || flags.dataDir != `C:\tmp\mf` || !flags.reopenUI {
+		t.Fatalf("parseCoreFlags mismatch: %+v", flags)
+	}
+
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	// POST-only endpoints must reject GET with 405.
+	for _, ep := range []string{"/api/logout", "/api/login/qr/start", "/api/playlist/manipulate", "/api/login/qr/check"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+ep, nil)
+		req.Header.Set(protocol.TokenHeader, svc.token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s failed: %v", ep, err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("GET %s status = %d, want 405", ep, resp.StatusCode)
+		}
+	}
+
+	// Logout refreshes queue like flags (clears stale Liked=true).
+	svc.mu.Lock()
+	svc.qm.Set([]protocol.Track{{ID: 101, Name: "Liked Track", Liked: true}}, 0, false, "list")
+	cur := protocol.Track{ID: 101, Name: "Liked Track", Liked: true}
+	svc.current = &cur
+	vBefore := svc.queueVer
+	svc.mu.Unlock()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	if err := client.Logout(context.Background()); err != nil {
+		t.Fatalf("Logout failed: %v", err)
+	}
+	snap, err := client.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.QueueVer <= vBefore {
+		t.Fatalf("expected QueueVer bump on logout, got %d -> %d", vBefore, snap.QueueVer)
+	}
+	if snap.Current == nil || snap.Current.Liked {
+		t.Fatalf("expected current.Liked cleared on logout, got %+v", snap.Current)
+	}
+	if len(snap.Queue) != 1 || snap.Queue[0].Liked {
+		t.Fatalf("expected queue[0].Liked cleared on logout, got %+v", snap.Queue)
+	}
+
+	// onStreamError sets StatusNote without advancing queue.
+	svc.onStreamError(errors.New("broken pipe"))
+	snapErr := svc.buildSnapshot(true)
+	if snapErr.StatusNote != "播放失败: broken pipe" {
+		t.Fatalf("StatusNote = %q, want broken pipe error", snapErr.StatusNote)
 	}
 }

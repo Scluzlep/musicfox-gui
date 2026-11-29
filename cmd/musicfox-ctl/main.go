@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 func main() {
@@ -48,6 +49,7 @@ func main() {
 	case "reset-top":
 		must(client.Control(ctx, protocol.ControlRequest{Action: "lyric_reset_top"}))
 	case "open-ui":
+		win32.AllowForeground()
 		must(client.Control(ctx, protocol.ControlRequest{Action: "open_ui"}))
 	case "show":
 		v := true
@@ -57,16 +59,26 @@ func main() {
 		must(client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &v}))
 	case "theme":
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl theme <light|dark>")
+			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl theme <system|light|dark>")
 			os.Exit(1)
 		}
-		must(client.Control(ctx, protocol.ControlRequest{Action: "set_theme", Theme: strings.ToLower(os.Args[2])}))
+		theme := strings.ToLower(strings.TrimSpace(os.Args[2]))
+		if theme != "system" && theme != "light" && theme != "dark" {
+			fmt.Fprintf(os.Stderr, "无效主题 %q，可选: system|light|dark\n", os.Args[2])
+			os.Exit(1)
+		}
+		must(client.Control(ctx, protocol.ControlRequest{Action: "set_theme", Theme: theme}))
 	case "proxy":
 		if len(os.Args) < 3 {
 			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl proxy <direct|system>")
 			os.Exit(1)
 		}
-		must(client.Control(ctx, protocol.ControlRequest{Action: "set_proxy_mode", ProxyMode: strings.ToLower(os.Args[2])}))
+		mode := strings.ToLower(strings.TrimSpace(os.Args[2]))
+		if mode != "direct" && mode != "system" {
+			fmt.Fprintf(os.Stderr, "无效代理模式 %q，可选: direct|system\n", os.Args[2])
+			os.Exit(1)
+		}
+		must(client.Control(ctx, protocol.ControlRequest{Action: "set_proxy_mode", ProxyMode: mode}))
 	case "clear-queue":
 		must(client.Control(ctx, protocol.ControlRequest{Action: "clear_queue"}))
 	case "recommend":
@@ -117,9 +129,12 @@ func main() {
 		}
 		idx := 0
 		if len(os.Args) >= 3 {
-			if n, err := strconv.Atoi(os.Args[2]); err == nil && n > 0 && n <= len(res.Tracks) {
-				idx = n - 1
+			n, err := strconv.Atoi(strings.TrimSpace(os.Args[2]))
+			if err != nil || n < 1 || n > len(res.Tracks) {
+				fmt.Fprintf(os.Stderr, "无效云盘曲目序号 %q (有效范围: 1..%d)\n", os.Args[2], len(res.Tracks))
+				os.Exit(1)
 			}
+			idx = n - 1
 		}
 		must(client.Control(ctx, protocol.ControlRequest{
 			Action: "play_queue",
@@ -156,7 +171,7 @@ func printUsage() {
   musicfox-ctl toggle | play | pause | next | prev | like | quit
   musicfox-ctl show | hide | lock | unlock | reset-top | line-mode | triple-click | open-ui
   musicfox-ctl offset <delta_ms>
-  musicfox-ctl theme <light|dark> | proxy <direct|system> | clear-queue
+  musicfox-ctl theme <system|light|dark> | proxy <direct|system> | clear-queue
   musicfox-ctl status | playlists | recommend | fm | cloud | play-cloud [序号]
   musicfox-ctl search <关键词>`)
 }

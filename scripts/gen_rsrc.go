@@ -1,9 +1,12 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/tc-hib/winres"
 	"github.com/tc-hib/winres/version"
@@ -24,6 +27,15 @@ type targetSpec struct {
 }
 
 func main() {
+	verFlag := flag.String("version", "2.0.3", "application version (major.minor.patch)")
+	flag.Parse()
+
+	verNums, verStr, err := parsePEVersion(*verFlag)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -version %q: %v\n", *verFlag, err)
+		os.Exit(1)
+	}
+
 	icon, err := loadOrExtractIcon()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "load icon: %v\n", err)
@@ -33,7 +45,7 @@ func main() {
 	targets := []targetSpec{
 		{
 			sysoPath:     filepath.Join("cmd", "musicfox", "rsrc_windows_amd64.syso"),
-			execLevel:    winres.RequireAdministrator,
+			execLevel:    winres.AsInvoker,
 			description:  "MusicFox",
 			origFilename: "MusicFox.exe",
 			internalName: "MusicFox",
@@ -62,12 +74,40 @@ func main() {
 	}
 
 	for _, t := range targets {
-		if err := writeSyso(t, icon); err != nil {
+		if err := writeSyso(t, icon, verNums, verStr); err != nil {
 			fmt.Fprintf(os.Stderr, "write %s: %v\n", t.sysoPath, err)
 			os.Exit(1)
 		}
 		fmt.Printf("generated %s\n", t.sysoPath)
 	}
+}
+
+func parsePEVersion(raw string) ([4]uint16, string, error) {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	if idx := strings.IndexAny(v, "+-"); idx >= 0 {
+		v = v[:idx]
+	}
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return [4]uint16{}, "", fmt.Errorf("empty version string")
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return [4]uint16{}, "", fmt.Errorf("expected major.minor.patch, got %q", raw)
+	}
+	var nums [3]uint16
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, err := strconv.ParseUint(strings.TrimSpace(parts[i]), 10, 16)
+		if err != nil {
+			return [4]uint16{}, "", fmt.Errorf("invalid version component %q: %w", parts[i], err)
+		}
+		nums[i] = uint16(n)
+	}
+	peNums := [4]uint16{nums[0], nums[1], nums[2], 0}
+	peStr := fmt.Sprintf("%d.%d.%d.0", nums[0], nums[1], nums[2])
+	return peNums, peStr, nil
 }
 
 func loadOrExtractIcon() (*winres.Icon, error) {
@@ -144,7 +184,7 @@ func saveICO(path string, icon *winres.Icon) error {
 	return icon.SaveICO(f)
 }
 
-func writeSyso(t targetSpec, icon *winres.Icon) error {
+func writeSyso(t targetSpec, icon *winres.Icon, verNums [4]uint16, verStr string) error {
 	if err := os.MkdirAll(filepath.Dir(t.sysoPath), 0o755); err != nil {
 		return err
 	}
@@ -163,14 +203,14 @@ func writeSyso(t targetSpec, icon *winres.Icon) error {
 	})
 
 	vi := version.Info{
-		FileVersion:    [4]uint16{2, 0, 2, 0},
-		ProductVersion: [4]uint16{2, 0, 2, 0},
+		FileVersion:    verNums,
+		ProductVersion: verNums,
 		Type:           version.App,
 	}
 	_ = vi.Set(version.LangDefault, version.ProductName, "MusicFox")
 	_ = vi.Set(version.LangDefault, version.FileDescription, t.description)
-	_ = vi.Set(version.LangDefault, version.FileVersion, "2.0.2.0")
-	_ = vi.Set(version.LangDefault, version.ProductVersion, "2.0.2.0")
+	_ = vi.Set(version.LangDefault, version.FileVersion, verStr)
+	_ = vi.Set(version.LangDefault, version.ProductVersion, verStr)
 	_ = vi.Set(version.LangDefault, version.OriginalFilename, t.origFilename)
 	_ = vi.Set(version.LangDefault, version.InternalName, t.internalName)
 	rs.SetVersionInfo(vi)

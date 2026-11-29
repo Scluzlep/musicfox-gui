@@ -2,17 +2,19 @@ package netease
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/buger/jsonparser"
 	"github.com/go-musicfox/netease-music/util"
@@ -21,26 +23,22 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/lyric"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
-	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 const (
 	songDetailChunkSize = 400
+	pendingLikeTTL      = 12 * time.Second
 	defaultBrowserUA    = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
 
 var (
-	proxyEnvKeys = []string{
-		"HTTP_PROXY",
-		"HTTPS_PROXY",
-		"ALL_PROXY",
-		"http_proxy",
-		"https_proxy",
-		"all_proxy",
+	useSystemProxy    atomic.Bool
+	neteaseTransport  = newNeteaseTransport()
+	neteaseHTTPClient = &http.Client{
+		Timeout:   15 * time.Second,
+		Transport: neteaseTransport,
 	}
-
-	proxyMu         sync.Mutex
-	initialProxyEnv = make(map[string]envValue)
+	globalJarMu sync.Mutex
 
 	allQualityTiers = []string{
 		"jymaster",
@@ -54,114 +52,149 @@ var (
 	}
 )
 
-type envValue struct {
-	val string
-	set bool
+func newNeteaseTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = func(r *http.Request) (*url.URL, error) {
+		if useSystemProxy.Load() {
+			return config.SystemProxyForRequest(r)
+		}
+		return nil, nil
+	}
+	return tr
 }
 
-func init() {
-	hasAny := false
-	for _, k := range proxyEnvKeys {
-		v, ok := os.LookupEnv(k)
-		initialProxyEnv[k] = envValue{val: v, set: ok}
-		if ok && strings.TrimSpace(v) != "" {
-			hasAny = true
-		}
-	}
-	if hasAny {
-		// Prime stdlib envProxyOnce with the original environment before direct mode unsets it.
-		if u, err := url.Parse("https://music.163.com"); err == nil {
-			_, _ = http.ProxyFromEnvironment(&http.Request{URL: u})
-		}
-	}
-}
-
-// InitialProxyURL returns the first non-empty proxy URL captured at process startup.
+// InitialProxyURL returns the first valid proxy URL captured at process startup.
 func InitialProxyURL() string {
-	proxyMu.Lock()
-	defer proxyMu.Unlock()
-	for _, k := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
-		if snap, ok := initialProxyEnv[k]; ok && snap.set {
-			if v := strings.TrimSpace(snap.val); v != "" {
-				return v
-			}
-		}
-	}
-	return ""
+	return config.InitialProxyURL()
 }
 
-// ApplyProxyMode toggles process proxy environment variables and http.DefaultTransport.Proxy.
+// ApplyProxyMode toggles whether neteaseTransport routes requests through the system proxy.
 func ApplyProxyMode(mode string) {
-	proxyMu.Lock()
-	defer proxyMu.Unlock()
+	useSystemProxy.Store(strings.EqualFold(strings.TrimSpace(mode), "system"))
+	neteaseTransport.CloseIdleConnections()
+}
 
-	if mode == "system" {
-		for _, k := range proxyEnvKeys {
-			_ = os.Unsetenv(k)
-		}
-		hasEnv := false
-		for _, k := range proxyEnvKeys {
-			if snap, ok := initialProxyEnv[k]; ok && snap.set && strings.TrimSpace(snap.val) != "" {
-				_ = os.Setenv(k, snap.val)
-				hasEnv = true
-			}
-		}
-		if t, ok := http.DefaultTransport.(*http.Transport); ok {
-			t.Proxy = http.ProxyFromEnvironment
-			if !hasEnv {
-				if sysProxy := win32.ReadSystemProxy(); sysProxy != "" {
-					if u, err := url.Parse(sysProxy); err == nil {
-						t.Proxy = http.ProxyURL(u)
-					}
-				}
-			}
-			t.CloseIdleConnections()
-		}
-		return
-	}
-
-	for _, k := range proxyEnvKeys {
-		_ = os.Unsetenv(k)
-	}
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		t.Proxy = nil
-		t.CloseIdleConnections()
-	}
+type pendingLike struct {
+	liked bool
+	until time.Time
 }
 
 type Client struct {
-	jar *config.PersistentCookieJar
+	jar        *config.PersistentCookieJar
+	httpClient *http.Client
 
-	likeMu  sync.RWMutex
-	likedID map[int64]bool
+	likeMu       sync.RWMutex
+	likedID      map[int64]bool
+	authEpoch    uint64
+	pendingLikes map[int64]pendingLike
 }
 
 func NewClient(jar *config.PersistentCookieJar) *Client {
 	if jar != nil {
+		globalJarMu.Lock()
 		util.SetGlobalCookieJar(jar)
+		globalJarMu.Unlock()
 	}
 	return &Client{
-		jar:     jar,
-		likedID: make(map[int64]bool),
+		jar:          jar,
+		httpClient:   neteaseHTTPClient,
+		likedID:      make(map[int64]bool),
+		pendingLikes: make(map[int64]pendingLike),
 	}
+}
+
+func getGlobalCookieJar() http.CookieJar {
+	globalJarMu.Lock()
+	defer globalJarMu.Unlock()
+	return util.GetGlobalCookieJar()
 }
 
 func (c *Client) cookieJar() http.CookieJar {
 	if c != nil && c.jar != nil {
 		return c.jar
 	}
-	return util.GetGlobalCookieJar()
+	return getGlobalCookieJar()
+}
+
+func (c *Client) httpClientOrDefault() *http.Client {
+	if c != nil && c.httpClient != nil {
+		return c.httpClient
+	}
+	return neteaseHTTPClient
 }
 
 func (c *Client) callWeapi(apiURL string, data map[string]any, cookies ...*http.Cookie) (int, []byte, error) {
-	return callWeapiJSONWithJar(c.cookieJar(), apiURL, data, cookies)
+	return c.callWeapiCtx(context.Background(), apiURL, data, cookies...)
+}
+
+func (c *Client) callWeapiCtx(ctx context.Context, apiURL string, data map[string]any, cookies ...*http.Cookie) (int, []byte, error) {
+	return callWeapiJSONWithClientCtx(ctx, c.httpClientOrDefault(), c.cookieJar(), apiURL, data, cookies)
 }
 
 func callWeapiJSON(apiURL string, data map[string]any) (int, []byte, error) {
-	return callWeapiJSONWithJar(util.GetGlobalCookieJar(), apiURL, data, nil)
+	return callWeapiJSONWithJarCtx(context.Background(), getGlobalCookieJar(), apiURL, data, nil)
 }
 
 func callWeapiJSONWithJar(jar http.CookieJar, apiURL string, data map[string]any, cookies []*http.Cookie) (int, []byte, error) {
+	return callWeapiJSONWithJarCtx(context.Background(), jar, apiURL, data, cookies)
+}
+
+func callWeapiJSONWithJarCtx(ctx context.Context, jar http.CookieJar, apiURL string, data map[string]any, cookies []*http.Cookie) (int, []byte, error) {
+	return callWeapiJSONWithClientCtx(ctx, neteaseHTTPClient, jar, apiURL, data, cookies)
+}
+
+func padEncSecKey(encoded map[string]string) {
+	if k := encoded["encSecKey"]; len(k) > 0 && len(k) < 256 {
+		encoded["encSecKey"] = strings.Repeat("0", 256-len(k)) + k
+	}
+}
+
+func addMergedCookies(req *http.Request, jar http.CookieJar, cookies []*http.Cookie) {
+	if req == nil || req.URL == nil {
+		return
+	}
+	var overrides map[string]*http.Cookie
+	var overrideOrder []string
+	for _, ck := range cookies {
+		if ck == nil || ck.Name == "" {
+			continue
+		}
+		if overrides == nil {
+			overrides = make(map[string]*http.Cookie, len(cookies))
+		}
+		if _, exists := overrides[ck.Name]; !exists {
+			overrideOrder = append(overrideOrder, ck.Name)
+		}
+		overrides[ck.Name] = ck
+	}
+	if jar != nil {
+		for _, ck := range jar.Cookies(req.URL) {
+			if ck == nil || ck.Name == "" {
+				continue
+			}
+			if _, overridden := overrides[ck.Name]; overridden {
+				continue
+			}
+			req.AddCookie(ck)
+		}
+	}
+	for _, name := range overrideOrder {
+		req.AddCookie(overrides[name])
+	}
+}
+
+func callWeapiJSONWithClientCtx(ctx context.Context, httpClient *http.Client, jar http.CookieJar, apiURL string, data map[string]any, cookies []*http.Cookie) (int, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if httpClient == nil {
+		httpClient = neteaseHTTPClient
+	}
 	payload := make(map[string]any, len(data)+1)
 	for k, v := range data {
 		payload[k] = v
@@ -174,12 +207,14 @@ func callWeapiJSONWithJar(jar http.CookieJar, apiURL string, data map[string]any
 	if err != nil {
 		return 0, nil, fmt.Errorf("encode weapi params: %w", err)
 	}
+	padEncSecKey(encoded)
+
 	form := url.Values{}
 	for k, v := range encoded {
 		form.Set(k, v)
 	}
 
-	req, err := http.NewRequest(http.MethodPost, apiURL, strings.NewReader(form.Encode()))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader(form.Encode()))
 	if err != nil {
 		return 0, nil, err
 	}
@@ -187,22 +222,23 @@ func callWeapiJSONWithJar(jar http.CookieJar, apiURL string, data map[string]any
 	req.Header.Set("Referer", "https://music.163.com")
 	req.Header.Set("Origin", "https://music.163.com")
 	req.Header.Set("User-Agent", defaultBrowserUA)
-	for _, ck := range cookies {
-		if ck != nil {
-			req.AddCookie(ck)
-		}
-	}
+	addMergedCookies(req, jar, cookies)
 
-	httpClient := &http.Client{
-		Timeout:   15 * time.Second,
-		Transport: http.DefaultTransport,
-		Jar:       jar,
-	}
 	resp, err := httpClient.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+
+	if jar != nil {
+		if rc := resp.Cookies(); len(rc) > 0 {
+			targetURL := req.URL
+			if resp.Request != nil && resp.Request.URL != nil {
+				targetURL = resp.Request.URL
+			}
+			jar.SetCookies(targetURL, rc)
+		}
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 	if err != nil {
@@ -215,14 +251,14 @@ func callWeapiJSONWithJar(jar http.CookieJar, apiURL string, data map[string]any
 	}
 
 	var env struct {
-		Code int `json:"code"`
+		Code *int `json:"code"`
 	}
 	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return resp.StatusCode, trimmed, fmt.Errorf("netease invalid JSON (http %d): %w", resp.StatusCode, err)
 	}
-	code := env.Code
-	if code == 0 {
-		code = resp.StatusCode
+	code := resp.StatusCode
+	if env.Code != nil {
+		code = *env.Code
 	}
 	return code, trimmed, nil
 }
@@ -232,9 +268,9 @@ func previewNonJSON(trimmed []byte) string {
 		return "empty body"
 	}
 	s := strings.Join(strings.Fields(string(trimmed)), " ")
-	const maxLen = 120
-	if len(s) > maxLen {
-		return s[:maxLen] + "..."
+	const maxRunes = 120
+	if utf8.RuneCountInString(s) > maxRunes {
+		return string([]rune(s)[:maxRunes]) + "..."
 	}
 	return s
 }
@@ -259,7 +295,9 @@ func (c *Client) Logout() {
 		c.jar.Clear()
 	}
 	c.likeMu.Lock()
+	c.authEpoch++
 	c.likedID = make(map[int64]bool)
+	c.pendingLikes = make(map[int64]pendingLike)
 	c.likeMu.Unlock()
 }
 
@@ -300,13 +338,11 @@ func (c *Client) CheckQRLogin(unikey string) (protocol.QRCheckResponse, error) {
 	if unikey == "" {
 		return protocol.QRCheckResponse{}, fmt.Errorf("empty unikey")
 	}
-	jar := c.cookieJar()
-	util.ApplyRequestStrategy(jar)
 	code, body, err := c.callWeapi("https://music.163.com/weapi/login/qrcode/client/login", map[string]any{
 		"type":         1,
 		"noCheckToken": true,
 		"key":          unikey,
-	})
+	}, &http.Cookie{Name: "os", Value: "pc"})
 	if err != nil {
 		return protocol.QRCheckResponse{}, err
 	}
@@ -372,6 +408,10 @@ func (c *Client) RefreshLikes(uid int64) error {
 	if uid == 0 {
 		return nil
 	}
+	c.likeMu.RLock()
+	epoch := c.authEpoch
+	c.likeMu.RUnlock()
+
 	code, body, err := c.callWeapi("https://music.163.com/weapi/song/like/get", map[string]any{
 		"uid": uid,
 	})
@@ -391,9 +431,25 @@ func (c *Client) RefreshLikes(uid int64) error {
 	for _, id := range payload.IDs {
 		next[id] = true
 	}
+
 	c.likeMu.Lock()
+	defer c.likeMu.Unlock()
+	if c.authEpoch != epoch {
+		return nil
+	}
+	now := time.Now()
+	for id, pl := range c.pendingLikes {
+		if !now.Before(pl.until) {
+			delete(c.pendingLikes, id)
+			continue
+		}
+		if pl.liked {
+			next[id] = true
+		} else {
+			delete(next, id)
+		}
+	}
 	c.likedID = next
-	c.likeMu.Unlock()
 	return nil
 }
 
@@ -416,6 +472,10 @@ func (c *Client) LikedIDs() []int64 {
 }
 
 func (c *Client) SetLike(id int64, like bool) error {
+	c.likeMu.RLock()
+	epoch := c.authEpoch
+	c.likeMu.RUnlock()
+
 	code, body, err := c.callWeapi("https://music.163.com/weapi/radio/like", map[string]any{
 		"trackId": strconv.FormatInt(id, 10),
 		"alg":     "itembased",
@@ -429,12 +489,31 @@ func (c *Client) SetLike(id int64, like bool) error {
 		return apiError("like failed", code, body)
 	}
 	c.likeMu.Lock()
+	defer c.likeMu.Unlock()
+	if c.authEpoch != epoch {
+		return nil
+	}
+	if c.likedID == nil {
+		c.likedID = make(map[int64]bool)
+	}
+	if c.pendingLikes == nil {
+		c.pendingLikes = make(map[int64]pendingLike)
+	}
+	now := time.Now()
+	for k, pl := range c.pendingLikes {
+		if !now.Before(pl.until) {
+			delete(c.pendingLikes, k)
+		}
+	}
+	c.pendingLikes[id] = pendingLike{
+		liked: like,
+		until: now.Add(pendingLikeTTL),
+	}
 	if like {
 		c.likedID[id] = true
 	} else {
 		delete(c.likedID, id)
 	}
-	c.likeMu.Unlock()
 	return nil
 }
 
@@ -442,25 +521,44 @@ func (c *Client) UserPlaylists(uid int64) ([]protocol.Playlist, error) {
 	if uid == 0 {
 		return nil, fmt.Errorf("not logged in")
 	}
-	code, body, err := c.callWeapi("https://music.163.com/weapi/user/playlist", map[string]any{
-		"uid":          uid,
-		"limit":        200,
-		"offset":       0,
-		"includeVideo": true,
-	})
-	if err != nil {
-		return nil, err
+	const pageLimit = 200
+	const maxItems = 2000
+	var out []protocol.Playlist
+	seen := make(map[int64]bool)
+	for offset := 0; offset < maxItems; offset += pageLimit {
+		code, body, err := c.callWeapi("https://music.163.com/weapi/user/playlist", map[string]any{
+			"uid":          uid,
+			"limit":        pageLimit,
+			"offset":       offset,
+			"includeVideo": true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if code != 200 {
+			return nil, apiError("user playlist failed", code, body)
+		}
+		var payload struct {
+			More     bool          `json:"more"`
+			Playlist []rawPlaylist `json:"playlist"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, p := range payload.Playlist {
+			if p.ID == 0 || seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			out = append(out, p.toDTO())
+			added++
+		}
+		if !payload.More || len(payload.Playlist) == 0 || added == 0 || len(out) >= maxItems {
+			break
+		}
 	}
-	if code != 200 {
-		return nil, apiError("user playlist failed", code, body)
-	}
-	var payload struct {
-		Playlist []rawPlaylist `json:"playlist"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	return convertPlaylists(payload.Playlist), nil
+	return out, nil
 }
 
 type songIDRef struct {
@@ -544,7 +642,9 @@ func (c *Client) PlaylistDetail(pid int64) (protocol.PlaylistDetailResponse, err
 		orderedIDs = append(orderedIDs, item.ID)
 		if !seen[item.ID] {
 			seen[item.ID] = true
-			uniqueIDs = append(uniqueIDs, item.ID)
+			if _, exists := byID[item.ID]; !exists {
+				uniqueIDs = append(uniqueIDs, item.ID)
+			}
 		}
 	}
 
@@ -733,6 +833,15 @@ func (c *Client) Search(query string, searchType, limit, offset int) (protocol.S
 }
 
 func (c *Client) ManipulatePlaylist(op string, pid, trackID int64) error {
+	if op != "add" && op != "del" {
+		return fmt.Errorf("invalid playlist op %q", op)
+	}
+	if pid <= 0 {
+		return fmt.Errorf("invalid playlist id %d", pid)
+	}
+	if trackID <= 0 {
+		return fmt.Errorf("invalid track id %d", trackID)
+	}
 	trackIDsParam := fmt.Sprintf("[%d]", trackID)
 	code, body, err := c.callWeapi("https://music.163.com/weapi/playlist/manipulate/tracks", map[string]any{
 		"op":       op,
@@ -1041,33 +1150,54 @@ func (c *Client) AlbumDynamic(albumID int64) (bool, error) {
 
 func (c *Client) SubscribedAlbums(limit, offset int) ([]protocol.Album, error) {
 	if limit <= 0 {
-		limit = 50
+		limit = 100
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	code, body, err := c.callWeapi("https://music.163.com/weapi/album/sublist", map[string]any{
-		"limit":  limit,
-		"offset": offset,
-		"total":  true,
-	})
-	if err != nil {
-		return nil, err
+	paginate := offset == 0 && limit >= 100
+	pageLimit := limit
+	if paginate && pageLimit > 100 {
+		pageLimit = 100
 	}
-	if code != 200 {
-		return nil, apiError("subscribed albums failed", code, body)
-	}
-	var payload struct {
-		Data []rawAlbum `json:"data"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	out := make([]protocol.Album, 0, len(payload.Data))
-	for _, a := range payload.Data {
-		dto := a.toDTO()
-		dto.Subscribed = true
-		out = append(out, dto)
+	const maxItems = 2000
+	var out []protocol.Album
+	seen := make(map[int64]bool)
+	for curOffset := offset; ; curOffset += pageLimit {
+		code, body, err := c.callWeapi("https://music.163.com/weapi/album/sublist", map[string]any{
+			"limit":  pageLimit,
+			"offset": curOffset,
+			"total":  true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if code != 200 {
+			return nil, apiError("subscribed albums failed", code, body)
+		}
+		var payload struct {
+			HasMore bool       `json:"hasMore"`
+			Data    []rawAlbum `json:"data"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, a := range payload.Data {
+			if a.ID != 0 {
+				if seen[a.ID] {
+					continue
+				}
+				seen[a.ID] = true
+			}
+			dto := a.toDTO()
+			dto.Subscribed = true
+			out = append(out, dto)
+			added++
+		}
+		if !paginate || !payload.HasMore || len(payload.Data) == 0 || added == 0 || curOffset+pageLimit >= maxItems || len(out) >= maxItems {
+			break
+		}
 	}
 	return out, nil
 }
@@ -1172,28 +1302,51 @@ func (c *Client) SubscribedArtists(limit, offset int) ([]protocol.Artist, error)
 	if offset < 0 {
 		offset = 0
 	}
-	code, body, err := c.callWeapi("https://music.163.com/weapi/artist/sublist", map[string]any{
-		"limit":  limit,
-		"offset": offset,
-		"total":  true,
-	})
-	if err != nil {
-		return nil, err
+	paginate := offset == 0 && limit >= 100
+	pageLimit := limit
+	if paginate && pageLimit > 100 {
+		pageLimit = 100
 	}
-	if code != 200 {
-		return nil, apiError("subscribed artists failed", code, body)
-	}
-	var payload struct {
-		Data []rawArtist `json:"data"`
-	}
-	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, err
-	}
-	out := make([]protocol.Artist, 0, len(payload.Data))
-	for _, a := range payload.Data {
-		dto := a.toDTO()
-		dto.Followed = true
-		out = append(out, dto)
+	const maxItems = 2000
+	var out []protocol.Artist
+	seen := make(map[int64]bool)
+	for curOffset := offset; ; curOffset += pageLimit {
+		code, body, err := c.callWeapi("https://music.163.com/weapi/artist/sublist", map[string]any{
+			"limit":  pageLimit,
+			"offset": curOffset,
+			"total":  true,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if code != 200 {
+			return nil, apiError("subscribed artists failed", code, body)
+		}
+		var payload struct {
+			HasMore bool        `json:"hasMore"`
+			More    bool        `json:"more"`
+			Data    []rawArtist `json:"data"`
+		}
+		if err := json.Unmarshal(body, &payload); err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, a := range payload.Data {
+			if a.ID != 0 {
+				if seen[a.ID] {
+					continue
+				}
+				seen[a.ID] = true
+			}
+			dto := a.toDTO()
+			dto.Followed = true
+			out = append(out, dto)
+			added++
+		}
+		hasMore := payload.HasMore || payload.More
+		if !paginate || !hasMore || len(payload.Data) == 0 || added == 0 || curOffset+pageLimit >= maxItems || len(out) >= maxItems {
+			break
+		}
 	}
 	return out, nil
 }
@@ -1276,11 +1429,48 @@ func isPlayableAudioType(typ, rawURL string) (string, bool) {
 	}
 }
 
-func (c *Client) SongURL(songID int64, preferred string) (string, string, error) {
+func decodeResolvedStream(body []byte, fallbackQuality string) (protocol.ResolvedStream, bool) {
+	var payload struct {
+		Data []struct {
+			URL           string          `json:"url"`
+			Type          string          `json:"type"`
+			Level         string          `json:"level"`
+			FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Data) == 0 || payload.Data[0].URL == "" {
+		return protocol.ResolvedStream{}, false
+	}
+	item := payload.Data[0]
+	ext, ok := isPlayableAudioType(item.Type, item.URL)
+	if !ok {
+		return protocol.ResolvedStream{}, false
+	}
+	actualQuality := strings.TrimSpace(item.Level)
+	if actualQuality == "" {
+		actualQuality = fallbackQuality
+	}
+	ft := bytes.TrimSpace(item.FreeTrialInfo)
+	isTrial := len(ft) > 0 && string(ft) != "null"
+	return protocol.ResolvedStream{
+		URL:           item.URL,
+		Ext:           ext,
+		ActualQuality: actualQuality,
+		IsTrial:       isTrial,
+	}, true
+}
+
+func (c *Client) ResolveSongStream(ctx context.Context, songID int64, preferred string) (protocol.ResolvedStream, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	levels := buildQualityCascade(preferred)
 	idsJSON := fmt.Sprintf("[%d]", songID)
 
 	for _, lvl := range levels {
+		if err := ctx.Err(); err != nil {
+			return protocol.ResolvedStream{}, err
+		}
 		data := map[string]any{
 			"ids":        idsJSON,
 			"level":      lvl,
@@ -1289,45 +1479,59 @@ func (c *Client) SongURL(songID int64, preferred string) (string, string, error)
 		if lvl == "sky" {
 			data["immerseType"] = "c51"
 		}
-		code, body, err := c.callWeapi("https://music.163.com/weapi/song/enhance/player/url/v1", data)
-		if err != nil || code != 200 {
+		code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url/v1", data)
+		if err != nil {
+			if ctx.Err() != nil {
+				return protocol.ResolvedStream{}, ctx.Err()
+			}
 			continue
 		}
-		var payload struct {
-			Data []struct {
-				URL  string `json:"url"`
-				Type string `json:"type"`
-			} `json:"data"`
+		if code != 200 {
+			continue
 		}
-		if err := json.Unmarshal(body, &payload); err == nil && len(payload.Data) > 0 && payload.Data[0].URL != "" {
-			if ext, ok := isPlayableAudioType(payload.Data[0].Type, payload.Data[0].URL); ok {
-				return payload.Data[0].URL, ext, nil
-			}
+		if stream, ok := decodeResolvedStream(body, lvl); ok {
+			return stream, nil
 		}
 	}
 
 	// Legacy endpoint fallback (often helpful for special cloud tracks).
 	for _, br := range []int{999000, 320000} {
-		code, body, err := c.callWeapi("https://music.163.com/weapi/song/enhance/player/url", map[string]any{
+		if err := ctx.Err(); err != nil {
+			return protocol.ResolvedStream{}, err
+		}
+		code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url", map[string]any{
 			"ids": idsJSON,
 			"br":  br,
 		}, &http.Cookie{Name: "os", Value: "pc"})
-		if err != nil || code != 200 {
+		if err != nil {
+			if ctx.Err() != nil {
+				return protocol.ResolvedStream{}, ctx.Err()
+			}
 			continue
 		}
-		var payload struct {
-			Data []struct {
-				URL  string `json:"url"`
-				Type string `json:"type"`
-			} `json:"data"`
+		if code != 200 {
+			continue
 		}
-		if err := json.Unmarshal(body, &payload); err == nil && len(payload.Data) > 0 && payload.Data[0].URL != "" {
-			if ext, ok := isPlayableAudioType(payload.Data[0].Type, payload.Data[0].URL); ok {
-				return payload.Data[0].URL, ext, nil
-			}
+		fallbackQuality := "exhigh"
+		if br >= 999000 {
+			fallbackQuality = "lossless"
+		}
+		if stream, ok := decodeResolvedStream(body, fallbackQuality); ok {
+			return stream, nil
 		}
 	}
-	return "", "", fmt.Errorf("no playable URL returned for song %d", songID)
+	if err := ctx.Err(); err != nil {
+		return protocol.ResolvedStream{}, err
+	}
+	return protocol.ResolvedStream{}, fmt.Errorf("no playable URL returned for song %d", songID)
+}
+
+func (c *Client) SongURL(songID int64, preferred string) (string, string, error) {
+	res, err := c.ResolveSongStream(context.Background(), songID, preferred)
+	if err != nil {
+		return "", "", err
+	}
+	return res.URL, res.Ext, nil
 }
 
 func (c *Client) Lyrics(songID int64) ([]protocol.LyricLine, error) {
@@ -1402,7 +1606,10 @@ func convertPlaylists(raw []rawPlaylist) []protocol.Playlist {
 }
 
 func normalizeHTTPS(u string) string {
-	return strings.Replace(u, "http://", "https://", 1)
+	if strings.HasPrefix(u, "http://") {
+		return "https://" + strings.TrimPrefix(u, "http://")
+	}
+	return u
 }
 
 type rawPlaylist struct {

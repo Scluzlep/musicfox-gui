@@ -96,7 +96,7 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 
 	isFullscreen := v.winMode == app.Fullscreen
 	chromeTarget := float32(1.0)
-	if isFullscreen && !v.qualityMenuOpen && !a.npVolOpen && !a.volDragging && now.Sub(a.npChromeLastMove) > 2200*time.Millisecond {
+	if isFullscreen && !v.qualityMenuOpen && !a.npVolOpen && !a.volDragging && !a.npSeeking && now.Sub(a.npChromeLastMove) > 2200*time.Millisecond {
 		chromeTarget = 0
 	}
 	if !isFullscreen {
@@ -171,7 +171,9 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 					paint.FillShape(gtx.Ops, color.NRGBA{R: 20, G: 22, B: 26, A: 255}, clip.Rect{Max: sz}.Op())
 					defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
 					elapsed := float64(now.Sub(a.npStartTime).Seconds())
-					gtx.Execute(op.InvalidateCmd{})
+					if v.snap.Playing {
+						gtx.Execute(op.InvalidateCmd{})
+					}
 					dx1 := int(math.Round(float64(sz.X) * (-0.20 + 0.07*math.Sin(elapsed*0.26))))
 					dy1 := int(math.Round(float64(sz.Y) * (-0.20 + 0.07*math.Cos(elapsed*0.21))))
 					o1 := op.Offset(image.Pt(dx1, dy1)).Push(gtx.Ops)
@@ -277,7 +279,7 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.N
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return a.iconComponentButton(gtx, &a.btnNpCollapse, a.icons.ExpandMore, unit.Dp(24), fgIdle, fgScaled, fgScaled, hoverBg, false, false, func() {
-							a.showNowPlaying = false
+							a.setShowNowPlaying(false)
 						})
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -285,7 +287,7 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.N
 							return layout.Dimensions{}
 						}
 						if a.btnNpSource.Clicked(gtx) {
-							a.showNowPlaying = false
+							a.setShowNowPlaying(false)
 							a.navigateToPlaySource(snap.Source)
 						}
 						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -673,12 +675,12 @@ func (a *App) layoutNpSeekBar(gtx layout.Context, v frameView, timeCol color.NRG
 				} else if frac > 1 {
 					frac = 1
 				}
-				a.seeking = true
+				a.npSeeking = true
 				a.seekPreview = frac
 				a.seekFloat.Value = frac
 			}
 		case pointer.Drag:
-			if a.seeking && barW > 0 && snap.DurationMs > 0 {
+			if a.npSeeking && barW > 0 && snap.DurationMs > 0 {
 				frac := pe.Position.X / float32(barW)
 				if frac < 0 {
 					frac = 0
@@ -689,16 +691,16 @@ func (a *App) layoutNpSeekBar(gtx layout.Context, v frameView, timeCol color.NRG
 				a.seekFloat.Value = frac
 			}
 		case pointer.Release, pointer.Cancel:
-			if a.seeking && snap.DurationMs > 0 {
+			if a.npSeeking && snap.DurationMs > 0 {
 				pos := int64(float64(a.seekPreview) * float64(snap.DurationMs))
 				a.sendControl(protocol.ControlRequest{Action: "seek", Position: pos})
 			}
-			a.seeking = false
+			a.npSeeking = false
 		}
 	}
 
 	targetDot := float32(0)
-	if a.npSeekHover || a.seeking {
+	if a.npSeekHover || a.npSeeking {
 		targetDot = 1
 	}
 	if expApproach(&a.npSeekDotAnim, targetDot, dt, 16.0, 0.005) {
@@ -707,11 +709,11 @@ func (a *App) layoutNpSeekBar(gtx layout.Context, v frameView, timeCol color.NRG
 	}
 
 	curMs := snap.PositionMs
-	if a.seeking && snap.DurationMs > 0 {
+	if a.npSeeking && snap.DurationMs > 0 {
 		curMs = int64(float64(a.seekPreview) * float64(snap.DurationMs))
 	}
 	frac := a.seekFloat.Value
-	if a.seeking {
+	if a.npSeeking {
 		frac = a.seekPreview
 	}
 	if frac < 0 {

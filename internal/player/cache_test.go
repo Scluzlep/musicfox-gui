@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,5 +120,67 @@ func TestAudioCacheLifecycleAndLRU(t *testing.T) {
 	}
 	if changedCount.Load() == 0 {
 		t.Fatalf("expected onChanged callback to fire")
+	}
+}
+
+func TestAudioCacheActiveSetCaseNormalizationAndCommitTempProtection(t *testing.T) {
+	dir := t.TempDir()
+	c := NewAudioCache(dir, 10, nil)
+
+	f1, d1, s1, err := c.PrepareTemp(777, "exhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("m"), 8192)
+	if _, err := f1.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	_ = f1.Close()
+	targetPath := filepath.Join(d1, s1+".mp3")
+	c.CommitTemp(f1.Name(), d1, targetPath)
+
+	// Acquire active using mixed case and dirty path separators.
+	upperDirty := strings.ToUpper(targetPath) + string(filepath.Separator) + "."
+	c.AcquireActive(upperDirty)
+
+	// Clear and Invalidate must respect active hold regardless of case.
+	if err := c.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	c.Invalidate(strings.ToLower(targetPath))
+	if _, err := os.Stat(targetPath); err != nil {
+		t.Fatalf("expected active file to remain protected across case variants: %v", err)
+	}
+
+	// CommitTemp to an active target path must remove temp without touching open target.
+	f2, d2, s2, err := c.PrepareTemp(777, "exhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp2 := f2.Name()
+	newPayload := bytes.Repeat([]byte("n"), 16384)
+	if _, err := f2.Write(newPayload); err != nil {
+		t.Fatal(err)
+	}
+	_ = f2.Close()
+
+	c.CommitTemp(tmp2, d2, strings.ToUpper(filepath.Join(d2, s2+".mp3")))
+	if _, err := os.Stat(tmp2); !os.IsNotExist(err) {
+		t.Fatalf("expected temp file %q to be removed when target is active, err=%v", tmp2, err)
+	}
+	gotData, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(gotData, payload) {
+		t.Fatalf("active target file was modified during CommitTemp (len=%d, want=%d)", len(gotData), len(payload))
+	}
+
+	c.ReleaseActive(upperDirty)
+	if err := c.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected released target file to be cleared, err=%v", err)
 	}
 }

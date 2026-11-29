@@ -5,10 +5,15 @@ package installer
 import (
 	"archive/zip"
 	"bytes"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -448,9 +453,9 @@ func TestOpenFileForWriteWithRetryHandlesTransientSharingLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateFile exclusive: %v", err)
 	}
-	closed := false
+	var closed atomic.Bool
 	defer func() {
-		if !closed {
+		if closed.CompareAndSwap(false, true) {
 			_ = windows.CloseHandle(h)
 		}
 	}()
@@ -464,13 +469,17 @@ func TestOpenFileForWriteWithRetryHandlesTransientSharingLock(t *testing.T) {
 	}
 
 	// Release the exclusive handle asynchronously and verify bounded retry succeeds.
+	doneRelease := make(chan struct{})
 	go func() {
+		defer close(doneRelease)
 		time.Sleep(180 * time.Millisecond)
-		_ = windows.CloseHandle(h)
-		closed = true
+		if closed.CompareAndSwap(false, true) {
+			_ = windows.CloseHandle(h)
+		}
 	}()
 
 	f, err := openFileForWriteWithRetry(target, 0o755, 25, 30*time.Millisecond)
+	<-doneRelease
 	if err != nil {
 		t.Fatalf("openFileForWriteWithRetry failed after lock release: %v", err)
 	}
@@ -485,4 +494,134 @@ func TestOpenFileForWriteWithRetryHandlesTransientSharingLock(t *testing.T) {
 	if err != nil || string(got) != "updated-exe" {
 		t.Fatalf("expected updated-exe, got %q (err=%v)", string(got), err)
 	}
+}
+
+func TestRemoveFileWithRetryAndUninstallOrder(t *testing.T) {
+	tmp := t.TempDir()
+	installDir := filepath.Join(tmp, "AppDir")
+	startMenuDir := filepath.Join(tmp, "StartMenu")
+	desktopDir := filepath.Join(tmp, "Desktop")
+
+	payload := buildTestZip(t, map[string]string{
+		"MusicFox.exe":      "MZ-main",
+		"musicfox-core.exe": "MZ-core",
+	})
+	if err := Install(InstallOptions{
+		InstallDir:      installDir,
+		StartMenuDir:    startMenuDir,
+		DesktopDir:      desktopDir,
+		PayloadZip:      payload,
+		CreateStartMenu: true,
+		CreateDesktop:   true,
+		RegisterWindows: false,
+		SkipStopDaemon:  true,
+	}); err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+
+	// Hold an exclusive handle on MusicFox.exe so Uninstall fails to delete it;
+	// shortcuts must remain untouched when app file deletion fails.
+	lockedExe := filepath.Join(installDir, "MusicFox.exe")
+	lockedPtr, err := windows.UTF16PtrFromString(lockedExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := windows.CreateFile(
+		lockedPtr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("CreateFile exclusive: %v", err)
+	}
+	var closed atomic.Bool
+	defer func() {
+		if closed.CompareAndSwap(false, true) {
+			_ = windows.CloseHandle(h)
+		}
+	}()
+
+	err = Uninstall(UninstallOptions{
+		InstallDir:      installDir,
+		StartMenuDir:    startMenuDir,
+		DesktopDir:      desktopDir,
+		RegisterWindows: false,
+		SkipStopDaemon:  true,
+	})
+	if err == nil {
+		t.Fatal("expected Uninstall to fail while MusicFox.exe is exclusively locked")
+	}
+	for _, lnk := range []string{
+		filepath.Join(startMenuDir, shortcutFileName),
+		filepath.Join(desktopDir, shortcutFileName),
+	} {
+		if _, statErr := os.Stat(lnk); statErr != nil {
+			t.Fatalf("shortcut %s should remain when Uninstall fails on locked app file: %v", lnk, statErr)
+		}
+	}
+
+	// Verify removeFileWithRetry succeeds once the lock is released asynchronously.
+	doneRelease := make(chan struct{})
+	go func() {
+		defer close(doneRelease)
+		time.Sleep(150 * time.Millisecond)
+		if closed.CompareAndSwap(false, true) {
+			_ = windows.CloseHandle(h)
+		}
+	}()
+	if err := removeFileWithRetry(lockedExe, 20, 30*time.Millisecond); err != nil {
+		t.Fatalf("removeFileWithRetry failed after lock release: %v", err)
+	}
+	<-doneRelease
+	if _, err := os.Stat(lockedExe); !os.IsNotExist(err) {
+		t.Fatalf("expected %s to be deleted, stat err=%v", lockedExe, err)
+	}
+}
+
+func TestStopRunningDaemonChecksInstallDirDataAndWaitPIDExit(t *testing.T) {
+	var gotToken string
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/control" && r.Method == http.MethodPost {
+			gotToken = r.Header.Get(tokenHeader)
+			b, _ := io.ReadAll(r.Body)
+			gotBody = string(b)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("APPDATA", filepath.Join(tmp, "EmptyAppData"))
+	installDir := filepath.Join(tmp, "PortableInstall")
+	dataDir := filepath.Join(installDir, "data")
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	if err := os.WriteFile(
+		filepath.Join(dataDir, "daemon.json"),
+		[]byte(`{"addr":"`+addr+`","token":"tok123","pid":0}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	stopRunningDaemon(installDir)
+	if gotToken != "tok123" || !strings.Contains(gotBody, `"quit"`) {
+		t.Fatalf("expected quit control call to portable daemon, got token=%q body=%q", gotToken, gotBody)
+	}
+
+	// Verify waitPIDExit returns cleanly after a short child process exits.
+	cmd := exec.Command("cmd.exe", "/D", "/C", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	pid := cmd.Process.Pid
+	go func() { _ = cmd.Wait() }()
+	waitPIDExit(pid, 2*time.Second)
 }

@@ -90,6 +90,9 @@ func (q *playbackQueue) LoadPersisted(orig, shuffled []protocol.Track, idx int, 
 	q.shuffled = cloneTracks(shuffled)
 	if len(q.orig) == 0 && len(q.shuffled) > 0 {
 		q.orig = cloneTracks(q.shuffled)
+		if mode != "shuffle" {
+			q.shuffled = nil
+		}
 	}
 	if mode == "shuffle" && len(q.orig) > 0 && len(q.shuffled) == 0 {
 		anchor := idx
@@ -279,6 +282,7 @@ func (q *playbackQueue) PlayNext(tr protocol.Track, mode string) (needPlay bool,
 		}
 	} else {
 		q.orig = nextAct
+		q.shuffled = nil
 	}
 	return false, cur + 1
 }
@@ -308,20 +312,43 @@ func (q *playbackQueue) ResolveOrigIndex(origIdx int, mode string) (int, bool) {
 	return insertAt, true
 }
 
+func (q *playbackQueue) removeFromOrig(target protocol.Track) {
+	rmIdx := -1
+	for i := range q.orig {
+		if protocol.TrackEqual(q.orig[i], target) {
+			rmIdx = i
+			break
+		}
+	}
+	if rmIdx < 0 {
+		rmIdx = findTrackIndex(q.orig, target.ID)
+	}
+	if rmIdx < 0 {
+		return
+	}
+	nextOrig := make([]protocol.Track, 0, len(q.orig)-1)
+	nextOrig = append(nextOrig, q.orig[:rmIdx]...)
+	nextOrig = append(nextOrig, q.orig[rmIdx+1:]...)
+	q.orig = nextOrig
+}
+
 // RemoveActiveIndex removes an entry from the active queue and adjusts activeIdx.
 func (q *playbackQueue) RemoveActiveIndex(idx int, mode string) (wasCurrent bool, nextIdx int, empty bool) {
 	act := q.Active(mode)
 	if idx < 0 || idx >= len(act) {
 		return false, q.activeIdx, len(act) == 0
 	}
+	removed := act[idx]
 	nextAct := make([]protocol.Track, 0, len(act)-1)
 	nextAct = append(nextAct, act[:idx]...)
 	nextAct = append(nextAct, act[idx+1:]...)
 
 	if mode == "shuffle" {
 		q.shuffled = nextAct
+		q.removeFromOrig(removed)
 	} else {
 		q.orig = nextAct
+		q.shuffled = nil
 	}
 
 	if len(nextAct) == 0 {
