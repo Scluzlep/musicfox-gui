@@ -186,6 +186,7 @@ type widgetAnim struct {
 }
 
 type trackRowWidgets struct {
+	rowBtn    widget.Clickable
 	coverBtn  widget.Clickable
 	playBtn   widget.Clickable
 	artistBtn widget.Clickable

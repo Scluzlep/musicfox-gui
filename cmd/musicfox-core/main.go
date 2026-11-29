@@ -39,15 +39,16 @@ type coreService struct {
 	quitOnce sync.Once
 	quitCh   chan struct{}
 
-	user       *protocol.UserProfile
-	qm         playbackQueue
-	queueVer   uint64
-	current    *protocol.Track
-	playSource *protocol.PlaySource
-	lyrics     []protocol.LyricLine
-	lyricsVer  uint64
-	statusNote string
-	likeVer    uint64
+	user             *protocol.UserProfile
+	qm               playbackQueue
+	queueVer         uint64
+	current          *protocol.Track
+	playSource       *protocol.PlaySource
+	endedAtQueueTail bool
+	lyrics           []protocol.LyricLine
+	lyricsVer        uint64
+	statusNote       string
+	likeVer          uint64
 
 	audioMu         sync.RWMutex
 	audioDevices    []protocol.AudioDevice
@@ -760,6 +761,7 @@ func (s *coreService) playAtIndex(idx int) {
 		return
 	}
 	s.qm.activeIdx = idx
+	s.endedAtQueueTail = false
 	tr := act[idx]
 	tr.Liked = s.ncm.IsLiked(tr.ID)
 	curCopy := tr
@@ -823,6 +825,8 @@ func (s *coreService) playOrResume() {
 	s.mu.RLock()
 	cur := s.current
 	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
+	endedTail := s.endedAtQueueTail
+	actLen := len(s.qm.Active(s.cfg.PlayMode))
 	s.mu.RUnlock()
 
 	_, _, playing := s.player.PositionMs()
@@ -841,6 +845,10 @@ func (s *coreService) playOrResume() {
 			s.broadcastSnapshot()
 			return
 		}
+	}
+	if endedTail && actLen > 0 {
+		s.playAtIndex(0)
+		return
 	}
 	if cur != nil && idx >= 0 {
 		s.playAtIndex(idx)
@@ -870,10 +878,14 @@ func (s *coreService) stepTrack(delta int) {
 func (s *coreService) onTrackEnded() {
 	s.mu.Lock()
 	next, ok := s.qm.Step(1, true, s.cfg.PlayMode)
-	s.mu.Unlock()
 	if !ok {
+		s.endedAtQueueTail = true
+		s.mu.Unlock()
+		s.player.Stop()
+		s.broadcastSnapshot()
 		return
 	}
+	s.mu.Unlock()
 	s.playAtIndex(next)
 }
 
@@ -1496,12 +1508,13 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		_ = config.SaveConfig(cfg)
 		s.broadcastSnapshot()
 	case "mode":
-		if req.Mode == "list" || req.Mode == "single" || req.Mode == "shuffle" {
+		reqMode := strings.ToLower(strings.TrimSpace(req.Mode))
+		if reqMode == "loop" || reqMode == "list" || reqMode == "single" || reqMode == "shuffle" {
 			s.mu.Lock()
 			oldMode := s.cfg.PlayMode
-			s.cfg.PlayMode = req.Mode
-			s.qm.SwitchMode(oldMode, req.Mode)
-			if oldMode != req.Mode && (oldMode == "shuffle" || req.Mode == "shuffle") {
+			s.cfg.PlayMode = reqMode
+			s.qm.SwitchMode(oldMode, reqMode)
+			if oldMode != reqMode && (oldMode == "shuffle" || reqMode == "shuffle") {
 				s.queueVer++
 			}
 			cfg := s.cfg
@@ -1523,6 +1536,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		if len(req.Queue) > 0 {
 			s.mu.Lock()
 			s.playSource = clonePlaySource(req.Source)
+			s.endedAtQueueTail = false
 			startIdx := s.qm.Set(req.Queue, req.Index, req.RandomStart || req.Index < 0, s.cfg.PlayMode)
 			s.queueVer++
 			s.mu.Unlock()
@@ -1982,6 +1996,7 @@ func (s *coreService) clearQueue() {
 	s.qm.Clear()
 	s.current = nil
 	s.playSource = nil
+	s.endedAtQueueTail = false
 	s.lyrics = nil
 	s.lyricsVer++
 	s.queueVer++

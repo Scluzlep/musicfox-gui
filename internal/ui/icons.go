@@ -23,6 +23,7 @@ type Icons struct {
 	Pause          *widget.Icon
 	Prev           *widget.Icon
 	Next           *widget.Icon
+	PlaylistPlay   *widget.Icon
 	Shuffle        *widget.Icon
 	Repeat         *widget.Icon
 	RepeatOne      *widget.Icon
@@ -70,6 +71,7 @@ func NewIcons() *Icons {
 		Pause:          mustNewIcon(icons.AVPause),
 		Prev:           mustNewIcon(icons.AVSkipPrevious),
 		Next:           mustNewIcon(icons.AVSkipNext),
+		PlaylistPlay:   mustNewIcon(icons.AVPlaylistPlay),
 		Shuffle:        mustNewIcon(icons.AVShuffle),
 		Repeat:         mustNewIcon(icons.AVRepeat),
 		RepeatOne:      mustNewIcon(icons.AVRepeatOne),

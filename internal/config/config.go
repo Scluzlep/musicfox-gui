@@ -185,7 +185,7 @@ func DefaultConfig() Config {
 	return Config{
 		Quality:           "exhigh",
 		Volume:            0.8,
-		PlayMode:          "list",
+		PlayMode:          "loop",
 		Theme:             "system",
 		AccentColor:       "default",
 		DisableHWAccel:    false,
@@ -300,15 +300,19 @@ func LoadConfig() Config {
 	return cfg
 }
 
-// NormalizePlayMode returns "list", "single", or "shuffle" (default "list").
+// NormalizePlayMode returns "loop" (列表循环), "list" (顺序播放), "single" (单曲循环), or "shuffle" (随机播放), defaulting to "loop".
 func NormalizePlayMode(mode string) string {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "loop", "repeat_all":
+		return "loop"
+	case "list", "order", "sequential":
+		return "list"
 	case "single", "repeat_one":
 		return "single"
 	case "shuffle":
 		return "shuffle"
 	default:
-		return "list"
+		return "loop"
 	}
 }
 

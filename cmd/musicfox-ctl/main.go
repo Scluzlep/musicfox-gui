@@ -81,6 +81,17 @@ func main() {
 		must(client.Control(ctx, protocol.ControlRequest{Action: "set_proxy_mode", ProxyMode: mode}))
 	case "clear-queue":
 		must(client.Control(ctx, protocol.ControlRequest{Action: "clear_queue"}))
+	case "mode":
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "用法: musicfox-ctl mode <loop|list|single|shuffle>")
+			os.Exit(1)
+		}
+		mode := strings.ToLower(strings.TrimSpace(os.Args[2]))
+		if mode != "loop" && mode != "list" && mode != "single" && mode != "shuffle" {
+			fmt.Fprintf(os.Stderr, "无效播放模式 %q，可选: loop|list|single|shuffle\n", os.Args[2])
+			os.Exit(1)
+		}
+		must(client.Control(ctx, protocol.ControlRequest{Action: "mode", Mode: mode}))
 	case "recommend":
 		tracks, err := client.RecommendSongs(ctx)
 		must(err)
@@ -170,7 +181,7 @@ func printUsage() {
 用法:
   musicfox-ctl toggle | play | pause | next | prev | like | quit
   musicfox-ctl show | hide | lock | unlock | reset-top | line-mode | triple-click | open-ui
-  musicfox-ctl offset <delta_ms>
+  musicfox-ctl offset <delta_ms> | mode <loop|list|single|shuffle>
   musicfox-ctl theme <system|light|dark> | proxy <direct|system> | clear-queue
   musicfox-ctl status | playlists | recommend | fm | cloud | play-cloud [序号]
   musicfox-ctl search <关键词>`)

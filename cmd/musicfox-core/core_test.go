@@ -683,4 +683,43 @@ func TestCoreFlagsHTTPPostGuardsLogoutLikesAndStreamError(t *testing.T) {
 	if snapErr.StatusNote != "播放失败: broken pipe" {
 		t.Fatalf("StatusNote = %q, want broken pipe error", snapErr.StatusNote)
 	}
+
+	// Mode "loop" is accepted via /api/control; "list" auto-end stops at tail and play restarts at index 0.
+	if err := client.Control(context.Background(), protocol.ControlRequest{Action: "mode", Mode: "loop"}); err != nil {
+		t.Fatalf("set mode loop: %v", err)
+	}
+	stLoop, err := client.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stLoop.PlayMode != "loop" {
+		t.Fatalf("PlayMode = %q, want loop", stLoop.PlayMode)
+	}
+
+	if err := client.Control(context.Background(), protocol.ControlRequest{Action: "mode", Mode: "list"}); err != nil {
+		t.Fatalf("set mode list: %v", err)
+	}
+	two := []protocol.Track{{ID: 201, Name: "First"}, {ID: 202, Name: "Second"}}
+	svc.mu.Lock()
+	svc.qm.Set(two, 1, false, "list")
+	cur2 := two[1]
+	svc.current = &cur2
+	svc.endedAtQueueTail = false
+	svc.mu.Unlock()
+
+	svc.onTrackEnded()
+	svc.mu.RLock()
+	endedTail := svc.endedAtQueueTail
+	svc.mu.RUnlock()
+	if !endedTail {
+		t.Fatalf("expected endedAtQueueTail=true after auto-end at last track in list mode")
+	}
+	svc.playOrResume()
+	svc.mu.RLock()
+	restartedIdx := svc.qm.ActiveIndex(svc.cfg.PlayMode)
+	endedAfterRestart := svc.endedAtQueueTail
+	svc.mu.RUnlock()
+	if restartedIdx != 0 || endedAfterRestart {
+		t.Fatalf("expected playOrResume after tail stop to restart at index 0, got idx=%d endedTail=%v", restartedIdx, endedAfterRestart)
+	}
 }

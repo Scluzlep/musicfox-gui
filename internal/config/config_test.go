@@ -385,12 +385,16 @@ func TestLoadConfigPreservesCorruptAndNormalizesPlayMode(t *testing.T) {
 	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
 
 	for in, want := range map[string]string{
-		"":           "list",
+		"":           "loop",
+		"LOOP":       "loop",
+		"repeat_all": "loop",
 		"LIST":       "list",
+		"order":      "list",
+		"sequential": "list",
 		"single":     "single",
 		"repeat_one": "single",
 		" SHUFFLE ":  "shuffle",
-		"unknown":    "list",
+		"unknown":    "loop",
 	} {
 		if got := NormalizePlayMode(in); got != want {
 			t.Fatalf("NormalizePlayMode(%q) = %q, want %q", in, got, want)
@@ -410,8 +414,8 @@ func TestLoadConfigPreservesCorruptAndNormalizesPlayMode(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := LoadConfig()
-	if got.PlayMode != "list" {
-		t.Fatalf("corrupt fallback PlayMode = %q, want list", got.PlayMode)
+	if got.PlayMode != "loop" {
+		t.Fatalf("corrupt fallback PlayMode = %q, want loop", got.PlayMode)
 	}
 	diskAfter, err := os.ReadFile(cfgPath)
 	if err != nil {

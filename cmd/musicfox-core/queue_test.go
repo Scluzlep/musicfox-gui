@@ -225,3 +225,41 @@ func TestQueueRemoveActiveIndexInShuffleUpdatesOrigAndPersistedOrder(t *testing.
 		t.Fatalf("current=%v origIdx=%d, want d at origIdx 1", cur, q.OrigIndexFor(cur, "shuffle"))
 	}
 }
+
+func TestQueueListStopsAtTailWhileLoopWrapsAndPlayNextDedupsWrapped(t *testing.T) {
+	tracks := makeTracks("a", "b", "c", "d")
+	var q playbackQueue
+
+	// Sequential "list" mode stops on autoEnded at last track, wraps only on manual step.
+	q.Set(tracks, len(tracks)-1, false, "list")
+	if ni, ok := q.Step(1, true, "list"); ok || ni != -1 {
+		t.Fatalf("list autoEnded at last = (%d, %v), want (-1, false)", ni, ok)
+	}
+	if ni, ok := q.Step(-1, true, "list"); !ok || ni != 2 {
+		t.Fatalf("list reverse step = (%d, %v), want (2, true)", ni, ok)
+	}
+	q.Set(tracks, len(tracks)-1, false, "list")
+	if ni, ok := q.Step(1, false, "list"); !ok || ni != 0 {
+		t.Fatalf("list manual step at last = (%d, %v), want (0, true)", ni, ok)
+	}
+
+	// Circular "loop" mode wraps smoothly to index 0 on autoEnded.
+	q.Set(tracks, len(tracks)-1, false, "loop")
+	if ni, ok := q.Step(1, true, "loop"); !ok || ni != 0 {
+		t.Fatalf("loop autoEnded at last = (%d, %v), want (0, true)", ni, ok)
+	}
+
+	// PlayNext on an already-played wrapped track (index < activeIdx) moves it right after current without duplicating.
+	q.Set(tracks, 2, false, "loop") // activeIdx=2 ("c")
+	needPlay, idx := q.PlayNext(tracks[0], "loop")
+	if needPlay || idx != 2 {
+		t.Fatalf("PlayNext(wrapped 'a') = (%v, %d), want (false, 2)", needPlay, idx)
+	}
+	if got := trackNames(q.Active("loop")); got != "bcad" {
+		t.Fatalf("loop queue after moving wrapped 'a' = %q, want bcad", got)
+	}
+	cur, active := q.Current("loop")
+	if cur == nil || cur.Name != "c" || active != 1 {
+		t.Fatalf("active track shifted unexpectedly: cur=%v active=%d", cur, active)
+	}
+}

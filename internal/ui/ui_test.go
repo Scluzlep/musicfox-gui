@@ -121,15 +121,15 @@ func TestQueueDrawerAutoCenterAndShuffleOrigToggle(t *testing.T) {
 	now := time.Now()
 	renderTestFrame(a, &r, now)
 
-	// Upcoming-only list displays strictly tracks after QueueIndex=24 -> 15 tracks starting at top (First=0).
-	if len(a.queueRowClicks) != 15 {
-		t.Fatalf("expected 15 upcoming shuffle rows after index 24, got %d", len(a.queueRowClicks))
+	// Upcoming-only list wraps already-played tracks to the tail in shuffle/loop modes (39 upcoming rows out of 40).
+	if len(a.queueRowClicks) != 39 {
+		t.Fatalf("expected 39 wrapped upcoming shuffle rows after index 24, got %d", len(a.queueRowClicks))
 	}
 	if a.queueList.List.Position.First != 0 {
 		t.Fatalf("expected upcoming queue to reset to top First=0, got %d", a.queueList.List.Position.First)
 	}
 
-	// Single borderless toggle switches to original order view -> next frame renders 24 upcoming tracks after OrigQueueIndex=15.
+	// Single borderless toggle switches to original order view -> next frame renders 39 wrapped upcoming original rows.
 	a.btnQueueOrderMode.Click()
 	now = now.Add(20 * time.Millisecond)
 	renderTestFrame(a, &r, now)
@@ -138,8 +138,16 @@ func TestQueueDrawerAutoCenterAndShuffleOrigToggle(t *testing.T) {
 	}
 	now = now.Add(16 * time.Millisecond)
 	renderTestFrame(a, &r, now)
-	if len(a.queueRowClicks) != 24 {
-		t.Fatalf("expected 24 upcoming original rows after index 15, got %d", len(a.queueRowClicks))
+	if len(a.queueRowClicks) != 39 {
+		t.Fatalf("expected 39 wrapped upcoming original rows after index 15, got %d", len(a.queueRowClicks))
+	}
+
+	// Sequential "list" mode must NOT wrap played tracks, showing strictly the 15 remaining rows after QueueIndex=24.
+	a.snap.PlayMode = "list"
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.queueRowClicks) != 15 {
+		t.Fatalf("expected 15 unwrapped upcoming rows in list mode after index 24, got %d", len(a.queueRowClicks))
 	}
 }
 
@@ -978,13 +986,30 @@ func TestConditionalLyricLockAndFullscreenClock(t *testing.T) {
 }
 
 func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
+	tracks := []protocol.Track{
+		{ID: 10, Name: "Track 0", Artist: "A", DurationMs: 180000},
+		{ID: 11, Name: "Track 1", Artist: "B", DurationMs: 190000},
+		{ID: 12, Name: "Track 2", Artist: "C", DurationMs: 200000},
+		{ID: 13, Name: "Track 3", Artist: "D", DurationMs: 210000},
+	}
 	reqCh := make(chan protocol.ControlRequest, 16)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if req.Method == http.MethodGet && req.URL.Path == "/api/state" {
+			_ = json.NewEncoder(w).Encode(protocol.PlayerSnapshot{
+				PlayMode:       "shuffle",
+				Queue:          tracks,
+				OrigQueue:      tracks,
+				QueueIndex:     1,
+				OrigQueueIndex: 1,
+				Current:        &tracks[1],
+			})
+			return
+		}
 		var cr protocol.ControlRequest
 		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil {
 			reqCh <- cr
 		}
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
@@ -1004,21 +1029,17 @@ func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
 		}
 	}
 
-	// 1. Upcoming row click maps relative index back to true QueueIndex+1+relIdx.
+	// 1. Upcoming row wrapping in shuffle vs non-wrapping in list, and clicking maps to true index.
 	a := newHeadlessTestApp()
 	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
-	tracks := []protocol.Track{
-		{ID: 10, Name: "Track 0", Artist: "A", DurationMs: 180000},
-		{ID: 11, Name: "Track 1", Artist: "B", DurationMs: 190000},
-		{ID: 12, Name: "Track 2", Artist: "C", DurationMs: 200000},
-		{ID: 13, Name: "Track 3", Artist: "D", DurationMs: 210000},
-	}
-	a.snap.PlayMode = "shuffle"
+	a.mu.Lock()
+	a.snap.PlayMode = "list"
 	a.snap.Queue = tracks
 	a.snap.OrigQueue = tracks
 	a.snap.QueueIndex = 1
 	a.snap.OrigQueueIndex = 1
 	a.snap.Current = &tracks[1]
+	a.mu.Unlock()
 	a.queueOpen = true
 	a.queueAnim = 1
 
@@ -1026,7 +1047,28 @@ func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
 	now := time.Now()
 	renderTestFrame(a, &r, now)
 	if len(a.queueRowClicks) != 2 {
-		t.Fatalf("expected 2 upcoming rows after QueueIndex=1, got %d", len(a.queueRowClicks))
+		t.Fatalf("expected 2 non-wrapped rows in list mode at QueueIndex=1, got %d", len(a.queueRowClicks))
+	}
+	a.mu.Lock()
+	a.snap.QueueIndex = 3
+	a.snap.Current = &tracks[3]
+	a.mu.Unlock()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.queueRowClicks) != 0 {
+		t.Fatalf("expected 0 upcoming rows at QueueIndex=3 in list mode, got %d", len(a.queueRowClicks))
+	}
+
+	// Switch to shuffle at QueueIndex=1 -> wraps played track 0 after [2, 3], yielding 3 rows [12, 13, 10].
+	a.mu.Lock()
+	a.snap.PlayMode = "shuffle"
+	a.snap.QueueIndex = 1
+	a.snap.Current = &tracks[1]
+	a.mu.Unlock()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.queueRowClicks) != 3 {
+		t.Fatalf("expected 3 wrapped upcoming rows after QueueIndex=1, got %d", len(a.queueRowClicks))
 	}
 	a.queueRowClicks[0].playBtn.Click()
 	now = now.Add(16 * time.Millisecond)
@@ -1034,6 +1076,15 @@ func TestV201QueueUpcomingSpacebarCoverPinAndAccents(t *testing.T) {
 	crIdx := waitCtrl("play_index")
 	if crIdx.Index != 2 {
 		t.Fatalf("expected clicking first upcoming row to play true index 2, got %d", crIdx.Index)
+	}
+
+	// Clicking the wrapped tail row (relIdx=2 -> Track 0 at true index 0) must send Index=0.
+	a.queueRowClicks[2].playBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	crWrapped := waitCtrl("play_index")
+	if crWrapped.Index != 0 {
+		t.Fatalf("expected clicking wrapped tail row to play true index 0, got %d", crWrapped.Index)
 	}
 
 	// 2. Focused Space toggles playback when no editor focused; ignored while searchEditor is focused.
@@ -1326,7 +1377,9 @@ func TestPlaylistPinyinSearchIncrementalAndFullQueuePlay(t *testing.T) {
 	tracks := []protocol.Track{
 		{ID: 101, Name: "安静", Artist: "蔡健雅", Album: "记念", DurationMs: 269000},
 		{ID: 102, Name: "基诺山", Alias: "黑色香水", Artist: "曹方", Album: "浅彩虹", DurationMs: 245000},
-		{ID: 103, Name: "倒带", Artist: "蔡依林", Album: "笔记", DurationMs: 223000},
+		{ID: 103, Name: "Concession", Artist: "Tizzy Bac", Album: "Tizzy Album", DurationMs: 366000},
+		{ID: 104, Name: "Multiply", Artist: "Tizzy Bac", Album: "Tizzy Album", DurationMs: 352000},
+		{ID: 105, Name: "倒带", Artist: "蔡依林", Album: "笔记", DurationMs: 223000},
 	}
 	indices := buildPlaylistTrackIndices(tracks)
 
@@ -1348,24 +1401,87 @@ func TestPlaylistPinyinSearchIncrementalAndFullQueuePlay(t *testing.T) {
 
 	var r input.Router
 	now := time.Now()
-	a.playlistSearchEditor.SetText("hsxs cf jns")
+	a.playlistSearchEditor.SetText("tizzybac")
 	renderTestFrame(a, &r, now)
-	if len(a.detailRowState) != 1 {
-		t.Fatalf("expected 1 filtered row rendered, got %d", len(a.detailRowState))
+	if len(a.detailRowState) != 2 {
+		t.Fatalf("expected 2 filtered rows for tizzybac, got %d", len(a.detailRowState))
 	}
 
-	// Click the filtered row -> must send FULL 3-track queue with real origIdx=1!
-	a.detailRowState[0].playBtn.Click()
+	// 1. Clicking song title on filtered row 1 -> plays ONLY the 2 filtered search tracks at Index=1!
+	a.detailRowState[1].playBtn.Click()
 	now = now.Add(16 * time.Millisecond)
 	renderTestFrame(a, &r, now)
-
 	select {
 	case cr := <-reqCh:
-		if cr.Action != "play_queue" || len(cr.Queue) != 3 || cr.Index != 1 {
-			t.Fatalf("expected play_queue with full 3-track queue and Index=1, got action=%s len=%d idx=%d", cr.Action, len(cr.Queue), cr.Index)
+		if cr.Action != "play_queue" || len(cr.Queue) != 2 || cr.Index != 1 || cr.Queue[0].ID != 103 || cr.Queue[1].ID != 104 {
+			t.Fatalf("expected filtered 2-track queue [103,104] Index=1, got len=%d idx=%d queue=%+v", len(cr.Queue), cr.Index, cr.Queue)
 		}
 	case <-time.After(time.Second):
-		t.Fatalf("timed out waiting for play_queue request")
+		t.Fatalf("timed out waiting for filtered playBtn play_queue request")
+	}
+
+	// 2. Single-clicking row background does NOT play, whereas double-clicking rowBtn plays the filtered list at Index=0.
+	a.detailRowState[0].rowBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case unexpected := <-reqCh:
+		t.Fatalf("single click on rowBtn should not trigger playback, got %+v", unexpected)
+	default:
+	}
+
+	a.detailRowState[0].rowBtn.Click()
+	a.detailRowState[0].rowBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case cr := <-reqCh:
+		if cr.Action != "play_queue" || len(cr.Queue) != 2 || cr.Index != 0 || cr.Queue[0].ID != 103 {
+			t.Fatalf("expected double-click filtered 2-track queue Index=0, got len=%d idx=%d", len(cr.Queue), cr.Index)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for row double-click play_queue request")
+	}
+
+	// 3. Clicking header "播放" button while filtered STILL plays all 5 playlist tracks (random start Index=-1).
+	a.btnDetailPlayAll.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case cr := <-reqCh:
+		if cr.Action != "play_queue" || len(cr.Queue) != 5 || cr.Index != -1 {
+			t.Fatalf("expected header Play to enqueue all 5 tracks with Index=-1, got len=%d idx=%d", len(cr.Queue), cr.Index)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for header PlayAll request")
+	}
+}
+
+func TestPlayModeCycleAndDistinctIcons(t *testing.T) {
+	steps := []struct{ in, want string }{
+		{"loop", "single"},
+		{"single", "shuffle"},
+		{"shuffle", "list"},
+		{"list", "loop"},
+		{"unknown", "loop"},
+	}
+	for _, tc := range steps {
+		if got := nextMode(tc.in); got != tc.want {
+			t.Fatalf("nextMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	a := newHeadlessTestApp()
+	seen := make(map[*widget.Icon]string)
+	for _, m := range []string{"loop", "list", "single", "shuffle"} {
+		ic := a.modeIcon(m)
+		if ic == nil {
+			t.Fatalf("modeIcon(%q) returned nil", m)
+		}
+		if prev, dup := seen[ic]; dup {
+			t.Fatalf("modeIcon(%q) reuses same icon as %q", m, prev)
+		}
+		seen[ic] = m
 	}
 }
 
@@ -1989,4 +2105,74 @@ func TestPendingSourceRouteSearchSeqDynamicBgAndLifecycle(t *testing.T) {
 		t.Fatalf("expected doLogout to reset subAlbums and subArtists")
 	}
 	a.mu.Unlock()
+}
+
+func TestTextTabButtonIntrinsicWidthWhenActive(t *testing.T) {
+	a := newHeadlessTestApp()
+	pal := darkPalette()
+	var clkInactive, clkActive widget.Clickable
+
+	measureTab := func(clk *widget.Clickable, active bool) layout.Dimensions {
+		var ops op.Ops
+		var r input.Router
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Constraints{Min: image.Pt(0, 0), Max: image.Pt(1000, 60)},
+		}
+		return a.textTabButton(gtx, pal, clk, "全部歌单", active, nil)
+	}
+
+	inactiveDims := measureTab(&clkInactive, false)
+	activeDims := measureTab(&clkActive, true)
+	if activeDims.Size.X >= 200 || activeDims.Size.X <= 0 {
+		t.Fatalf("active textTabButton expanded abnormally: got width=%d (inactive=%d)", activeDims.Size.X, inactiveDims.Size.X)
+	}
+	diff := activeDims.Size.X - inactiveDims.Size.X
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 8 {
+		t.Fatalf("active vs inactive textTabButton width mismatch: active=%d inactive=%d", activeDims.Size.X, inactiveDims.Size.X)
+	}
+
+	// Render Library view selecting each tab 0..4 and confirm layoutWrappedRow fits all 5 tabs on a single row height.
+	a.snap.User = &protocol.UserProfile{UserID: 7, Nickname: "Tester"}
+	a.playlists = []protocol.Playlist{{ID: 1, Name: "我喜欢的音乐", Creator: "Tester"}}
+	a.subAlbumsLoaded = true
+	a.subArtistsLoaded = true
+	a.navHistory = []navEntry{{kind: routeLibrary}}
+	a.navIdx = 0
+
+	var r input.Router
+	now := time.Now()
+	rowHeights := make([]int, 5)
+	for tabIdx := 0; tabIdx < 5; tabIdx++ {
+		a.libFilter = tabIdx
+		now = now.Add(16 * time.Millisecond)
+		var ops op.Ops
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         now,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Constraints{Min: image.Pt(0, 0), Max: image.Pt(1000, 60)},
+		}
+		titles := [5]string{"全部歌单", "创建的歌单", "收藏的歌单", "收藏的专辑", "关注的歌手"}
+		rowDims := a.layoutWrappedRow(gtx, unit.Dp(4), unit.Dp(4), len(titles), func(gtx layout.Context, i int) layout.Dimensions {
+			return a.textTabButton(gtx, pal, &a.libFilterClicks[i], titles[i], a.libFilter == i, nil)
+		})
+		rowHeights[tabIdx] = rowDims.Size.Y
+		if rowDims.Size.Y > 45 {
+			t.Fatalf("expected all 5 filter tabs to stay on one single row when tab %d selected, got row height=%d", tabIdx, rowDims.Size.Y)
+		}
+		renderTestFrameSize(a, &r, now, 1080, 740)
+	}
+	for i := 1; i < len(rowHeights); i++ {
+		if rowHeights[i] != rowHeights[0] {
+			t.Fatalf("expected constant single-row height across active tabs, got heights=%v", rowHeights)
+		}
+	}
 }

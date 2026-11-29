@@ -168,7 +168,7 @@ func (q *playbackQueue) OrigIndexFor(cur *protocol.Track, mode string) int {
 	return findTrackIndex(q.orig, cur.ID)
 }
 
-// SwitchMode updates queue pointers when switching between list, single, and shuffle.
+// SwitchMode updates queue pointers when switching between loop, list, single, and shuffle.
 func (q *playbackQueue) SwitchMode(oldMode, newMode string) {
 	if oldMode == newMode {
 		return
@@ -216,6 +216,10 @@ func (q *playbackQueue) SwitchMode(oldMode, newMode string) {
 }
 
 // Step advances or rewinds along the active sequence cleanly.
+// On natural track completion (autoEnded):
+//   - "single" stays on activeIdx;
+//   - "list" (顺序播放) stops at queue boundaries and returns (-1, false);
+//   - "loop" (列表循环) and "shuffle" (随机播放) wrap around cleanly.
 func (q *playbackQueue) Step(delta int, autoEnded bool, mode string) (int, bool) {
 	act := q.Active(mode)
 	n := len(act)
@@ -229,6 +233,17 @@ func (q *playbackQueue) Step(delta int, autoEnded bool, mode string) (int, bool)
 		return q.activeIdx, true
 	}
 	cur := q.activeIdx
+	if autoEnded && mode == "list" {
+		if cur < 0 || cur >= n {
+			return -1, false
+		}
+		next := cur + delta
+		if next < 0 || next >= n {
+			return -1, false
+		}
+		q.activeIdx = next
+		return next, true
+	}
 	if cur < 0 || cur >= n {
 		cur = 0
 		if delta > 0 {
@@ -264,9 +279,23 @@ func (q *playbackQueue) PlayNext(tr protocol.Track, mode string) (needPlay bool,
 	}
 
 	nextAct := make([]protocol.Track, 0, len(act)+1)
+	newCur := -1
 	if cur >= 0 {
-		nextAct = append(nextAct, act[:cur+1]...)
+		if act[cur].ID == tr.ID {
+			nextAct = append(nextAct, act[:cur+1]...)
+			newCur = cur
+		} else {
+			for i := 0; i < cur; i++ {
+				if act[i].ID == tr.ID {
+					continue
+				}
+				nextAct = append(nextAct, act[i])
+			}
+			newCur = len(nextAct)
+			nextAct = append(nextAct, act[cur])
+		}
 	}
+	insertAt := len(nextAct)
 	nextAct = append(nextAct, tr)
 	for i := cur + 1; i < len(act); i++ {
 		if act[i].ID == tr.ID {
@@ -275,6 +304,9 @@ func (q *playbackQueue) PlayNext(tr protocol.Track, mode string) (needPlay bool,
 		nextAct = append(nextAct, act[i])
 	}
 
+	if newCur >= 0 {
+		q.activeIdx = newCur
+	}
 	if mode == "shuffle" {
 		q.shuffled = nextAct
 		if findTrackIndex(q.orig, tr.ID) < 0 {
@@ -284,7 +316,7 @@ func (q *playbackQueue) PlayNext(tr protocol.Track, mode string) (needPlay bool,
 		q.orig = nextAct
 		q.shuffled = nil
 	}
-	return false, cur + 1
+	return false, insertAt
 }
 
 // ResolveOrigIndex returns the active queue index corresponding to origIdx in the original list.
