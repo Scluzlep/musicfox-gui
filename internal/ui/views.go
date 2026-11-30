@@ -3351,7 +3351,7 @@ func (a *App) layoutTrackTableWithContext(gtx layout.Context, v frameView, track
 									return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										gtx.Constraints.Min.X = 0
 										gtx.Constraints.Min.Y = 0
-										lbl := material.Label(a.th, unit.Sp(13), fmt.Sprintf("%d", origIdx+1))
+										lbl := material.Label(a.th, unit.Sp(13), formatTrackIndex(origIdx+1))
 										lbl.Color = v.pal.Muted
 										lbl.Alignment = text.Middle
 										lbl.MaxLines = 1
@@ -3444,7 +3444,7 @@ func (a *App) layoutTrackTableWithContext(gtx layout.Context, v frameView, track
 										ic = a.icons.Favorite
 										col = v.pal.Heart
 									}
-									return a.iconButton(gtx, v.pal, &rw.heartBtn, ic, unit.Dp(18), col, false, func() {})
+									return a.iconButton(gtx, v.pal, &rw.heartBtn, ic, unit.Dp(18), col, false, nil)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									if len(v.playlists) == 0 && !inPlaylist {
@@ -3454,7 +3454,7 @@ func (a *App) layoutTrackTableWithContext(gtx layout.Context, v frameView, track
 									if inPlaylist {
 										ic = a.icons.Clear
 									}
-									return a.iconButton(gtx, v.pal, &rw.extraBtn, ic, unit.Dp(18), v.pal.Muted, false, func() {})
+									return a.iconButton(gtx, v.pal, &rw.extraBtn, ic, unit.Dp(18), v.pal.Muted, false, nil)
 								}),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									gtx.Constraints.Min.X = durW
@@ -3526,8 +3526,9 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 											tStack := op.Offset(image.Pt(0, offY)).Push(gtx.Ops)
 											icGtx := gtx
 											icGtx.Constraints = layout.Exact(sz)
+											qh := quantizeHover16(hover)
 											layout.Center.Layout(icGtx, func(gtx layout.Context) layout.Dimensions {
-												return drawIcon(gtx, a.icons.ExpandLess, unit.Dp(20), color.NRGBA{R: 255, G: 255, B: 255, A: uint8(math.Round(255 * float64(hover)))})
+												return drawIcon(gtx, a.icons.ExpandLess, unit.Dp(20), color.NRGBA{R: 255, G: 255, B: 255, A: uint8(math.Round(255 * float64(qh)))})
 											})
 											tStack.Pop()
 											cStack.Pop()
@@ -3645,7 +3646,9 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 							}),
 							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 								return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									children := []layout.FlexChild{
+									var childrenBuf [12]layout.FlexChild
+									children := childrenBuf[:0]
+									children = append(children,
 										layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
 										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 											return a.iconComponentButton(gtx, &a.btnMiniNext, a.icons.Next, unit.Dp(24), v.pal.Text, v.pal.Accent, v.pal.Accent, v.pal.CardHover, false, false, func() {
@@ -3653,7 +3656,7 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 											})
 										}),
 										layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-									}
+									)
 									if snap.LyricEnabled {
 										children = append(children,
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -4024,7 +4027,7 @@ func (a *App) layoutVolumeSlider(gtx layout.Context, v frameView, dpWidth int, i
 			if showPct && !dragging && !a.miniVolHovered && now.Before(a.miniVolHoverUntil) {
 				gtx.Execute(op.InvalidateCmd{At: a.miniVolHoverUntil})
 			}
-			lbl := material.Label(a.th, unit.Sp(11), fmt.Sprintf("%d%%", pct))
+			lbl := material.Label(a.th, unit.Sp(11), formatPercent(pct))
 			if showPct {
 				lbl.Color = iconCol
 			} else {
@@ -4203,8 +4206,9 @@ func (a *App) squareCard(gtx layout.Context, pal ThemePalette, clk, delClk *widg
 							fillRoundRect(gtx.Ops, btnSz, btnPx/2, btnBg)
 							icGtx := gtx
 							icGtx.Constraints = layout.Exact(btnSz)
+							qh := quantizeHover16(hover)
 							layout.Center.Layout(icGtx, func(gtx layout.Context) layout.Dimensions {
-								return drawIcon(gtx, a.icons.Play, unit.Dp(20), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, hover))
+								return drawIcon(gtx, a.icons.Play, unit.Dp(20), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, qh))
 							})
 							tStack.Pop()
 						}
@@ -4467,10 +4471,11 @@ func (a *App) iconComponentButton(gtx layout.Context, clk *widget.Clickable, ic 
 			if hover > 0.01 && hoverBg.A > 0 {
 				fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(7)), scaleColorAlpha(hoverBg, hover))
 			}
-			col := lerpNRGBA(idleCol, hoverCol, hover)
+			qh := quantizeHover16(hover)
+			col := lerpNRGBA(idleCol, hoverCol, qh)
 			if active {
 				bright := lerpNRGBA(activeCol, color.NRGBA{R: 255, G: 255, B: 255, A: activeCol.A}, 0.18)
-				col = lerpNRGBA(activeCol, bright, hover)
+				col = lerpNRGBA(activeCol, bright, qh)
 			}
 			layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 				return drawIcon(gtx, ic, dp, col)
@@ -4688,49 +4693,94 @@ func (a *App) sectionTitle(gtx layout.Context, pal ThemePalette, title string, a
 	)
 }
 
+func quantizeHover16(h float32) float32 {
+	if h <= 0.005 {
+		return 0
+	}
+	if h >= 0.995 {
+		return 1
+	}
+	return float32(math.Round(float64(h)*16)) / 16
+}
+
+type wrappedRowItem struct {
+	x    int
+	row  int
+	call op.CallOp
+	dims layout.Dimensions
+}
+
 func (a *App) layoutWrappedRow(gtx layout.Context, gapX, gapY unit.Dp, count int, item func(gtx layout.Context, i int) layout.Dimensions) layout.Dimensions {
+	if count <= 0 {
+		return layout.Dimensions{Size: gtx.Constraints.Min}
+	}
 	maxW := gtx.Constraints.Max.X
 	gx := gtx.Dp(gapX)
+	gy := gtx.Dp(gapY)
 
-	var children []layout.FlexChild
-	var curRow []layout.FlexChild
+	var itemsBuf [32]wrappedRowItem
+	items := itemsBuf[:0]
+	var rowHeightsBuf [16]int
+	rowHeights := rowHeightsBuf[:0]
+
 	rowW := 0
+	rowH := 0
+	rowCount := 0
+	maxRowW := 0
 	for i := 0; i < count; i++ {
-		idx := i
 		c := gtx
 		c.Constraints.Min = image.Point{}
 		macro := op.Record(c.Ops)
-		dims := item(c, idx)
+		dims := item(c, i)
 		call := macro.Stop()
-		if len(curRow) > 0 && rowW+gx+dims.Size.X > maxW {
-			r := curRow
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: gapY}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, r...)
-				})
-			}))
-			curRow = nil
+		if rowCount > 0 && rowW+gx+dims.Size.X > maxW {
+			rowHeights = append(rowHeights, rowH)
+			if rowW > maxRowW {
+				maxRowW = rowW
+			}
 			rowW = 0
+			rowH = 0
+			rowCount = 0
 		}
-		if len(curRow) > 0 {
-			curRow = append(curRow, layout.Rigid(layout.Spacer{Width: gapX}.Layout))
+		if rowCount > 0 {
 			rowW += gx
 		}
-		capturedCall := call
-		capturedDims := dims
-		curRow = append(curRow, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			capturedCall.Add(gtx.Ops)
-			return capturedDims
-		}))
+		rowIdx := len(rowHeights)
+		items = append(items, wrappedRowItem{
+			x:    rowW,
+			row:  rowIdx,
+			call: call,
+			dims: dims,
+		})
 		rowW += dims.Size.X
+		if dims.Size.Y > rowH {
+			rowH = dims.Size.Y
+		}
+		if rowW > maxRowW {
+			maxRowW = rowW
+		}
+		rowCount++
 	}
-	if len(curRow) > 0 {
-		r := curRow
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, r...)
-		}))
+	rowHeights = append(rowHeights, rowH)
+
+	var rowYBuf [16]int
+	rowY := rowYBuf[:0]
+	y := 0
+	for r, h := range rowHeights {
+		if r > 0 {
+			y += gy
+		}
+		rowY = append(rowY, y)
+		y += h
 	}
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+
+	for _, it := range items {
+		pt := image.Pt(it.x, rowY[it.row]+(rowHeights[it.row]-it.dims.Size.Y)/2)
+		t := op.Offset(pt).Push(gtx.Ops)
+		it.call.Add(gtx.Ops)
+		t.Pop()
+	}
+	return layout.Dimensions{Size: gtx.Constraints.Constrain(image.Pt(maxRowW, y))}
 }
 
 func gridColumnCount(gtx layout.Context) int {

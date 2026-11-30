@@ -14,7 +14,7 @@ import (
 )
 
 func main() {
-	debug.SetGCPercent(100)
+	debug.SetGCPercent(600)
 	debug.SetMemoryLimit(384 << 20) // 384 MiB safety ceiling without GC mark-assist thrashing
 
 	win32.EnableDPIAwareness()

@@ -16,23 +16,33 @@ import (
 	"golang.org/x/exp/shiny/iconvg"
 )
 
+const iconCacheSlots = 32
+
+type iconCacheEntry struct {
+	op    paint.ImageOp
+	size  int
+	color color.NRGBA
+}
+
 type Icon struct {
 	src []byte
 	// Cached values.
-	op       paint.ImageOp
-	imgSize  int
-	imgColor color.NRGBA
+	meta    iconvg.Metadata
+	hasMeta bool
+	rast    iconvg.Rasterizer
+	entries [iconCacheSlots]iconCacheEntry
+	count   int
 }
 
 const defaultIconSize = unit.Dp(24)
 
 // NewIcon returns a new Icon from IconVG data.
 func NewIcon(data []byte) (*Icon, error) {
-	_, err := iconvg.DecodeMetadata(data)
+	m, err := iconvg.DecodeMetadata(data)
 	if err != nil {
 		return nil, err
 	}
-	return &Icon{src: data}, nil
+	return &Icon{src: data, meta: m, hasMeta: true}, nil
 }
 
 // Layout displays the icon with its size set to the X minimum constraint.
@@ -53,20 +63,48 @@ func (ic *Icon) Layout(gtx layout.Context, color color.NRGBA) layout.Dimensions 
 }
 
 func (ic *Icon) image(sz int, color color.NRGBA) paint.ImageOp {
-	if sz == ic.imgSize && color == ic.imgColor {
-		return ic.op
+	if sz <= 0 {
+		return paint.ImageOp{}
 	}
-	m, _ := iconvg.DecodeMetadata(ic.src)
+	for i := 0; i < ic.count; i++ {
+		if ic.entries[i].size == sz && ic.entries[i].color == color {
+			op := ic.entries[i].op
+			if i > 0 {
+				hit := ic.entries[i]
+				copy(ic.entries[1:i+1], ic.entries[0:i])
+				ic.entries[0] = hit
+			}
+			return op
+		}
+	}
+	if !ic.hasMeta {
+		m, _ := iconvg.DecodeMetadata(ic.src)
+		ic.meta = m
+		ic.hasMeta = true
+	}
+	m := ic.meta
 	dx, dy := m.ViewBox.AspectRatio()
 	img := image.NewRGBA(image.Rectangle{Max: image.Point{X: sz, Y: int(float32(sz) * dy / dx)}})
-	var ico iconvg.Rasterizer
-	ico.SetDstImage(img, img.Bounds(), draw.Src)
+	ic.rast.SetDstImage(img, img.Bounds(), draw.Src)
 	m.Palette[0] = f32color.NRGBAToLinearRGBA(color)
-	iconvg.Decode(&ico, ic.src, &iconvg.DecodeOptions{
+	iconvg.Decode(&ic.rast, ic.src, &iconvg.DecodeOptions{
 		Palette: &m.Palette,
 	})
-	ic.op = paint.NewImageOp(img)
-	ic.imgSize = sz
-	ic.imgColor = color
-	return ic.op
+	op := paint.NewImageOp(img)
+	limit := ic.count
+	if limit >= iconCacheSlots {
+		limit = iconCacheSlots - 1
+	}
+	if limit > 0 {
+		copy(ic.entries[1:limit+1], ic.entries[0:limit])
+	}
+	ic.entries[0] = iconCacheEntry{
+		op:    op,
+		size:  sz,
+		color: color,
+	}
+	if ic.count < iconCacheSlots {
+		ic.count++
+	}
+	return op
 }

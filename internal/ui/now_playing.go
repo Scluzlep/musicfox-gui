@@ -1,7 +1,6 @@
 package ui
 
 import (
-	"fmt"
 	"image"
 	"image/color"
 	"math"
@@ -320,7 +319,8 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.N
 				if chromeA <= 0.02 {
 					return layout.Dimensions{Size: image.Pt(gtx.Dp(unit.Dp(32)), gtx.Dp(unit.Dp(32)))}
 				}
-				var controls []layout.FlexChild
+				var controlsBuf [12]layout.FlexChild
+				controls := controlsBuf[:0]
 				if isFullscreen {
 					controls = append(controls,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1002,7 +1002,7 @@ func (a *App) layoutVerticalVolumePopover(gtx layout.Context, anim float32) {
 				gtx.Constraints.Min.X = innerW
 				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					gtx.Constraints.Min.X = 0
-					lbl := material.Label(a.th, unit.Sp(11), fmt.Sprintf("%d%%", pct))
+					lbl := material.Label(a.th, unit.Sp(11), formatPercent(pct))
 					lbl.Font.Typeface = a.uiTypeface
 					lbl.Font.Weight = font.SemiBold
 					lbl.Alignment = text.Middle
@@ -1476,7 +1476,16 @@ func splitEdgeSpaces(s string) (lead int, core string, trail int) {
 	return lead, s[i:j], trail
 }
 
+type yrcRecordedWord struct {
+	xOff int
+	call op.CallOp
+	dims layout.Dimensions
+}
+
 func (a *App) layoutWrappedYRCWords(gtx layout.Context, words []protocol.LyricWord, posMs int64, size unit.Sp, alpha float32) layout.Dimensions {
+	if len(words) == 0 {
+		return layout.Dimensions{Size: gtx.Constraints.Min}
+	}
 	unitPx := maxInt(1, gtx.Dp(unit.Dp(float32(size)*0.54)))
 	maxUnits := (gtx.Constraints.Max.X - gtx.Dp(unit.Dp(24))) / unitPx
 	if maxUnits < 14 {
@@ -1488,77 +1497,105 @@ func (a *App) layoutWrappedYRCWords(gtx layout.Context, words []protocol.LyricWo
 		spacePx = 3
 	}
 
-	var rows [][]protocol.LyricWord
-	var curRow []protocol.LyricWord
+	var rowSpansBuf [32][2]int
+	rowSpans := rowSpansBuf[:0]
+	rowStart := 0
 	curUnits := 0
-
-	for _, w := range words {
+	for i, w := range words {
 		u := visualRuneUnits(w.Text)
-		if len(curRow) > 0 && curUnits+u > maxUnits {
-			rows = append(rows, curRow)
-			curRow = nil
+		if i > rowStart && curUnits+u > maxUnits {
+			rowSpans = append(rowSpans, [2]int{rowStart, i})
+			rowStart = i
 			curUnits = 0
 		}
-		curRow = append(curRow, w)
 		curUnits += u
 	}
-	if len(curRow) > 0 {
-		rows = append(rows, curRow)
+	if rowStart < len(words) {
+		rowSpans = append(rowSpans, [2]int{rowStart, len(words)})
 	}
 
-	children := make([]layout.FlexChild, 0, len(rows))
-	for _, row := range rows {
-		r := row
-		children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			wordChildren := make([]layout.FlexChild, 0, len(r)*2)
-			for _, w := range r {
-				word := w
-				lead, core, trail := splitEdgeSpaces(word.Text)
-				if lead > 0 {
-					wPx := lead * spacePx
-					wordChildren = append(wordChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Dimensions{Size: image.Pt(wPx, 0)}
-					}))
-				}
-				if core != "" {
-					wordChildren = append(wordChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						// Pure white progressive highlight (semi-transparent white -> solid white; never blue).
-						var lit float32
-						if posMs >= word.EndMs && word.EndMs > word.StartMs {
-							lit = 1.0
-						} else if posMs >= word.StartMs {
-							if word.EndMs > word.StartMs {
-								lit = float32(posMs-word.StartMs) / float32(word.EndMs-word.StartMs)
-								if lit < 0.25 {
-									lit = 0.25
-								} else if lit > 1 {
-									lit = 1
-								}
-							} else {
-								lit = 1.0
-							}
+	var rowItemsBuf [64]yrcRecordedWord
+	totalY := 0
+	maxRowW := 0
+	for _, span := range rowSpans {
+		rowItems := rowItemsBuf[:0]
+		curX := 0
+		maxCross := 0
+		maxAscent := 0
+		remaining := gtx.Constraints.Max.X
+
+		for idx := span[0]; idx < span[1]; idx++ {
+			word := words[idx]
+			lead, core, trail := splitEdgeSpaces(word.Text)
+			if lead > 0 {
+				wPx := lead * spacePx
+				curX += wPx
+				remaining = maxInt(0, remaining-wPx)
+			}
+			if core != "" {
+				// Pure white progressive highlight (semi-transparent white -> solid white; never blue).
+				var lit float32
+				if posMs >= word.EndMs && word.EndMs > word.StartMs {
+					lit = 1.0
+				} else if posMs >= word.StartMs {
+					if word.EndMs > word.StartMs {
+						lit = float32(posMs-word.StartMs) / float32(word.EndMs-word.StartMs)
+						if lit < 0.25 {
+							lit = 0.25
+						} else if lit > 1 {
+							lit = 1
 						}
-						wordA := uint8(112 + math.Round(143*float64(lit)))
-						c := color.NRGBA{R: 255, G: 255, B: 255, A: wordA}
-						lbl := material.Label(a.th, size, core)
-						lbl.Font.Typeface = a.lyricTypeface
-						lbl.Font.Weight = font.Bold
-						lbl.Color = scaleColorAlpha(c, alpha)
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
-					}))
+					} else {
+						lit = 1.0
+					}
 				}
-				if trail > 0 {
-					wPx := trail * spacePx
-					wordChildren = append(wordChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Dimensions{Size: image.Pt(wPx, 0)}
-					}))
+				wordA := uint8(112 + math.Round(143*float64(lit)))
+				c := color.NRGBA{R: 255, G: 255, B: 255, A: wordA}
+
+				cgtx := gtx
+				cgtx.Constraints = layout.Constraints{Max: image.Pt(remaining, gtx.Constraints.Max.Y)}
+				macro := op.Record(cgtx.Ops)
+				lbl := material.Label(a.th, size, core)
+				lbl.Font.Typeface = a.lyricTypeface
+				lbl.Font.Weight = font.Bold
+				lbl.Color = scaleColorAlpha(c, alpha)
+				lbl.MaxLines = 1
+				dims := lbl.Layout(cgtx)
+				call := macro.Stop()
+
+				rowItems = append(rowItems, yrcRecordedWord{
+					xOff: curX,
+					call: call,
+					dims: dims,
+				})
+				curX += dims.Size.X
+				remaining = maxInt(0, remaining-dims.Size.X)
+				if dims.Size.Y > maxCross {
+					maxCross = dims.Size.Y
+				}
+				if asc := dims.Size.Y - dims.Baseline; asc > maxAscent {
+					maxAscent = asc
 				}
 			}
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx, wordChildren...)
-		}))
+			if trail > 0 {
+				wPx := trail * spacePx
+				curX += wPx
+				remaining = maxInt(0, remaining-wPx)
+			}
+		}
+
+		for _, it := range rowItems {
+			yOff := totalY + (maxAscent - (it.dims.Size.Y - it.dims.Baseline))
+			t := op.Offset(image.Pt(it.xOff, yOff)).Push(gtx.Ops)
+			it.call.Add(gtx.Ops)
+			t.Pop()
+		}
+		if curX > maxRowW {
+			maxRowW = curX
+		}
+		totalY += maxCross
 	}
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+	return layout.Dimensions{Size: gtx.Constraints.Constrain(image.Pt(maxRowW, totalY))}
 }
 
 func visualRuneUnits(s string) int {

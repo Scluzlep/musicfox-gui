@@ -186,12 +186,27 @@ func Reset(o *Ops) {
 	o.version++
 }
 
+func growBytesZero(b []byte, n int) ([]byte, []byte) {
+	old := len(b)
+	need := old + n
+	if need <= cap(b) {
+		b = b[:need]
+		tail := b[old:need]
+		clear(tail)
+		return b, tail
+	}
+	grown := make([]byte, need, max(need, cap(b)*2))
+	copy(grown, b)
+	return grown, grown[old:need]
+}
+
 func Write(o *Ops, n int) []byte {
 	if o.multipOp {
 		panic("cannot mix multi ops with single ones")
 	}
-	o.data = append(o.data, make([]byte, n)...)
-	return o.data[len(o.data)-n:]
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
+	return tail
 }
 
 func BeginMulti(o *Ops) {
@@ -212,8 +227,9 @@ func WriteMulti(o *Ops, n int) []byte {
 	if !o.multipOp {
 		panic("cannot use multi ops in single ops")
 	}
-	o.data = append(o.data, make([]byte, n)...)
-	return o.data[len(o.data)-n:]
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
+	return tail
 }
 
 func PushMacro(o *Ops) StackID {
@@ -257,35 +273,40 @@ func PopOp(o *Ops, kind StackKind, sid StackID, macroID uint32) {
 }
 
 func Write1(o *Ops, n int, ref1 any) []byte {
-	o.data = append(o.data, make([]byte, n)...)
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
 	o.refs = append(o.refs, ref1)
-	return o.data[len(o.data)-n:]
+	return tail
 }
 
 func Write1String(o *Ops, n int, ref1 string) []byte {
-	o.data = append(o.data, make([]byte, n)...)
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
 	o.stringRefs = append(o.stringRefs, ref1)
 	o.refs = append(o.refs, &o.stringRefs[len(o.stringRefs)-1])
-	return o.data[len(o.data)-n:]
+	return tail
 }
 
 func Write2(o *Ops, n int, ref1, ref2 any) []byte {
-	o.data = append(o.data, make([]byte, n)...)
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
 	o.refs = append(o.refs, ref1, ref2)
-	return o.data[len(o.data)-n:]
+	return tail
 }
 
 func Write2String(o *Ops, n int, ref1 any, ref2 string) []byte {
-	o.data = append(o.data, make([]byte, n)...)
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
 	o.stringRefs = append(o.stringRefs, ref2)
 	o.refs = append(o.refs, ref1, &o.stringRefs[len(o.stringRefs)-1])
-	return o.data[len(o.data)-n:]
+	return tail
 }
 
 func Write3(o *Ops, n int, ref1, ref2, ref3 any) []byte {
-	o.data = append(o.data, make([]byte, n)...)
+	var tail []byte
+	o.data, tail = growBytesZero(o.data, n)
 	o.refs = append(o.refs, ref1, ref2, ref3)
-	return o.data[len(o.data)-n:]
+	return tail
 }
 
 func PCFor(o *Ops) PC {

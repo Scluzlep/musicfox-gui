@@ -619,7 +619,11 @@ type App struct {
 	// Typography & accent state
 	uiTypeface          font.Typeface
 	lyricTypeface       font.Typeface
-	lastFontSpec        string
+	lastFontInit        bool
+	lastUIFam           string
+	lastUIWeight        int
+	lastNPFam           string
+	lastNPWeight        int
 	sysAccent           color.NRGBA
 	sysAccentOK         bool
 	albumAccent         color.NRGBA
@@ -739,7 +743,11 @@ func Run(client *protocol.Client) {
 			th:                 th,
 			uiTypeface:         uiTF,
 			lyricTypeface:      lyricTF,
-			lastFontSpec:       fontSpecKey(cfg.UIFontFamily, cfg.UIFontWeight, cfg.NPLyricFontFamily, cfg.NPLyricFontWeight),
+			lastFontInit:       true,
+			lastUIFam:          strings.TrimSpace(cfg.UIFontFamily),
+			lastUIWeight:       config.NormalizeUIFontWeight(cfg.UIFontWeight),
+			lastNPFam:          strings.TrimSpace(cfg.NPLyricFontFamily),
+			lastNPWeight:       config.NormalizeNPLyricFontWeight(cfg.NPLyricFontWeight),
 			sysAccent:          color.NRGBA{R: sysR, G: sysG, B: sysB, A: 255},
 			sysAccentOK:        sysOK,
 			icons:              NewIcons(),
@@ -1235,9 +1243,17 @@ func (a *App) snapshotView() frameView {
 		}
 		a.themeMixReady = true
 	}
-	lightPal := paletteForThemeWithAccent("light", a.snap.AccentColor, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
-	darkPal := paletteForThemeWithAccent("dark", a.snap.AccentColor, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
-	pal := lerpPalette(lightPal, darkPal, a.themeMix)
+	var pal ThemePalette
+	switch {
+	case a.themeMix <= 0.001:
+		pal = paletteForThemeWithAccentAndSysDark("light", a.snap.AccentColor, false, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+	case a.themeMix >= 0.999:
+		pal = paletteForThemeWithAccentAndSysDark("dark", a.snap.AccentColor, true, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+	default:
+		lightPal := paletteForThemeWithAccentAndSysDark("light", a.snap.AccentColor, false, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+		darkPal := paletteForThemeWithAccentAndSysDark("dark", a.snap.AccentColor, true, a.sysAccent, a.sysAccentOK, a.albumAccentCur, a.albumAccentOK)
+		pal = lerpPalette(lightPal, darkPal, a.themeMix)
+	}
 	return frameView{
 		pal:                     pal,
 		snap:                    a.snap,
@@ -1312,7 +1328,7 @@ func (a *App) snapshotView() frameView {
 		fontPickerTarget:        a.fontPickerTarget,
 		systemFonts:             a.systemFonts,
 		filteredFonts:           a.filteredFonts,
-		audioDevices:            append([]protocol.AudioDevice(nil), a.audioDevices...),
+		audioDevices:            a.audioDevices,
 		audioDeviceDropdownOpen: a.audioDeviceDropdownOpen,
 		audioStatusLoading:      a.audioStatusLoading,
 		winMode:                 a.winMode,
@@ -1393,7 +1409,9 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 	qrOpen := a.qrVisible
 	a.mu.Unlock()
 
-	filters := []event.Filter{
+	var filterBuf [16]event.Filter
+	filters := filterBuf[:0]
+	filters = append(filters,
 		key.Filter{Name: key.NameEscape},
 		key.Filter{Name: key.NameF1},
 		key.Filter{Name: key.NameF2},
@@ -1405,7 +1423,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		key.Filter{Name: key.NameF8},
 		key.Filter{Name: key.NameF11},
 		key.Filter{Name: key.NameF12},
-	}
+	)
 	if !a.isAnyEditorFocused(gtx) && !a.fontPickerVisible && !a.createPlVisible {
 		filters = append(filters, key.Filter{Name: key.NameSpace})
 	}
@@ -1656,10 +1674,6 @@ func gioNameToVK(name key.Name) (uint32, string) {
 	return 0, ""
 }
 
-func fontSpecKey(uiFam string, uiW int, npFam string, npW int) string {
-	return fmt.Sprintf("%s|%d|%s|%d", strings.TrimSpace(uiFam), config.NormalizeUIFontWeight(uiW), strings.TrimSpace(npFam), config.NormalizeNPLyricFontWeight(npW))
-}
-
 func (a *App) renderFrame(gtx layout.Context) {
 	a.mu.Lock()
 	pendingNav := a.pendingNav
@@ -1688,10 +1702,17 @@ func (a *App) renderFrame(gtx layout.Context) {
 	if pendingUIFont != nil {
 		uiFam = *pendingUIFont
 	}
-	spec := fontSpecKey(uiFam, uiW, npFam, npW)
-	if pendingUIFont != nil || a.lastFontSpec != spec {
+	normUIFam := strings.TrimSpace(uiFam)
+	normUIW := config.NormalizeUIFontWeight(uiW)
+	normNPFam := strings.TrimSpace(npFam)
+	normNPW := config.NormalizeNPLyricFontWeight(npW)
+	if pendingUIFont != nil || !a.lastFontInit || a.lastUIFam != normUIFam || a.lastUIWeight != normUIW || a.lastNPFam != normNPFam || a.lastNPWeight != normNPW {
 		a.uiTypeface, a.lyricTypeface = UpdateThemeFonts(a.th, uiFam, uiW, npFam, npW)
-		a.lastFontSpec = spec
+		a.lastFontInit = true
+		a.lastUIFam = normUIFam
+		a.lastUIWeight = normUIW
+		a.lastNPFam = normNPFam
+		a.lastNPWeight = normNPW
 	}
 	if createDone {
 		a.createPlVisible = false

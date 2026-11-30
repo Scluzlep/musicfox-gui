@@ -36,6 +36,14 @@ jobs:
           GOARCH: amd64
         run: go vet -tags noopengl ./...
 
+      - name: Run Gio runtime tests
+        working-directory: third_party/gioui
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: go test -tags noopengl -v -count=1 ./internal/ops ./layout ./widget ./text ./gpu
+
       - name: Run tests
         env:
           CGO_ENABLED: '0'

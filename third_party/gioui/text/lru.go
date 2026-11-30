@@ -48,14 +48,25 @@ func (l *lru[K, V]) Put(k K, v V) {
 		l.head.prev = l.tail
 		l.tail.next = l.head
 	}
-	val := &entry[K, V]{key: k, v: v}
-	l.m[k] = val
-	l.insert(val)
-	if len(l.m) > maxSize {
+	if existing, ok := l.m[k]; ok {
+		existing.v = v
+		l.remove(existing)
+		l.insert(existing)
+		return
+	}
+	var val *entry[K, V]
+	if len(l.m) >= maxSize {
 		oldest := l.tail.next
 		l.remove(oldest)
 		delete(l.m, oldest.key)
+		oldest.key = k
+		oldest.v = v
+		val = oldest
+	} else {
+		val = &entry[K, V]{key: k, v: v}
 	}
+	l.m[k] = val
+	l.insert(val)
 }
 
 // remove cuts e out of the lru linked list.
@@ -163,7 +174,7 @@ type layoutKey struct {
 	lineHeightScale    float32
 }
 
-const maxSize = 1000
+const maxSize = 4096
 
 func gidsEqual(a []glyphInfo, glyphs []Glyph) bool {
 	if len(a) != len(glyphs) {

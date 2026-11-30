@@ -35,7 +35,8 @@ type Backend struct {
 
 	caps driver.Caps
 
-	floatFormat uint32
+	floatFormat   uint32
+	foreignTarget Texture
 }
 
 type Pipeline struct {
@@ -164,7 +165,8 @@ func (b *Backend) BeginFrame(target driver.RenderTarget, clear bool, viewport im
 		}
 	}
 	b.ctx.OMSetRenderTargets(renderTarget, nil)
-	return &Texture{backend: b, renderTarget: renderTarget, foreign: true}
+	b.foreignTarget = Texture{backend: b, renderTarget: renderTarget, foreign: true}
+	return &b.foreignTarget
 }
 
 func (b *Backend) CopyTexture(dstTex driver.Texture, dstOrigin image.Point, srcTex driver.Texture, srcRect image.Rectangle) {

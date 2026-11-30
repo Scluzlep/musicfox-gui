@@ -70,6 +70,7 @@ type renderer struct {
 
 type drawOps struct {
 	reader       ops.Reader
+	frameID      uint64
 	states       []f32.Affine2D
 	transStack   []f32.Affine2D
 	layers       []opacityLayer
@@ -160,10 +161,67 @@ type quadsOp struct {
 }
 
 type opKey struct {
+	kind           uint8
 	outline        bool
 	strokeWidth    float32
 	sx, hx, sy, hy float32
-	ops.Key
+	auxLen         uint32
+	contentHash    uint64
+	auxHead        uint64
+	auxTail        uint64
+}
+
+var cachedPathSentinel = [1]byte{1}
+
+func normF32(v float32) float32 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+func packBytes8(b []byte) uint64 {
+	var buf [8]byte
+	copy(buf[:], b)
+	return binary.LittleEndian.Uint64(buf[:])
+}
+
+func pathContentOpKey(pathHash uint64, aux []byte) opKey {
+	var head, tail uint64
+	n := len(aux)
+	if n > 0 {
+		hEnd := min(8, n)
+		head = packBytes8(aux[:hEnd])
+		tStart := max(0, n-8)
+		tail = packBytes8(aux[tStart:])
+	}
+	return opKey{
+		kind:        1,
+		auxLen:      uint32(n),
+		contentHash: pathHash,
+		auxHead:     head,
+		auxTail:     tail,
+	}
+}
+
+func rectClipOpKey(r image.Rectangle, tr f32.Affine2D) opKey {
+	k := opKey{
+		kind:        2,
+		contentHash: uint64(uint32(r.Min.X)) | (uint64(uint32(r.Min.Y)) << 32),
+		auxHead:     uint64(uint32(r.Max.X)) | (uint64(uint32(r.Max.Y)) << 32),
+	}
+	return k.SetTransform(tr)
+}
+
+func rectF32ClipOpKey(r f32.Rectangle, tr f32.Affine2D) opKey {
+	k := opKey{
+		kind: 3,
+		contentHash: uint64(math.Float32bits(normF32(r.Min.X))) |
+			(uint64(math.Float32bits(normF32(r.Min.Y))) << 32),
+		auxHead: uint64(math.Float32bits(normF32(r.Max.X))) |
+			(uint64(math.Float32bits(normF32(r.Max.Y))) << 32),
+	}
+	return k.SetTransform(tr)
 }
 
 type material struct {
@@ -887,6 +945,7 @@ func (r *renderer) drawLayers(layers []opacityLayer, ops []imageOp) {
 }
 
 func (d *drawOps) reset(viewport image.Point) {
+	d.frameID++
 	d.viewport = viewport
 	d.imageOps = d.imageOps[:0]
 	d.pathOps = d.pathOps[:0]
@@ -914,8 +973,9 @@ func (d *drawOps) buildPaths(ctx driver.Device) {
 		if v, exists := d.pathCache.get(p.pathKey); !exists || v.data.data == nil {
 			data := buildPath(ctx, p.pathVerts)
 			d.pathCache.put(p.pathKey, opCacheValue{
-				data:   data,
-				bounds: p.bounds,
+				data:         data,
+				bounds:       p.bounds,
+				builtInFrame: d.frameID,
 			})
 		}
 		p.pathVerts = nil
@@ -961,10 +1021,10 @@ func (d *drawOps) save(id int, state f32.Affine2D) {
 
 func (k opKey) SetTransform(t f32.Affine2D) opKey {
 	sx, hx, _, hy, sy, _ := t.Elems()
-	k.sx = sx
-	k.hx = hx
-	k.hy = hy
-	k.sy = sy
+	k.sx = normF32(sx)
+	k.hx = normF32(hx)
+	k.hy = normF32(hy)
+	k.sy = normF32(sy)
 	return k
 }
 
@@ -1016,15 +1076,17 @@ loop:
 			d.opacityStack = d.opacityStack[:n-1]
 
 		case ops.TypeStroke:
-			quads.key.strokeWidth = decodeStrokeOp(encOp.Data)
+			quads.key.strokeWidth = normF32(decodeStrokeOp(encOp.Data))
 
 		case ops.TypePath:
+			pathHash := binary.LittleEndian.Uint64(encOp.Data[1:9])
 			encOp, ok = r.Decode()
 			if !ok {
 				break loop
 			}
-			quads.aux = encOp.Data[ops.TypeAuxLen:]
-			quads.key.Key = encOp.Key
+			aux := encOp.Data[ops.TypeAuxLen:]
+			quads.aux = aux
+			quads.key = pathContentOpKey(pathHash, aux)
 
 		case ops.TypeClip:
 			var op ops.ClipOp
@@ -1037,24 +1099,43 @@ loop:
 				// cache key such that it will be equal only if the transform is the
 				// same also. Use cached data if we have it.
 				quads.key = quads.key.SetTransform(trans)
-				if v, ok := d.pathCache.get(quads.key); ok {
+				if v, ok := d.pathCache.get(quads.key); ok && (v.emptyPath || v.data.data != nil || v.builtInFrame == d.frameID) {
 					// Since the GPU data exists in the cache aux will not be used.
-					// Why is this not used for the offset shapes?
 					bounds = v.bounds
+					if v.emptyPath {
+						quads.aux = nil
+					} else {
+						quads.aux = cachedPathSentinel[:]
+					}
 				} else {
 					var pathData []byte
 					pathData, bounds = d.buildVerts(
 						quads.aux, trans, quads.key.outline, quads.key.strokeWidth,
 					)
 					quads.aux = pathData
-					// add it to the cache, without GPU data, so the transform can be
-					// reused.
-					d.pathCache.put(quads.key, opCacheValue{bounds: bounds})
+					// Add it to the cache without GPU data yet; buildPaths fills data.
+					d.pathCache.put(quads.key, opCacheValue{
+						bounds:       bounds,
+						builtInFrame: d.frameID,
+						emptyPath:    len(pathData) == 0,
+					})
 				}
 			} else {
+				prevLen := len(d.vertCache)
 				quads.aux, bounds, _ = d.boundsForTransformedRect(bounds, trans)
-				quads.key = opKey{Key: encOp.Key}
-				quads.key = quads.key.SetTransform(trans)
+				if len(quads.aux) > 0 {
+					k := rectClipOpKey(op.Bounds, trans)
+					if v, ok := d.pathCache.get(k); ok && (v.data.data != nil || v.builtInFrame == d.frameID) {
+						d.vertCache = d.vertCache[:prevLen]
+						quads.aux = cachedPathSentinel[:]
+					} else {
+						d.pathCache.put(k, opCacheValue{
+							bounds:       bounds,
+							builtInFrame: d.frameID,
+						})
+					}
+					quads.key = k
+				}
 			}
 			d.addClipPath(&state, quads.aux, quads.key, bounds, off)
 			quads = quadsOp{}
@@ -1087,20 +1168,30 @@ loop:
 				sz := state.image.src.Rect.Size()
 				dst = f32.Rectangle{Max: layout.FPt(sz)}
 			}
+			prevVertLen := len(d.vertCache)
 			clipData, bnd, partialTrans := d.boundsForTransformedRect(dst, t)
 			cl := viewport.Intersect(bnd.Add(off))
 			if state.cpath != nil {
 				cl = state.cpath.intersect.Intersect(cl)
 			}
 			if cl.Empty() {
+				d.vertCache = d.vertCache[:prevVertLen]
 				continue
 			}
 
 			if clipData != nil {
 				// The paint operation is sheared or rotated, add a clip path representing
 				// this transformed rectangle.
-				k := opKey{Key: encOp.Key}
-				k = k.SetTransform(t)
+				k := rectF32ClipOpKey(dst, t)
+				if v, ok := d.pathCache.get(k); ok && (v.data.data != nil || v.builtInFrame == d.frameID) {
+					d.vertCache = d.vertCache[:prevVertLen]
+					clipData = cachedPathSentinel[:]
+				} else {
+					d.pathCache.put(k, opCacheValue{
+						bounds:       bnd,
+						builtInFrame: d.frameID,
+					})
+				}
 				d.addClipPath(&state, clipData, k, bnd, off)
 			}
 
@@ -1439,8 +1530,18 @@ func fillContourMaxY(maxy float32, verts []byte) {
 }
 
 func (d *drawOps) writeVertCache(n int) []byte {
-	d.vertCache = append(d.vertCache, make([]byte, n)...)
-	return d.vertCache[len(d.vertCache)-n:]
+	old := len(d.vertCache)
+	need := old + n
+	if need <= cap(d.vertCache) {
+		d.vertCache = d.vertCache[:need]
+		tail := d.vertCache[old:need]
+		clear(tail)
+		return tail
+	}
+	grown := make([]byte, need, max(need, cap(d.vertCache)*2))
+	copy(grown, d.vertCache)
+	d.vertCache = grown
+	return grown[old:need]
 }
 
 // transform, split paths as needed, calculate maxY, bounds and create GPU vertices.
@@ -1564,9 +1665,7 @@ func (d *drawOps) boundsForTransformedRect(r f32.Rectangle, tr f32.Affine2D) (au
 	}
 
 	// build the GPU vertices
-	l := len(d.vertCache)
-	d.vertCache = append(d.vertCache, make([]byte, vertStride*4*4)...)
-	aux = d.vertCache[l:]
+	aux = d.writeVertCache(vertStride * 4 * 4)
 	encodeQuadTo(aux, 0, corners[0], corners[0].Add(corners[1]).Mul(0.5), corners[1])
 	encodeQuadTo(aux[vertStride*4:], 0, corners[1], corners[1].Add(corners[2]).Mul(0.5), corners[2])
 	encodeQuadTo(aux[vertStride*4*2:], 0, corners[2], corners[2].Add(corners[3]).Mul(0.5), corners[3])

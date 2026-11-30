@@ -222,13 +222,17 @@ func resolveAccentColor(accentSpec string, dark bool, sysAccent color.NRGBA, sys
 }
 
 func paletteForThemeWithAccent(theme, accentSpec string, sysAccent color.NRGBA, sysAccentOK bool, albumAccent color.NRGBA, albumAccentOK bool) ThemePalette {
-	var pal ThemePalette
 	normTheme := strings.ToLower(strings.TrimSpace(theme))
 	sysDark := false
 	if normTheme != "dark" && normTheme != "light" {
 		sysDark = win32.IsSystemDarkMode()
 	}
-	if resolveEffectiveDark(normTheme, sysDark) {
+	return paletteForThemeWithAccentAndSysDark(normTheme, accentSpec, sysDark, sysAccent, sysAccentOK, albumAccent, albumAccentOK)
+}
+
+func paletteForThemeWithAccentAndSysDark(theme, accentSpec string, sysDark bool, sysAccent color.NRGBA, sysAccentOK bool, albumAccent color.NRGBA, albumAccentOK bool) ThemePalette {
+	var pal ThemePalette
+	if resolveEffectiveDark(theme, sysDark) {
 		pal = darkPalette()
 	} else {
 		pal = lightPalette()
@@ -803,10 +807,45 @@ func strokeRoundRect(ops *op.Ops, sz image.Point, radius int, width float32, c c
 	paint.FillShape(ops, c, st.Op())
 }
 
+var (
+	durationStrTable   [3600]string
+	percentStrTable    [101]string
+	trackIndexStrTable [1000]string
+)
+
+func init() {
+	for i := range durationStrTable {
+		durationStrTable[i] = fmt.Sprintf("%02d:%02d", i/60, i%60)
+	}
+	for i := range percentStrTable {
+		percentStrTable[i] = strconv.Itoa(i) + "%"
+	}
+	for i := range trackIndexStrTable {
+		trackIndexStrTable[i] = strconv.Itoa(i)
+	}
+}
+
 func formatDurationMs(ms int64) string {
 	if ms < 0 {
 		ms = 0
 	}
 	sec := ms / 1000
+	if sec < int64(len(durationStrTable)) {
+		return durationStrTable[sec]
+	}
 	return fmt.Sprintf("%02d:%02d", sec/60, sec%60)
+}
+
+func formatPercent(pct int) string {
+	if pct >= 0 && pct < len(percentStrTable) {
+		return percentStrTable[pct]
+	}
+	return strconv.Itoa(pct) + "%"
+}
+
+func formatTrackIndex(n int) string {
+	if n >= 0 && n < len(trackIndexStrTable) {
+		return trackIndexStrTable[n]
+	}
+	return strconv.Itoa(n)
 }

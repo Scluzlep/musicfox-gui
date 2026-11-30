@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -201,6 +203,9 @@ func main() {
 		return
 	}
 	defer releaseMutex()
+
+	debug.SetGCPercent(800)
+	debug.SetMemoryLimit(192 << 20) // 192 MiB soft memory ceiling without frequent background GC cycles
 
 	jar, err := config.NewPersistentCookieJar()
 	if err != nil {
@@ -579,6 +584,8 @@ func (s *coreService) tickerLoop() {
 
 	wasPlaying := false
 	idleTicks := 0
+	playTick := 0
+	lastBroadcastLine := -2
 	for {
 		select {
 		case <-s.quitCh:
@@ -590,22 +597,83 @@ func (s *coreService) tickerLoop() {
 				if wasPlaying {
 					wasPlaying = false
 					idleTicks = 0
+					playTick = 0
+					lastBroadcastLine = -2
 					s.broadcastSnapshot()
 					continue
 				}
 				idleTicks++
 				if idleTicks >= 150 { // ~6s lightweight SSE keepalive while paused/idle
 					idleTicks = 0
-					s.broadcast(s.buildSnapshot(true))
+					if s.hasSubscribers() {
+						s.broadcast(s.buildSnapshot(true))
+					}
 				}
 				continue
 			}
 
 			wasPlaying = true
 			idleTicks = 0
-			s.broadcastSnapshot()
+			lastBroadcastLine = s.tickPlaying(playTick, lastBroadcastLine)
+			playTick++
 		}
 	}
+}
+
+func (s *coreService) tickPlaying(tick, lastLine int) int {
+	hasSubs := s.hasSubscribers()
+	if !hasSubs {
+		s.mu.RLock()
+		lyricOn := s.cfg.Lyric.Enabled
+		s.mu.RUnlock()
+		if !lyricOn {
+			if tick%25 == 0 {
+				posMs, durMs, playing := s.player.PositionMs()
+				s.mu.RLock()
+				if durMs <= 0 && s.current != nil {
+					durMs = s.current.DurationMs
+				}
+				s.mu.RUnlock()
+				if s.smtcCtrl != nil {
+					s.smtcCtrl.UpdatePlayback(playing, posMs, durMs)
+				}
+			}
+			return -1
+		}
+		posMs, durMs, playing := s.player.PositionMs()
+		s.mu.RLock()
+		if durMs <= 0 && s.current != nil {
+			durMs = s.current.DurationMs
+		}
+		ov, activeLine, _ := s.computeOverlayStateLocked(posMs, playing)
+		s.mu.RUnlock()
+		s.pushOverlayState(ov)
+		if s.smtcCtrl != nil {
+			s.smtcCtrl.UpdatePlayback(playing, posMs, durMs)
+		}
+		return activeLine
+	}
+
+	posMs, durMs, playing := s.player.PositionMs()
+	s.mu.RLock()
+	if durMs <= 0 && s.current != nil {
+		durMs = s.current.DurationMs
+	}
+	lyricOn := s.cfg.Lyric.Enabled
+	ov, activeLine, hasYRC := s.computeOverlayStateLocked(posMs, playing)
+	s.mu.RUnlock()
+
+	if hasYRC || activeLine != lastLine || tick%5 == 0 {
+		s.broadcastSnapshot()
+		return activeLine
+	}
+	if lyricOn {
+		s.pushOverlayState(ov)
+	}
+	if s.smtcCtrl != nil {
+		s.smtcCtrl.UpdatePlayback(playing, posMs, durMs)
+	}
+	return lastLine
 }
 
 func (s *coreService) syncSMTCTrack(tr *protocol.Track) {
@@ -631,16 +699,11 @@ func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
 	return snap
 }
 
-func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapshot, win32.OverlayState) {
-	posMs, durMs, playing := s.player.PositionMs()
-
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	if durMs <= 0 && s.current != nil {
-		durMs = s.current.DurationMs
-	}
+func (s *coreService) computeOverlayStateLocked(posMs int64, playing bool) (ov win32.OverlayState, activeLine int, hasYRC bool) {
 	activeLine, sweep := lyric.ComputeProgress(s.lyrics, posMs+s.cfg.Lyric.OffsetMs)
+	if activeLine >= 0 && activeLine < len(s.lyrics) && len(s.lyrics[activeLine].Words) > 0 {
+		hasYRC = true
+	}
 
 	var line1, line2 string
 	if activeLine >= 0 && activeLine < len(s.lyrics) {
@@ -660,7 +723,7 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		}
 	}
 
-	ov := win32.OverlayState{
+	ov = win32.OverlayState{
 		Line1:      line1,
 		Line2:      line2,
 		SweepRatio: sweep,
@@ -668,6 +731,20 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		DoubleLine: s.cfg.Lyric.DoubleLine,
 		Playing:    playing,
 	}
+	return ov, activeLine, hasYRC
+}
+
+func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapshot, win32.OverlayState) {
+	posMs, durMs, playing := s.player.PositionMs()
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if durMs <= 0 && s.current != nil {
+		durMs = s.current.DurationMs
+	}
+	ov, activeLine, _ := s.computeOverlayStateLocked(posMs, playing)
+	sweep := ov.SweepRatio
 
 	var curCopy *protocol.Track
 	if s.current != nil {
@@ -2252,11 +2329,26 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+var sseBufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 2048))
+	},
+}
+
 func writeSSE(w http.ResponseWriter, flusher http.Flusher, snap protocol.PlayerSnapshot) {
-	data, err := json.Marshal(snap)
-	if err != nil {
+	buf := sseBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	buf.WriteString("data: ")
+	enc := json.NewEncoder(buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(snap); err != nil {
+		sseBufPool.Put(buf)
 		return
 	}
-	_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
+	buf.WriteByte('\n')
+	_, _ = w.Write(buf.Bytes())
+	if buf.Cap() <= 64<<10 {
+		sseBufPool.Put(buf)
+	}
 	flusher.Flush()
 }

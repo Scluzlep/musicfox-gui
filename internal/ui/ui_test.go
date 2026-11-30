@@ -2326,3 +2326,149 @@ func TestQuittingSuppressedWhileApplyingUpdate(t *testing.T) {
 		t.Fatal("expected applyingUpdate flag to remain true")
 	}
 }
+
+func TestSteadyStateAllocationRegression(t *testing.T) {
+	t.Run("NowPlaying_Dynamic_YRC", func(t *testing.T) {
+		a := newHeadlessTestApp()
+
+		src := image.NewRGBA(image.Rect(0, 0, 64, 64))
+		for y := 0; y < 64; y++ {
+			for x := 0; x < 64; x++ {
+				src.SetRGBA(x, y, color.RGBA{R: uint8(40 + x*2), G: uint8(60 + y*2), B: 180, A: 255})
+			}
+		}
+		blurOp, blurSoftOp, _ := buildBlurredCoverOp(src)
+		rawURL := "https://example.com/steady-np-cover.jpg"
+		bucket := coverBucketSize(0)
+		key := fmt.Sprintf("%d|%s", bucket, normalizeCoverURL(rawURL, bucket))
+		a.covers.mu.Lock()
+		entry := &coverEntry{
+			key:        key,
+			bucket:     bucket,
+			op:         blurOp,
+			blurOp:     blurOp,
+			blurSoftOp: blurSoftOp,
+			hasBlur:    true,
+			palette:    defaultFluidPalette,
+			ready:      true,
+		}
+		entry.elem = a.covers.order.PushBack(entry)
+		a.covers.cache[key] = entry
+		a.covers.pinnedKey = key
+		a.covers.mu.Unlock()
+
+		words := make([]protocol.LyricWord, 10)
+		for i := range words {
+			start := int64(10000 + i*500)
+			words[i] = protocol.LyricWord{
+				StartMs: start,
+				EndMs:   start + 450,
+				Text:    fmt.Sprintf("Word%d ", i),
+			}
+		}
+
+		a.showNowPlaying = true
+		a.npAnim = 1
+		a.snap.LyricsBackground = "dynamic"
+		a.snap.Playing = true
+		a.snap.PositionMs = 12500
+		a.snap.DurationMs = 215000
+		a.snap.ActiveLine = 1
+		a.snap.Current = &protocol.Track{
+			ID:         42,
+			Name:       "Concession",
+			Artist:     "Tizzy Bac",
+			DurationMs: 215000,
+			PicURL:     rawURL,
+		}
+		a.snap.Lyrics = []protocol.LyricLine{
+			{StartMs: 5000, Text: "Previous lyric line"},
+			{StartMs: 10000, Text: "Word0 Word1 Word2 Word3 Word4 Word5 Word6 Word7 Word8 Word9", Translation: "测试逐字歌词翻译行", Words: words},
+			{StartMs: 16000, Text: "Next lyric line 1"},
+			{StartMs: 20000, Text: "Next lyric line 2"},
+			{StartMs: 24000, Text: "Next lyric line 3"},
+		}
+
+		var ops op.Ops
+		var r input.Router
+		now := time.Now()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         now,
+			Metric:      unit.Metric{PxPerDp: 1.5, PxPerSp: 1.5},
+			Constraints: layout.Exact(image.Pt(1680, 1110)),
+		}
+		for i := 0; i < 3; i++ {
+			ops.Reset()
+			now = now.Add(16 * time.Millisecond)
+			gtx.Now = now
+			a.renderFrame(gtx)
+		}
+
+		allocs := testing.AllocsPerRun(20, func() {
+			ops.Reset()
+			now = now.Add(16 * time.Millisecond)
+			gtx.Now = now
+			a.renderFrame(gtx)
+		})
+		t.Logf("NowPlaying_Dynamic_YRC steady allocs/op = %.1f", allocs)
+		if allocs > 40 {
+			t.Fatalf("NowPlaying_Dynamic_YRC steady allocs/op = %.1f, want <= 40", allocs)
+		}
+	})
+
+	t.Run("Playlist_Steady", func(t *testing.T) {
+		a := newHeadlessTestApp()
+		tracks := make([]protocol.Track, 30)
+		for i := range tracks {
+			tracks[i] = protocol.Track{
+				ID:         int64(1000 + i),
+				Name:       fmt.Sprintf("Track Title %02d", i+1),
+				Artist:     fmt.Sprintf("Artist Name %02d", (i%5)+1),
+				Album:      fmt.Sprintf("Album Name %02d", (i%4)+1),
+				DurationMs: 215000,
+				Liked:      i%2 == 0,
+			}
+		}
+		a.playlists = []protocol.Playlist{{ID: 100, Name: "Test Playlist", TrackCount: len(tracks)}}
+		a.selectedPlaylist = &protocol.Playlist{ID: 100, Name: "Test Playlist", TrackCount: len(tracks)}
+		a.playlistTracks = tracks
+		a.navHistory = []navEntry{{kind: routePlaylist, playlistID: 100}}
+		a.navIdx = 0
+		a.routeAnim = 1
+		a.showNowPlaying = false
+		a.snap.Playing = true
+		a.snap.PositionMs = 45000
+		a.snap.DurationMs = 215000
+		a.snap.Current = &tracks[0]
+
+		var ops op.Ops
+		var r input.Router
+		now := time.Now()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         now,
+			Metric:      unit.Metric{PxPerDp: 1.5, PxPerSp: 1.5},
+			Constraints: layout.Exact(image.Pt(1680, 1110)),
+		}
+		for i := 0; i < 3; i++ {
+			ops.Reset()
+			now = now.Add(16 * time.Millisecond)
+			gtx.Now = now
+			a.renderFrame(gtx)
+		}
+
+		allocs := testing.AllocsPerRun(20, func() {
+			ops.Reset()
+			now = now.Add(16 * time.Millisecond)
+			gtx.Now = now
+			a.renderFrame(gtx)
+		})
+		t.Logf("Playlist_Steady allocs/op = %.1f", allocs)
+		if allocs > 65 {
+			t.Fatalf("Playlist_Steady allocs/op = %.1f, want <= 65", allocs)
+		}
+	})
+}
