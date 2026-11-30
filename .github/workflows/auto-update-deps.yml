@@ -118,17 +118,18 @@ jobs:
           $existing = gh issue list --state open --search "`"$issueTitle`" in:title" --json number --jq '.[0].number'
           $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
           if (-not $existing) {
-            $body = @"
-自动检测到上游 ``go-musicfox`` 依赖更新，但在 ``go vet`` / 单元测试 / 编译校验阶段失败，本次**未自动发版**。
-
-### 变更摘要
-``````diff
-$($env:DEP_SUMMARY)
-``````
-
-### 运行日志
-$runUrl
-"@
+            $bodyLines = @(
+              "自动检测到上游 ``go-musicfox`` 依赖更新，但在 ``go vet`` / 单元测试 / 编译校验阶段失败，本次**未自动发版**。",
+              "",
+              "### 变更摘要",
+              '```diff',
+              "$($env:DEP_SUMMARY)",
+              '```',
+              "",
+              "### 运行日志",
+              "$runUrl"
+            )
+            $body = $bodyLines -join "`n"
             gh issue create --title $issueTitle --body $body
           } else {
             Write-Host "Open issue #$existing already exists."
