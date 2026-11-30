@@ -2431,10 +2431,11 @@ func TestSteadyStateAllocationRegression(t *testing.T) {
 				Liked:      i%2 == 0,
 			}
 		}
-		a.playlists = []protocol.Playlist{{ID: 100, Name: "Test Playlist", TrackCount: len(tracks)}}
-		a.selectedPlaylist = &protocol.Playlist{ID: 100, Name: "Test Playlist", TrackCount: len(tracks)}
+		pl := &protocol.Playlist{ID: 100, Name: "Test Playlist", TrackCount: len(tracks)}
+		a.playlists = []protocol.Playlist{*pl}
+		a.selectedPlaylist = pl
 		a.playlistTracks = tracks
-		a.navHistory = []navEntry{{kind: routePlaylist, playlistID: 100}}
+		a.navHistory = []navEntry{{kind: routePlaylist, playlist: pl}}
 		a.navIdx = 0
 		a.routeAnim = 1
 		a.showNowPlaying = false
