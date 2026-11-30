@@ -924,3 +924,47 @@ func TestEnginePrefetchTrackAndDownloadComplete(t *testing.T) {
 		t.Fatal("expected PreparePlay to cancel active slow prefetch immediately")
 	}
 }
+
+func TestPreparePlayAtInitialSeekMs(t *testing.T) {
+	mp3Data := buildTestMP3(300) // ~7.8s MP3
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(mp3Data)
+	}))
+	defer srv.Close()
+
+	eng := NewEngine(0.5, nil)
+	if err := eng.ConfigureCache(t.TempDir(), 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	gen := eng.PreparePlayAt(7800, 2500)
+	if !eng.HasLoadedTrack() || !eng.IsPending() {
+		t.Fatalf("expected HasLoadedTrack=true and IsPending=true after PreparePlayAt")
+	}
+	posPending, _, _ := eng.PositionMs()
+	if posPending != 2500 {
+		t.Fatalf("pending PositionMs() = %d, want 2500", posPending)
+	}
+	if err := eng.SeekMs(3000); err != nil {
+		t.Fatalf("pending SeekMs(3000) failed: %v", err)
+	}
+	if err := eng.PlayTrackWithGen(gen, 7001, "standard", 7800, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{URL: srv.URL + "/resume.mp3", Ext: "mp3", ActualQuality: "standard"}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen failed: %v", err)
+	}
+
+	posStarted, _, playing := eng.PositionMs()
+	if !playing {
+		t.Fatal("expected engine playing=true after PlayTrackWithGen")
+	}
+	if posStarted < 2900 || posStarted > 3400 {
+		t.Fatalf("started PositionMs() = %d, want ~3000 without resetting to 0", posStarted)
+	}
+}

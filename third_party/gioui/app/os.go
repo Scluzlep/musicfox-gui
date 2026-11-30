@@ -49,6 +49,9 @@ type Config struct {
 	TopMost bool
 	// Focused reports whether the window is focused.
 	Focused bool
+	// InitialRect and HasInitialRect specify the initial outer screen rectangle on desktop backends.
+	InitialRect    image.Rectangle
+	HasInitialRect bool
 	// decoHeight is the height of the fallback decoration for platforms such
 	// as Wayland that may need fallback client-side decorations.
 	decoHeight unit.Dp

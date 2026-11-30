@@ -11,12 +11,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
@@ -47,6 +49,7 @@ type coreService struct {
 	current          *protocol.Track
 	playSource       *protocol.PlaySource
 	endedAtQueueTail bool
+	resumePosMs      int64
 	lyrics           []protocol.LyricLine
 	lyricsVer        uint64
 	statusNote       string
@@ -122,10 +125,12 @@ func focusExistingUI() {
 }
 
 type persistedQueue struct {
-	Queue     []protocol.Track     `json:"queue"`
-	OrigQueue []protocol.Track     `json:"orig_queue,omitempty"`
-	Index     int                  `json:"index"`
-	Source    *protocol.PlaySource `json:"source,omitempty"`
+	Queue      []protocol.Track     `json:"queue"`
+	OrigQueue  []protocol.Track     `json:"orig_queue,omitempty"`
+	Index      int                  `json:"index"`
+	Source     *protocol.PlaySource `json:"source,omitempty"`
+	PositionMs int64                `json:"position_ms,omitempty"`
+	TrackID    int64                `json:"track_id,omitempty"`
 }
 
 func main() {
@@ -246,6 +251,7 @@ func main() {
 		OnPlay: svc.playOrResume,
 		OnPause: func() {
 			svc.player.Pause()
+			svc.saveQueueAsync()
 			svc.broadcastSnapshot()
 		},
 		OnNext: func() { svc.stepTrack(1) },
@@ -253,9 +259,11 @@ func main() {
 	})
 	svc.mu.RLock()
 	initCur := svc.current
+	initPosMs := svc.resumePosMs
 	svc.mu.RUnlock()
 	if initCur != nil {
 		svc.syncSMTCTrack(initCur)
+		svc.smtcCtrl.UpdatePlayback(false, initPosMs, initCur.DurationMs)
 	}
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -334,11 +342,19 @@ func main() {
 		}()
 	}
 
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-sigCh
+		svc.shutdown()
+	}()
+
 	<-svc.quitCh
 	svc.cleanup()
 }
 
 func (s *coreService) cleanup() {
+	s.capturePositionBeforeClose()
 	snap := s.buildSnapshot(true)
 	snap.Quitting = true
 	s.broadcast(snap)
@@ -374,6 +390,48 @@ func (s *coreService) shutdown() {
 	})
 }
 
+func (s *coreService) effectivePositionMs() (posMs, durMs int64, playing bool) {
+	if s.player != nil {
+		posMs, durMs, playing = s.player.PositionMs()
+		if s.player.HasLoadedTrack() {
+			s.mu.RLock()
+			if durMs <= 0 && s.current != nil {
+				durMs = s.current.DurationMs
+			}
+			s.mu.RUnlock()
+			return posMs, durMs, playing
+		}
+	}
+	s.mu.RLock()
+	if s.current != nil {
+		if s.resumePosMs > 0 {
+			posMs = s.resumePosMs
+		}
+		if durMs <= 0 {
+			durMs = s.current.DurationMs
+		}
+	}
+	s.mu.RUnlock()
+	return posMs, durMs, false
+}
+
+func (s *coreService) capturePositionBeforeClose() {
+	if s.player != nil {
+		s.player.Pause()
+	}
+	posMs, _, _ := s.effectivePositionMs()
+	s.mu.Lock()
+	if s.current != nil {
+		if s.current.DurationMs > 0 && posMs >= s.current.DurationMs {
+			posMs = max(0, s.current.DurationMs-1000)
+		}
+		s.resumePosMs = posMs
+	} else {
+		s.resumePosMs = 0
+	}
+	s.mu.Unlock()
+}
+
 func (s *coreService) loadSavedQueue() {
 	dir, err := config.DataDir()
 	if err != nil {
@@ -386,14 +444,27 @@ func (s *coreService) loadSavedQueue() {
 	if len(saved.Queue) == 0 && len(saved.OrigQueue) == 0 {
 		return
 	}
+	var curID int64
 	s.mu.Lock()
 	s.qm.LoadPersisted(saved.OrigQueue, saved.Queue, saved.Index, s.cfg.PlayMode)
 	s.playSource = clonePlaySource(saved.Source)
+	s.resumePosMs = 0
 	if cur, _ := s.qm.Current(s.cfg.PlayMode); cur != nil {
 		s.current = cur
+		curID = cur.ID
+		if saved.PositionMs > 0 && (saved.TrackID == 0 || saved.TrackID == cur.ID) {
+			pos := saved.PositionMs
+			if cur.DurationMs > 0 && pos >= cur.DurationMs {
+				pos = max(0, cur.DurationMs-1000)
+			}
+			s.resumePosMs = pos
+		}
 	}
 	s.queueVer++
 	s.mu.Unlock()
+	if curID > 0 {
+		s.fetchLyricsAsync(curID)
+	}
 }
 
 func clonePlaySource(src *protocol.PlaySource) *protocol.PlaySource {
@@ -429,6 +500,7 @@ func (s *coreService) writeQueueSnapshot() {
 	if err != nil {
 		return
 	}
+	posMs, _, _ := s.effectivePositionMs()
 	s.mu.RLock()
 	mode := s.cfg.PlayMode
 	var qTracks []protocol.Track
@@ -440,13 +512,19 @@ func (s *coreService) writeQueueSnapshot() {
 	orig := cloneTracks(s.qm.Orig())
 	idx := s.qm.ActiveIndex(mode)
 	src := clonePlaySource(s.playSource)
+	var curID int64
+	if s.current != nil {
+		curID = s.current.ID
+	}
 	s.mu.RUnlock()
 
 	_ = config.WriteJSONAtomic(filepath.Join(dir, "queue.json"), persistedQueue{
-		Queue:     qTracks,
-		OrigQueue: orig,
-		Index:     idx,
-		Source:    src,
+		Queue:      qTracks,
+		OrigQueue:  orig,
+		Index:      idx,
+		Source:     src,
+		PositionMs: posMs,
+		TrackID:    curID,
 	})
 }
 
@@ -616,6 +694,9 @@ func (s *coreService) tickerLoop() {
 			idleTicks = 0
 			lastBroadcastLine = s.tickPlaying(playTick, lastBroadcastLine)
 			playTick++
+			if playTick%250 == 0 {
+				s.saveQueueAsync()
+			}
 		}
 	}
 }
@@ -628,23 +709,15 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 		s.mu.RUnlock()
 		if !lyricOn {
 			if tick%25 == 0 {
-				posMs, durMs, playing := s.player.PositionMs()
-				s.mu.RLock()
-				if durMs <= 0 && s.current != nil {
-					durMs = s.current.DurationMs
-				}
-				s.mu.RUnlock()
+				posMs, durMs, playing := s.effectivePositionMs()
 				if s.smtcCtrl != nil {
 					s.smtcCtrl.UpdatePlayback(playing, posMs, durMs)
 				}
 			}
 			return -1
 		}
-		posMs, durMs, playing := s.player.PositionMs()
+		posMs, durMs, playing := s.effectivePositionMs()
 		s.mu.RLock()
-		if durMs <= 0 && s.current != nil {
-			durMs = s.current.DurationMs
-		}
 		ov, activeLine, _ := s.computeOverlayStateLocked(posMs, playing)
 		s.mu.RUnlock()
 		s.pushOverlayState(ov)
@@ -654,11 +727,8 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 		return activeLine
 	}
 
-	posMs, durMs, playing := s.player.PositionMs()
+	posMs, durMs, playing := s.effectivePositionMs()
 	s.mu.RLock()
-	if durMs <= 0 && s.current != nil {
-		durMs = s.current.DurationMs
-	}
 	lyricOn := s.cfg.Lyric.Enabled
 	ov, activeLine, hasYRC := s.computeOverlayStateLocked(posMs, playing)
 	s.mu.RUnlock()
@@ -735,14 +805,11 @@ func (s *coreService) computeOverlayStateLocked(posMs int64, playing bool) (ov w
 }
 
 func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapshot, win32.OverlayState) {
-	posMs, durMs, playing := s.player.PositionMs()
+	posMs, durMs, playing := s.effectivePositionMs()
 
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	if durMs <= 0 && s.current != nil {
-		durMs = s.current.DurationMs
-	}
 	ov, activeLine, _ := s.computeOverlayStateLocked(posMs, playing)
 	sweep := ov.SweepRatio
 
@@ -875,32 +942,11 @@ func (s *coreService) broadcast(snap protocol.PlayerSnapshot) {
 	}
 }
 
-func (s *coreService) playAtIndex(idx int) {
-	s.mu.Lock()
-	act := s.qm.Active(s.cfg.PlayMode)
-	if idx < 0 || idx >= len(act) {
-		s.mu.Unlock()
+func (s *coreService) fetchLyricsAsync(songID int64) {
+	if songID <= 0 || s.ncm == nil {
 		return
 	}
-	s.qm.activeIdx = idx
-	s.endedAtQueueTail = false
-	tr := act[idx]
-	tr.Liked = s.ncm.IsLiked(tr.ID)
-	curCopy := tr
-	s.current = &curCopy
-	s.lyrics = nil
-	s.lyricsVer++
-	s.statusNote = ""
-	quality := s.cfg.Quality
-	myGen := s.player.PreparePlay(tr.DurationMs)
-	s.mu.Unlock()
-
-	s.saveQueueAsync()
-	s.syncSMTCTrack(&tr)
-	s.broadcastFullSnapshot()
-
-	// Fetch lyrics concurrently with audio stream resolution.
-	go func(songID int64) {
+	go func() {
 		lines, err := s.ncm.Lyrics(songID)
 		if err != nil {
 			return
@@ -916,9 +962,49 @@ func (s *coreService) playAtIndex(idx int) {
 		if updated {
 			s.broadcastFullSnapshot()
 		}
-	}(tr.ID)
+	}()
+}
 
-	go func(gen uint64, track protocol.Track, qual string) {
+func (s *coreService) playAtIndex(idx int) {
+	s.playAtIndexFrom(idx, 0)
+}
+
+func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
+	if startPosMs < 0 {
+		startPosMs = 0
+	}
+	s.mu.Lock()
+	act := s.qm.Active(s.cfg.PlayMode)
+	if idx < 0 || idx >= len(act) {
+		s.mu.Unlock()
+		return
+	}
+	s.qm.activeIdx = idx
+	s.endedAtQueueTail = false
+	s.resumePosMs = 0
+	tr := act[idx]
+	tr.Liked = s.ncm.IsLiked(tr.ID)
+	sameTrackWithLyrics := s.current != nil && s.current.ID == tr.ID && len(s.lyrics) > 0
+	curCopy := tr
+	s.current = &curCopy
+	if !sameTrackWithLyrics {
+		s.lyrics = nil
+		s.lyricsVer++
+	}
+	s.statusNote = ""
+	quality := s.cfg.Quality
+	myGen := s.player.PreparePlayAt(tr.DurationMs, startPosMs)
+	s.mu.Unlock()
+
+	s.saveQueueAsync()
+	s.syncSMTCTrack(&tr)
+	s.broadcastFullSnapshot()
+
+	if !sameTrackWithLyrics {
+		s.fetchLyricsAsync(tr.ID)
+	}
+
+	go func(gen uint64, track protocol.Track, qual string, initPos int64) {
 		err := s.player.PlayTrackWithGen(gen, track.ID, qual, track.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
 			return s.ncm.ResolveSongStream(ctx, track.ID, qual)
 		})
@@ -926,11 +1012,14 @@ func (s *coreService) playAtIndex(idx int) {
 			s.mu.Lock()
 			if s.current != nil && s.current.ID == track.ID {
 				s.statusNote = "播放失败: " + err.Error()
+				if initPos > 0 && !s.player.HasLoadedTrack() {
+					s.resumePosMs = initPos
+				}
 			}
 			s.mu.Unlock()
 		}
 		s.broadcastSnapshot()
-	}(myGen, tr, quality)
+	}(myGen, tr, quality, startPosMs)
 }
 
 func (s *coreService) onStreamError(err error) {
@@ -974,6 +1063,7 @@ func (s *coreService) playOrResume() {
 	cur := s.current
 	idx := s.qm.ActiveIndex(s.cfg.PlayMode)
 	endedTail := s.endedAtQueueTail
+	resumePos := s.resumePosMs
 	actLen := len(s.qm.Active(s.cfg.PlayMode))
 	s.mu.RUnlock()
 
@@ -981,25 +1071,17 @@ func (s *coreService) playOrResume() {
 	if playing {
 		return
 	}
-	if s.player.IsPending() {
+	if s.player.HasLoadedTrack() {
 		s.player.Resume()
 		s.broadcastSnapshot()
 		return
-	}
-	posMs, durMs, _ := s.player.PositionMs()
-	if posMs > 0 || durMs > 0 {
-		s.player.Resume()
-		if _, _, nowPlaying := s.player.PositionMs(); nowPlaying {
-			s.broadcastSnapshot()
-			return
-		}
 	}
 	if endedTail && actLen > 0 {
 		s.playAtIndex(0)
 		return
 	}
 	if cur != nil && idx >= 0 {
-		s.playAtIndex(idx)
+		s.playAtIndexFrom(idx, resumePos)
 	}
 }
 
@@ -1007,6 +1089,7 @@ func (s *coreService) togglePlay() {
 	_, _, playing := s.player.PositionMs()
 	if playing {
 		s.player.Pause()
+		s.saveQueueAsync()
 		s.broadcastSnapshot()
 		return
 	}
@@ -1028,8 +1111,10 @@ func (s *coreService) onTrackEnded() {
 	next, ok := s.qm.Step(1, true, s.cfg.PlayMode)
 	if !ok {
 		s.endedAtQueueTail = true
+		s.resumePosMs = 0
 		s.mu.Unlock()
 		s.player.Stop()
+		s.saveQueueAsync()
 		s.broadcastSnapshot()
 		return
 	}
@@ -1638,6 +1723,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.playOrResume()
 	case "pause":
 		s.player.Pause()
+		s.saveQueueAsync()
 		s.broadcastSnapshot()
 	case "toggle":
 		s.togglePlay()
@@ -1646,7 +1732,26 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	case "prev":
 		s.stepTrack(-1)
 	case "seek":
-		_ = s.player.SeekMs(req.Position)
+		if s.player.HasLoadedTrack() {
+			_ = s.player.SeekMs(req.Position)
+			s.mu.Lock()
+			s.resumePosMs = 0
+			s.mu.Unlock()
+		} else {
+			pos := req.Position
+			if pos < 0 {
+				pos = 0
+			}
+			s.mu.Lock()
+			if s.current != nil {
+				if s.current.DurationMs > 0 && pos > s.current.DurationMs {
+					pos = s.current.DurationMs
+				}
+				s.resumePosMs = pos
+			}
+			s.mu.Unlock()
+		}
+		s.saveQueueAsync()
 		s.broadcastSnapshot()
 	case "volume":
 		s.player.SetVolume(req.Volume)
@@ -1751,7 +1856,9 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Lock()
 			wasEnabled := s.cfg.Lyric.Enabled
 			s.cfg.Lyric.Enabled = *req.Enabled
-			if *req.Enabled && !wasEnabled {
+			if req.Locked != nil {
+				s.cfg.Lyric.Locked = *req.Locked
+			} else if *req.Enabled && !wasEnabled {
 				s.cfg.Lyric.Locked = false
 			}
 			cfg := s.cfg
@@ -2265,6 +2372,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 	}
 	if empty {
 		s.current = nil
+		s.resumePosMs = 0
 		s.lyrics = nil
 		s.lyricsVer++
 		s.statusNote = ""
@@ -2287,6 +2395,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 			tr.Liked = s.ncm.IsLiked(tr.ID)
 		}
 		s.current = tr
+		s.resumePosMs = 0
 		s.lyrics = nil
 		s.lyricsVer++
 		s.statusNote = ""
@@ -2310,6 +2419,7 @@ func (s *coreService) clearQueue() {
 	s.mu.Lock()
 	s.qm.Clear()
 	s.current = nil
+	s.resumePosMs = 0
 	s.playSource = nil
 	s.endedAtQueueTail = false
 	s.lyrics = nil

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/netease"
@@ -777,5 +778,177 @@ func TestAutoStartOpenUIPersistenceAndSnapshot(t *testing.T) {
 	}
 	if !config.LoadConfig().AutoStartOpenUI {
 		t.Fatalf("expected AutoStartOpenUI=true persisted to config.json")
+	}
+}
+
+func TestLyricEnabledPreservesLockedAndPositionAcrossFullscreenRestore(t *testing.T) {
+	svc := newTestCoreService(t)
+	svc.mu.Lock()
+	svc.cfg.Lyric.Enabled = true
+	svc.cfg.Lyric.Locked = true
+	svc.cfg.Lyric.X = 320
+	svc.cfg.Lyric.Y = 860
+	svc.cfg.Lyric.Width = 1280
+	svc.mu.Unlock()
+
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	// Entering fullscreen disables desktop lyric without touching X/Y/Width or locked intent.
+	falseVal := false
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &falseVal}); err != nil {
+		t.Fatalf("disable lyric: %v", err)
+	}
+	snapDisabled, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapDisabled.LyricEnabled {
+		t.Fatal("expected LyricEnabled=false after fullscreen hide")
+	}
+
+	// Exiting fullscreen restores Enabled=true and explicitly Locked=true while preserving custom coordinates.
+	trueVal := true
+	lockedVal := true
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &trueVal, Locked: &lockedVal}); err != nil {
+		t.Fatalf("restore lyric locked: %v", err)
+	}
+	snapRestored, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapRestored.LyricEnabled || !snapRestored.LyricLocked {
+		t.Fatalf("expected LyricEnabled=true LyricLocked=true after restore, got %v/%v", snapRestored.LyricEnabled, snapRestored.LyricLocked)
+	}
+	svc.mu.RLock()
+	gotX, gotY, gotW := svc.cfg.Lyric.X, svc.cfg.Lyric.Y, svc.cfg.Lyric.Width
+	svc.mu.RUnlock()
+	if gotX != 320 || gotY != 860 || gotW != 1280 {
+		t.Fatalf("lyric position/width altered on restore: (%d,%d,%d), want (320,860,1280)", gotX, gotY, gotW)
+	}
+
+	// Manual toggle-on without explicit Locked still defaults Locked=false.
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &falseVal}); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "lyric_enabled", Enabled: &trueVal}); err != nil {
+		t.Fatal(err)
+	}
+	snapManual, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapManual.LyricEnabled || snapManual.LyricLocked {
+		t.Fatalf("manual enable without Locked override should unlock, got %v/%v", snapManual.LyricEnabled, snapManual.LyricLocked)
+	}
+}
+
+func TestPlaybackProgressPersistenceAndResume(t *testing.T) {
+	svc1 := newTestCoreService(t)
+	tr := protocol.Track{ID: 8801, Name: "Saved Song", Artist: "Artist", DurationMs: 240000}
+	svc1.mu.Lock()
+	svc1.qm.Set([]protocol.Track{tr}, 0, false, "loop")
+	cur := tr
+	svc1.current = &cur
+	svc1.mu.Unlock()
+
+	// Simulate an active paused/pending playback at 95s before shutdown.
+	svc1.player.PreparePlayAt(240000, 95000)
+	svc1.capturePositionBeforeClose()
+	svc1.shutdown()
+	svc1.flushQueueSave()
+
+	dataDir, err := config.DataDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var disk1 persistedQueue
+	if err := config.ReadJSON(filepath.Join(dataDir, "queue.json"), &disk1); err != nil {
+		t.Fatalf("ReadJSON queue.json: %v", err)
+	}
+	if disk1.PositionMs != 95000 || disk1.TrackID != 8801 {
+		t.Fatalf("persisted queue position = (%d, id=%d), want (95000, id=8801)", disk1.PositionMs, disk1.TrackID)
+	}
+
+	// Session 2 loads queue.json and must immediately report 95000ms while idle.
+	newSvcInSameDir := func() *coreService {
+		cfg := config.DefaultConfig()
+		config.NormalizeCacheConfig(&cfg)
+		s := &coreService{
+			cfg:         cfg,
+			ncm:         netease.NewClient(nil),
+			token:       "test-token",
+			quitCh:      make(chan struct{}),
+			subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
+			qm:          playbackQueue{activeIdx: -1},
+			queueVer:    1,
+			sysVolPct:   -1,
+		}
+		s.player = player.NewEngine(cfg.Volume, nil)
+		s.initCacheDir(&cfg)
+		s.loadSavedQueue()
+		return s
+	}
+
+	svc2 := newSvcInSameDir()
+	ts := httptest.NewServer(svc2.routes())
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc2.token)
+	snapIdle, err := client.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapIdle.PositionMs != 95000 || snapIdle.DurationMs != 240000 || snapIdle.Playing {
+		t.Fatalf("idle restored state mismatch: pos=%d dur=%d playing=%v", snapIdle.PositionMs, snapIdle.DurationMs, snapIdle.Playing)
+	}
+
+	// Seeking while idle updates resume position and persists asynchronously.
+	if err := client.Control(context.Background(), protocol.ControlRequest{Action: "seek", Position: 120000}); err != nil {
+		t.Fatalf("idle seek: %v", err)
+	}
+	snapSought, err := client.State(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapSought.PositionMs != 120000 {
+		t.Fatalf("idle seek PositionMs = %d, want 120000", snapSought.PositionMs)
+	}
+
+	// Closing session 2 without pressing play must NOT overwrite 120000 with 0.
+	svc2.capturePositionBeforeClose()
+	svc2.shutdown()
+	svc2.flushQueueSave()
+	svc2.player.Close()
+	ts.Close()
+
+	var disk2 persistedQueue
+	if err := config.ReadJSON(filepath.Join(dataDir, "queue.json"), &disk2); err != nil {
+		t.Fatal(err)
+	}
+	if disk2.PositionMs != 120000 {
+		t.Fatalf("session 2 idle close overwrote position: got %d, want 120000", disk2.PositionMs)
+	}
+
+	// Session 3 reloads 120000 and pressing play/resume primes engine directly at 120000ms.
+	svc3 := newSvcInSameDir()
+	defer func() {
+		svc3.shutdown()
+		if svc3.saveQueueDone != nil {
+			<-svc3.saveQueueDone
+		}
+		svc3.player.Close()
+	}()
+	svc3.playOrResume()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		pos, _, _ := svc3.effectivePositionMs()
+		if pos == 120000 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pos, _, _ := svc3.effectivePositionMs(); pos != 120000 {
+		t.Fatalf("resumed effectivePositionMs = %d, want 120000", pos)
 	}
 }

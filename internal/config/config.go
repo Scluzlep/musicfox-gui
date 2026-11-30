@@ -84,6 +84,42 @@ type Config struct {
 	Hotkeys           HotkeysConfig `json:"hotkeys"`
 }
 
+// UIWindowState persists the main UI window's normal placement and maximized state separately from config.json.
+type UIWindowState struct {
+	HasPosition bool `json:"has_position"`
+	X           int  `json:"x"`
+	Y           int  `json:"y"`
+	Width       int  `json:"width"`
+	Height      int  `json:"height"`
+	Maximized   bool `json:"maximized"`
+}
+
+// LoadUIWindowState reads ui_window.json and discards corrupt or minimized sentinel (-32000) coordinates.
+func LoadUIWindowState() UIWindowState {
+	dir, err := DataDir()
+	if err != nil {
+		return UIWindowState{}
+	}
+	var st UIWindowState
+	if err := ReadJSON(filepath.Join(dir, "ui_window.json"), &st); err != nil {
+		return UIWindowState{}
+	}
+	if !st.HasPosition || st.Width <= 0 || st.Height <= 0 || st.Width > 32768 || st.Height > 32768 ||
+		st.X <= -30000 || st.Y <= -30000 || st.X >= 100000 || st.Y >= 100000 {
+		return UIWindowState{}
+	}
+	return st
+}
+
+// SaveUIWindowState atomically writes the main UI window placement to ui_window.json.
+func SaveUIWindowState(st UIWindowState) error {
+	dir, err := DataDir()
+	if err != nil {
+		return err
+	}
+	return WriteJSONAtomic(filepath.Join(dir, "ui_window.json"), st)
+}
+
 func absCleanPath(p string) string {
 	trimmed := strings.TrimSpace(p)
 	if trimmed == "" {

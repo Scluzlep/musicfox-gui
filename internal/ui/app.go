@@ -286,10 +286,13 @@ type App struct {
 
 	// Top bar & window chrome widgets
 	winMode                   app.WindowMode
+	winState                  config.UIWindowState
+	lastSavedWinState         config.UIWindowState
 	minimizedGen              atomic.Uint64
 	preFullscreenMode         app.WindowMode
 	preFullscreenLyricSaved   bool
 	preFullscreenLyricEnabled bool
+	preFullscreenLyricLocked  bool
 	lastWinSize               image.Point
 	restoreW                  unit.Dp
 	restoreH                  unit.Dp
@@ -755,14 +758,39 @@ type App struct {
 
 func Run(client *protocol.Client) {
 	cfg := config.LoadConfig()
+	savedWin := config.LoadUIWindowState()
 	go func() {
 		w := new(app.Window)
-		w.Option(
+		initRestoreW, initRestoreH := unit.Dp(1120), unit.Dp(740)
+		var initWinState config.UIWindowState
+		winOpts := []app.Option{
 			app.Title("MusicFox"),
 			app.Decorated(false),
-			app.Size(unit.Dp(1120), unit.Dp(740)),
 			app.MinSize(unit.Dp(860), unit.Dp(580)),
-		)
+		}
+		if savedWin.HasPosition && savedWin.Width > 0 && savedWin.Height > 0 {
+			dpiScale := win32.DPIAtRect(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height)
+			if dpiScale <= 0 {
+				dpiScale = 1.0
+			}
+			minW := int(math.Round(float64(860 * dpiScale)))
+			minH := int(math.Round(float64(580 * dpiScale)))
+			cx, cy, cw, ch := win32.ClampWindowRectToMonitors(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height, minW, minH)
+			initRestoreW = unit.Dp(float32(cw) / dpiScale)
+			initRestoreH = unit.Dp(float32(ch) / dpiScale)
+			initWinState = config.UIWindowState{
+				HasPosition: true,
+				X:           cx,
+				Y:           cy,
+				Width:       cw,
+				Height:      ch,
+				Maximized:   savedWin.Maximized,
+			}
+			winOpts = append(winOpts, app.InitialPlacement(cx, cy, cw, ch, savedWin.Maximized))
+		} else {
+			winOpts = append(winOpts, app.Size(unit.Dp(1120), unit.Dp(740)))
+		}
+		w.Option(winOpts...)
 
 		preMuteVol := cfg.Volume
 		if preMuteVol <= 0.01 {
@@ -834,8 +862,10 @@ func Run(client *protocol.Client) {
 			coverScale:          0.95,
 			npChromeAlpha:       1.0,
 			preFullscreenMode:   app.Windowed,
-			restoreW:            unit.Dp(1120),
-			restoreH:            unit.Dp(740),
+			restoreW:            initRestoreW,
+			restoreH:            initRestoreH,
+			winState:            initWinState,
+			lastSavedWinState:   initWinState,
 			lastPxPerDp:         1.0,
 			sysDark:             sysDark,
 			themeMix:            initThemeMix,
@@ -917,6 +947,7 @@ func Run(client *protocol.Client) {
 					if (changed && isSysTheme) || (accentChanged && isSysAccent) {
 						w.Invalidate()
 					}
+					a.syncWindowState(false)
 				}
 			}
 		}()
@@ -930,16 +961,19 @@ func Run(client *protocol.Client) {
 				a.unsuspendHotkeysSyncIfRecording()
 				a.setRecordingAction("")
 				a.restoreFullscreenLyricIfNeeded(true)
+				a.syncWindowState(true)
 			case app.DestroyEvent:
 				a.unsuspendHotkeysSyncIfRecording()
 				a.setRecordingAction("")
 				a.restoreFullscreenLyricIfNeeded(true)
+				a.syncWindowState(true)
 				os.Exit(0)
 			case app.Win32ViewEvent:
 				if e.HWND != 0 {
 					a.mu.Lock()
 					a.hwnd = e.HWND
 					a.mu.Unlock()
+					a.syncWindowState(false)
 				}
 			case app.ConfigEvent:
 				if !e.Config.Focused && a.recordingAction != "" {
@@ -968,6 +1002,7 @@ func Run(client *protocol.Client) {
 				if modeChanged && e.Config.Mode != app.Fullscreen && e.Config.Mode != app.Minimized {
 					a.restoreFullscreenLyricIfNeeded(false)
 				}
+				a.syncWindowState(false)
 				if modeChanged {
 					a.lastPtrActivity = time.Now()
 				}
@@ -2121,6 +2156,7 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 
 func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
 	if s.Quitting && !a.applyingUpdate.Load() {
+		a.syncWindowState(true)
 		os.Exit(0)
 	}
 	a.mu.Lock()
@@ -2321,12 +2357,14 @@ func (a *App) subscribeLoop(ctx context.Context) {
 		if err != nil {
 			time.Sleep(200 * time.Millisecond)
 			if _, dErr := config.LoadDaemonInfo(); dErr != nil {
+				a.syncWindowState(true)
 				os.Exit(0)
 			}
 			time.Sleep(300 * time.Millisecond)
 		} else {
 			time.Sleep(200 * time.Millisecond)
 			if _, dErr := config.LoadDaemonInfo(); dErr != nil {
+				a.syncWindowState(true)
 				os.Exit(0)
 			}
 		}
@@ -2789,6 +2827,65 @@ func (a *App) toggleQualityMenu(downward bool, centerX int) {
 	a.invalidate()
 }
 
+func (a *App) syncWindowState(forceSave bool) {
+	a.mu.Lock()
+	hwnd := a.hwnd
+	a.mu.Unlock()
+
+	if hwnd != 0 {
+		if info, ok := win32.QueryWindowPlacement(hwnd); ok {
+			a.mu.Lock()
+			if !info.Fullscreen {
+				validNorm := info.NormalW > 0 && info.NormalH > 0 && info.NormalX > -30000 && info.NormalY > -30000
+				if !info.Maximized && !info.Minimized && validNorm {
+					a.winState = config.UIWindowState{
+						HasPosition: true,
+						X:           info.NormalX,
+						Y:           info.NormalY,
+						Width:       info.NormalW,
+						Height:      info.NormalH,
+						Maximized:   false,
+					}
+				} else if info.Maximized {
+					a.winState.Maximized = true
+					if !a.winState.HasPosition && validNorm {
+						a.winState.HasPosition = true
+						a.winState.X = info.NormalX
+						a.winState.Y = info.NormalY
+						a.winState.Width = info.NormalW
+						a.winState.Height = info.NormalH
+					}
+				} else if info.Minimized {
+					if !a.winState.HasPosition && validNorm {
+						a.winState = config.UIWindowState{
+							HasPosition: true,
+							X:           info.NormalX,
+							Y:           info.NormalY,
+							Width:       info.NormalW,
+							Height:      info.NormalH,
+							Maximized:   info.Maximized,
+						}
+					}
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
+
+	var toSave config.UIWindowState
+	shouldSave := false
+	a.mu.Lock()
+	if a.winState.HasPosition && (forceSave || a.winState != a.lastSavedWinState) {
+		toSave = a.winState
+		a.lastSavedWinState = toSave
+		shouldSave = true
+	}
+	a.mu.Unlock()
+	if shouldSave {
+		_ = config.SaveUIWindowState(toSave)
+	}
+}
+
 func (a *App) restoreFullscreenLyricIfNeeded(syncSend bool) {
 	a.mu.Lock()
 	if !a.preFullscreenLyricSaved {
@@ -2796,17 +2893,20 @@ func (a *App) restoreFullscreenLyricIfNeeded(syncSend bool) {
 		return
 	}
 	want := a.preFullscreenLyricEnabled
+	wantLocked := a.preFullscreenLyricLocked
 	a.preFullscreenLyricSaved = false
-	needSend := a.snap.LyricEnabled != want
-	a.snap.LyricEnabled = want
-	a.mu.Unlock()
-
-	if !needSend {
+	if !want && !a.snap.LyricEnabled {
+		a.mu.Unlock()
 		return
 	}
+	a.snap.LyricEnabled = want
+	a.snap.LyricLocked = wantLocked
+	a.mu.Unlock()
+
 	req := protocol.ControlRequest{
 		Action:  "lyric_enabled",
 		Enabled: &want,
+		Locked:  &wantLocked,
 	}
 	if syncSend {
 		if a.client != nil {
@@ -2834,8 +2934,11 @@ func (a *App) toggleFullscreen() {
 		}
 		a.winMode = app.Fullscreen
 		wasEnabled := a.snap.LyricEnabled
-		a.preFullscreenLyricEnabled = wasEnabled
-		a.preFullscreenLyricSaved = true
+		if !a.preFullscreenLyricSaved {
+			a.preFullscreenLyricEnabled = wasEnabled
+			a.preFullscreenLyricLocked = a.snap.LyricLocked
+			a.preFullscreenLyricSaved = true
+		}
 		if wasEnabled {
 			a.snap.LyricEnabled = false
 			disableLyricNow = true
@@ -3936,6 +4039,7 @@ func (a *App) deletePlaylist(pid int64, goBackAfter bool) {
 func (a *App) relaunchUI() {
 	a.unsuspendHotkeysSyncIfRecording()
 	a.restoreFullscreenLyricIfNeeded(true)
+	a.syncWindowState(true)
 	exe, err := os.Executable()
 	if err != nil {
 		a.setError(err.Error())
@@ -4401,6 +4505,7 @@ func (a *App) applyDownloadedUpdate() {
 		a.applyingUpdate.Store(true)
 		win32.AllowForeground()
 		err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
+			a.syncWindowState(true)
 			if a.client != nil {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 				_ = a.client.Control(ctx, protocol.ControlRequest{Action: "quit"})

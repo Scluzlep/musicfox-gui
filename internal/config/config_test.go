@@ -521,3 +521,43 @@ func TestPersistentCookieJarNormalizesPath(t *testing.T) {
 		t.Fatalf("expected root path cookie immediately after SetCookies, got %+v", cookies)
 	}
 }
+
+func TestUIWindowStatePersistenceAndSentinels(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+
+	if got := LoadUIWindowState(); got.HasPosition {
+		t.Fatalf("expected empty UIWindowState when ui_window.json missing, got %+v", got)
+	}
+
+	want := UIWindowState{
+		HasPosition: true,
+		X:           -1600,
+		Y:           120,
+		Width:       1280,
+		Height:      820,
+		Maximized:   true,
+	}
+	if err := SaveUIWindowState(want); err != nil {
+		t.Fatalf("SaveUIWindowState: %v", err)
+	}
+	if got := LoadUIWindowState(); got != want {
+		t.Fatalf("LoadUIWindowState = %+v, want %+v", got, want)
+	}
+
+	for _, bad := range []UIWindowState{
+		{HasPosition: false, X: 100, Y: 100, Width: 1120, Height: 740},
+		{HasPosition: true, X: -32000, Y: -32000, Width: 1120, Height: 740},
+		{HasPosition: true, X: 100, Y: -32000, Width: 1120, Height: 740},
+		{HasPosition: true, X: 100, Y: 100, Width: 0, Height: 740},
+		{HasPosition: true, X: 100, Y: 100, Width: 1120, Height: -10},
+		{HasPosition: true, X: 100000, Y: 100, Width: 1120, Height: 740},
+	} {
+		if err := SaveUIWindowState(bad); err != nil {
+			t.Fatalf("SaveUIWindowState(%+v): %v", bad, err)
+		}
+		if got := LoadUIWindowState(); got != (UIWindowState{}) {
+			t.Fatalf("LoadUIWindowState(%+v) = %+v, want empty state", bad, got)
+		}
+	}
+}

@@ -989,6 +989,22 @@ func TopMost(enabled bool) Option {
 	}
 }
 
+// InitialPlacement sets the initial window outer rectangle (in pixels) and maximized state.
+func InitialPlacement(x, y, w, h int, maximized bool) Option {
+	return func(_ unit.Metric, cnf *Config) {
+		if w > 0 && h > 0 {
+			cnf.InitialRect = image.Rect(x, y, x+w, y+h)
+			cnf.HasInitialRect = true
+			cnf.Size = image.Pt(w, h)
+		}
+		if maximized {
+			cnf.Mode = Maximized
+		} else {
+			cnf.Mode = Windowed
+		}
+	}
+}
+
 // flushEvent is sent to detect when the user program
 // has completed processing of all prior events. Its an
 // [io/event.Event] but only for internal use.

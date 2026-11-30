@@ -63,7 +63,7 @@ jobs:
           } elseif ((Get-Content internal/config/version.go -Raw) -match 'var\s+AppVersion\s*=\s*"([^"]+)"') {
             "v$($Matches[1])"
           } else {
-            "v2.0.9"
+            "v2.1.0"
           }
           ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length

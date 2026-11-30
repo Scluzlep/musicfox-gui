@@ -38,6 +38,32 @@ type Manager struct{}
 
 func EnableDPIAwareness() {}
 
+type WindowPlacementInfo struct {
+	NormalX    int
+	NormalY    int
+	NormalW    int
+	NormalH    int
+	Maximized  bool
+	Minimized  bool
+	Fullscreen bool
+}
+
+func QueryWindowPlacement(hwnd uintptr) (WindowPlacementInfo, bool) {
+	return WindowPlacementInfo{}, false
+}
+
+func DPIAtRect(x, y, w, h int) float32 { return 1.0 }
+
+func ClampWindowRectToMonitors(x, y, w, h, minW, minH int) (int, int, int, int) {
+	if w < minW {
+		w = minW
+	}
+	if h < minH {
+		h = minH
+	}
+	return x, y, w, h
+}
+
 func IsElevated() bool { return false }
 
 func RestartAsAdmin() error { return nil }

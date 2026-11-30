@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2526,5 +2527,109 @@ func TestMinimizedDelayedFreeOSMemoryAndRestoreCancel(t *testing.T) {
 	a.onWindowModeChange(app.Windowed)
 	if a.tryMinimizedFreeMemory(activeGen) {
 		t.Fatal("expected post-restore stale check to return false")
+	}
+}
+
+func TestFullscreenPreservesDesktopLyricEnabledAndLocked(t *testing.T) {
+	var mu sync.Mutex
+	var reqs []protocol.ControlRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/control" && r.Method == http.MethodPost {
+			var req protocol.ControlRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			reqs = append(reqs, req)
+			mu.Unlock()
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	waitReqCount := func(want int) []protocol.ControlRequest {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			n := len(reqs)
+			if n >= want {
+				cp := append([]protocol.ControlRequest(nil), reqs...)
+				mu.Unlock()
+				return cp
+			}
+			mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("timed out waiting for %d control requests, got %d (%+v)", want, len(reqs), reqs)
+		return nil
+	}
+
+	// Case 1: Enabled=true, Locked=true -> enter fullscreen disables, exit restores Enabled=true & Locked=true.
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(addr, "test")
+	a.snap.LyricEnabled = true
+	a.snap.LyricLocked = true
+
+	a.toggleFullscreen()
+	got := waitReqCount(1)
+	if got[0].Action != "lyric_enabled" || got[0].Enabled == nil || *got[0].Enabled {
+		t.Fatalf("enter fullscreen request mismatch: %+v", got[0])
+	}
+	if got[0].Locked != nil {
+		t.Fatalf("enter fullscreen should not overwrite locked flag, got %+v", *got[0].Locked)
+	}
+
+	a.toggleFullscreen()
+	got = waitReqCount(2)
+	if got[1].Action != "lyric_enabled" || got[1].Enabled == nil || !*got[1].Enabled || got[1].Locked == nil || !*got[1].Locked {
+		t.Fatalf("exit fullscreen must restore Enabled=true & Locked=true, got %+v", got[1])
+	}
+	if !a.snap.LyricEnabled || !a.snap.LyricLocked {
+		t.Fatalf("expected app snap LyricEnabled=true LyricLocked=true after exit fullscreen, got %v/%v", a.snap.LyricEnabled, a.snap.LyricLocked)
+	}
+
+	// Case 2: Enabled=true, Locked=false -> enter/exit preserves Locked=false.
+	mu.Lock()
+	reqs = nil
+	mu.Unlock()
+	a2 := newHeadlessTestApp()
+	a2.client = protocol.NewClient(addr, "test")
+	a2.snap.LyricEnabled = true
+	a2.snap.LyricLocked = false
+
+	a2.toggleFullscreen()
+	got = waitReqCount(1)
+	if got[0].Action != "lyric_enabled" || got[0].Enabled == nil || *got[0].Enabled {
+		t.Fatalf("case 2 enter fullscreen mismatch: %+v", got[0])
+	}
+
+	a2.toggleFullscreen()
+	got = waitReqCount(2)
+	if got[1].Action != "lyric_enabled" || got[1].Enabled == nil || !*got[1].Enabled || got[1].Locked == nil || *got[1].Locked {
+		t.Fatalf("case 2 exit fullscreen must restore Enabled=true & Locked=false, got %+v", got[1])
+	}
+
+	// Case 3: Enabled=false, Locked=true -> enter/exit fullscreen sends nothing and keeps Enabled=false.
+	mu.Lock()
+	reqs = nil
+	mu.Unlock()
+	a3 := newHeadlessTestApp()
+	a3.client = protocol.NewClient(addr, "test")
+	a3.snap.LyricEnabled = false
+	a3.snap.LyricLocked = true
+
+	a3.toggleFullscreen()
+	a3.toggleFullscreen()
+	time.Sleep(80 * time.Millisecond)
+	mu.Lock()
+	n3 := len(reqs)
+	mu.Unlock()
+	if n3 != 0 || a3.snap.LyricEnabled || !a3.snap.LyricLocked {
+		t.Fatalf("case 3 should send 0 requests and keep Enabled=false/Locked=true, got reqs=%d en=%v lock=%v", n3, a3.snap.LyricEnabled, a3.snap.LyricLocked)
 	}
 }

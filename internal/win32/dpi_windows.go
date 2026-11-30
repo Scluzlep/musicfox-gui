@@ -35,7 +35,11 @@ var (
 	procGetSystemMetrics                        = user32.NewProc("GetSystemMetrics")
 	procMonitorFromPoint                        = user32.NewProc("MonitorFromPoint")
 	procMonitorFromWindow                       = user32.NewProc("MonitorFromWindow")
+	procMonitorFromRect                         = user32.NewProc("MonitorFromRect")
 	procGetMonitorInfoW                         = user32.NewProc("GetMonitorInfoW")
+	procGetWindowRect                           = user32.NewProc("GetWindowRect")
+	procGetWindowPlacement                      = user32.NewProc("GetWindowPlacement")
+	procIsZoomed                                = user32.NewProc("IsZoomed")
 	procFindWindowW                             = user32.NewProc("FindWindowW")
 	procEnumWindows                             = user32.NewProc("EnumWindows")
 	procGetWindowTextW                          = user32.NewProc("GetWindowTextW")
@@ -49,6 +53,7 @@ var (
 	procEnumFontFamiliesExW                     = gdi32.NewProc("EnumFontFamiliesExW")
 	procRtlMoveMemory                           = kernel32.NewProc("RtlMoveMemory")
 	procSetProcessDpiAwareness                  = shcore.NewProc("SetProcessDpiAwareness")
+	procGetDpiForMonitor                        = shcore.NewProc("GetDpiForMonitor")
 	procSetCurrentProcessExplicitAppUserModelID = shell32.NewProc("SetCurrentProcessExplicitAppUserModelID")
 	procSHBrowseForFolderW                      = shell32.NewProc("SHBrowseForFolderW")
 	procSHGetPathFromIDListW                    = shell32.NewProc("SHGetPathFromIDListW")
@@ -153,6 +158,210 @@ func MonitorRectForWindow(hwnd uintptr) (left, top, right, bottom int) {
 	}
 	scrW, scrH := ScreenSize()
 	return 0, 0, scrW, scrH
+}
+
+// WindowPlacementInfo describes a Win32 top-level window's normal rect and display state.
+type WindowPlacementInfo struct {
+	NormalX    int
+	NormalY    int
+	NormalW    int
+	NormalH    int
+	Maximized  bool
+	Minimized  bool
+	Fullscreen bool
+}
+
+type windowPlacement struct {
+	Length           uint32
+	Flags            uint32
+	ShowCmd          uint32
+	PtMinPosition    point
+	PtMaxPosition    point
+	RcNormalPosition rect
+}
+
+func monitorInfoFromRect(rc rect, flags uintptr) (hMon uintptr, mi monitorInfo, ok bool) {
+	if procMonitorFromRect.Find() != nil || procGetMonitorInfoW.Find() != nil {
+		return 0, mi, false
+	}
+	hMon, _, _ = procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), flags)
+	if hMon == 0 {
+		return 0, mi, false
+	}
+	mi.Size = uint32(unsafe.Sizeof(mi))
+	r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi)))
+	return hMon, mi, r != 0
+}
+
+// QueryWindowPlacement reads hwnd's normal outer screen rect and minimized/maximized/fullscreen flags.
+func QueryWindowPlacement(hwnd uintptr) (WindowPlacementInfo, bool) {
+	if hwnd == 0 || procGetWindowPlacement.Find() != nil {
+		return WindowPlacementInfo{}, false
+	}
+	const (
+		wsOverlappedWindow    = 0x00CF0000
+		wpfRestoreToMaximized = 0x0002
+		monitorDefaultPrimary = 1
+	)
+	var fullscreen bool
+	if procGetWindowLongPtrW.Find() == nil {
+		style, _, _ := procGetWindowLongPtrW.Call(hwnd, ^uintptr(15)) // GWL_STYLE = -16
+		fullscreen = (style & wsOverlappedWindow) == 0
+	}
+	minimized := false
+	if procIsIconic.Find() == nil {
+		if r, _, _ := procIsIconic.Call(hwnd); r != 0 {
+			minimized = true
+		}
+	}
+	zoomed := false
+	if procIsZoomed.Find() == nil {
+		if r, _, _ := procIsZoomed.Call(hwnd); r != 0 {
+			zoomed = true
+		}
+	}
+	var wp windowPlacement
+	wp.Length = uint32(unsafe.Sizeof(wp))
+	if r, _, _ := procGetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&wp))); r == 0 {
+		return WindowPlacementInfo{}, false
+	}
+	maximized := zoomed || (minimized && (wp.Flags&wpfRestoreToMaximized) != 0)
+
+	var nx, ny, nw, nh int
+	if !minimized && !maximized && !fullscreen && procGetWindowRect.Find() == nil {
+		var wr rect
+		if r, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&wr))); r != 0 {
+			nx = int(wr.Left)
+			ny = int(wr.Top)
+			nw = int(wr.Right - wr.Left)
+			nh = int(wr.Bottom - wr.Top)
+		}
+	}
+	if nw <= 0 || nh <= 0 {
+		norm := wp.RcNormalPosition
+		if _, mi, ok := monitorInfoFromRect(norm, monitorDefaultPrimary); ok {
+			dx := int(mi.Work.Left - mi.Monitor.Left)
+			dy := int(mi.Work.Top - mi.Monitor.Top)
+			nx = int(norm.Left) + dx
+			ny = int(norm.Top) + dy
+			nw = int(norm.Right - norm.Left)
+			nh = int(norm.Bottom - norm.Top)
+		} else {
+			nx = int(norm.Left)
+			ny = int(norm.Top)
+			nw = int(norm.Right - norm.Left)
+			nh = int(norm.Bottom - norm.Top)
+		}
+	}
+	return WindowPlacementInfo{
+		NormalX:    nx,
+		NormalY:    ny,
+		NormalW:    nw,
+		NormalH:    nh,
+		Maximized:  maximized,
+		Minimized:  minimized,
+		Fullscreen: fullscreen,
+	}, nw > 0 && nh > 0
+}
+
+// DPIAtRect returns the effective DPI scale factor for the monitor nearest to the given screen rect.
+func DPIAtRect(x, y, w, h int) float32 {
+	if w <= 0 {
+		w = 1
+	}
+	if h <= 0 {
+		h = 1
+	}
+	rc := rect{Left: int32(x), Top: int32(y), Right: int32(x + w), Bottom: int32(y + h)}
+	if procMonitorFromRect.Find() == nil && procGetDpiForMonitor.Find() == nil {
+		hMon, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), monitorDefaultToNearest)
+		if hMon != 0 {
+			var dpiX, dpiY uintptr
+			r, _, _ := procGetDpiForMonitor.Call(hMon, 0, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+			if r == 0 && dpiX >= 96 {
+				return float32(dpiX) / 96.0
+			}
+		}
+	}
+	return SystemDPI()
+}
+
+// ClampWindowRectToMonitors keeps saved window coordinates reachable on active monitors.
+func ClampWindowRectToMonitors(x, y, w, h, minW, minH int) (int, int, int, int) {
+	if w < minW {
+		w = minW
+	}
+	if h < minH {
+		h = minH
+	}
+	rc := rect{Left: int32(x), Top: int32(y), Right: int32(x + w), Bottom: int32(y + h)}
+	var offMonitor bool
+	if procMonitorFromRect.Find() == nil {
+		hExact, _, _ := procMonitorFromRect.Call(uintptr(unsafe.Pointer(&rc)), 0) // MONITOR_DEFAULTTONULL = 0
+		offMonitor = hExact == 0
+	}
+	var workL, workT, workR, workB int
+	if _, mi, ok := monitorInfoFromRect(rc, monitorDefaultToNearest); ok {
+		workL, workT, workR, workB = int(mi.Work.Left), int(mi.Work.Top), int(mi.Work.Right), int(mi.Work.Bottom)
+	} else {
+		scrW, scrH := ScreenSize()
+		workL, workT, workR, workB = 0, 0, scrW, scrH
+	}
+	return clampRectToWorkArea(x, y, w, h, minW, minH, workL, workT, workR, workB, offMonitor)
+}
+
+func clampRectToWorkArea(x, y, w, h, minW, minH, workLeft, workTop, workRight, workBottom int, offMonitor bool) (int, int, int, int) {
+	cw, ch := w, h
+	if cw < minW {
+		cw = minW
+	}
+	if ch < minH {
+		ch = minH
+	}
+	workW := workRight - workLeft
+	workH := workBottom - workTop
+	if workW > 0 && cw > workW {
+		cw = workW
+	}
+	if workH > 0 && ch > workH {
+		ch = workH
+	}
+	cx, cy := x, y
+	if offMonitor {
+		if cx+cw > workRight {
+			cx = workRight - cw
+		}
+		if cx < workLeft {
+			cx = workLeft
+		}
+		if cy+ch > workBottom {
+			cy = workBottom - ch
+		}
+		if cy < workTop {
+			cy = workTop
+		}
+		return cx, cy, cw, ch
+	}
+	if workH > 0 {
+		if cy < workTop {
+			cy = workTop
+		}
+		if cy > workBottom-48 {
+			cy = workBottom - 48
+			if cy < workTop {
+				cy = workTop
+			}
+		}
+	}
+	if workW > 0 {
+		if cx+cw < workLeft+120 {
+			cx = workLeft + 120 - cw
+		}
+		if cx > workRight-120 {
+			cx = workRight - 120
+		}
+	}
+	return cx, cy, cw, ch
 }
 
 func WaitPIDExit(pid int, timeout time.Duration) {

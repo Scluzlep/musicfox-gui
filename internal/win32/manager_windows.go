@@ -31,6 +31,8 @@ const (
 	wmDestroy         = 0x0002
 	wmPaint           = 0x000F
 	wmClose           = 0x0010
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
 	wmCancelMode      = 0x001F
 	wmSetCursor       = 0x0020
 	wmMouseActivate   = 0x0021
@@ -451,6 +453,12 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			m.dragging = false
 			m.resizingEdge = 0
 			_, _, _ = procReleaseCapture.Call()
+			m.finishDrag()
+			m.mu.RLock()
+			cfg.Lyric.X = m.cfg.Lyric.X
+			cfg.Lyric.Y = m.cfg.Lyric.Y
+			cfg.Lyric.Width = m.cfg.Lyric.Width
+			m.mu.RUnlock()
 		}
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
 		m.overlay.applyConfig(cfg)
@@ -617,6 +625,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 				}
 				m.mu.Lock()
 				m.cfg.Lyric.X = newX
+				m.cfg.Lyric.Y = m.dragWinY
 				m.cfg.Lyric.Width = logicalW
 				cfg := m.cfg
 				st := m.state
@@ -690,6 +699,18 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			if m.cb.OnPositionSaved != nil {
 				go m.cb.OnPositionSaved(cfg.Lyric.X, cfg.Lyric.Y, cfg.Lyric.Width, newSize)
 			}
+		}
+		return 0
+	case wmQueryEndSession:
+		return 1
+	case wmEndSession:
+		if wParam != 0 && m.cb.OnQuit != nil {
+			go m.cb.OnQuit()
+		}
+		return 0
+	case wmClose:
+		if m.cb.OnQuit != nil {
+			go m.cb.OnQuit()
 		}
 		return 0
 	case wmDestroy:

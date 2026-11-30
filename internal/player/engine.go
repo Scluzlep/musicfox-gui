@@ -90,6 +90,7 @@ type Engine struct {
 
 	pending       bool
 	pendingPaused bool
+	pendingSeekMs int64
 	pendingCancel context.CancelFunc
 	pendingFile   *progressiveFile
 
@@ -330,17 +331,34 @@ func (e *Engine) PlayURL(rawURL, extHint string, fallbackDurationMs int64) error
 // PreparePlay increments the playback generation, stops any previous track, and marks
 // the engine as pending so Pause/Resume calls during buffering are preserved.
 func (e *Engine) PreparePlay(fallbackDurationMs int64) uint64 {
+	return e.PreparePlayAt(fallbackDurationMs, 0)
+}
+
+// PreparePlayAt behaves like PreparePlay and records an initial seek offset (in ms) applied before decoding starts.
+func (e *Engine) PreparePlayAt(fallbackDurationMs, initialSeekMs int64) uint64 {
+	if initialSeekMs < 0 {
+		initialSeekMs = 0
+	}
 	e.CancelPrefetch()
 	e.mu.Lock()
 	myGen := e.gen.Add(1)
 	prev := e.detachLocked()
 	e.pending = true
 	e.pendingPaused = false
+	e.pendingSeekMs = initialSeekMs
 	e.durationMs = fallbackDurationMs
 	e.mu.Unlock()
 
 	e.cleanupDetached(prev)
 	return myGen
+}
+
+// HasLoadedTrack reports whether a track is buffering or actively loaded into the player.
+func (e *Engine) HasLoadedTrack() bool {
+	e.mu.Lock()
+	loaded := e.pending || e.pcmBuf != nil || e.streamer != nil
+	e.mu.Unlock()
+	return loaded
 }
 
 // PlayTrack plays an audio track, hitting the persistent disk cache when available or
@@ -565,6 +583,40 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	}
 	pf.mu.Unlock()
 
+	e.mu.Lock()
+	initSeekMs := e.pendingSeekMs
+	waitDur := e.seekWaitTimeout
+	e.mu.Unlock()
+	if waitDur <= 0 {
+		waitDur = 8 * time.Second
+	}
+	if initSeekMs > 0 && !pf.isEOF() {
+		if formatKind == "mp3" || formatKind == "ogg" {
+			pf.waitForSeek(waitDur, 0, true, func() bool {
+				return e.gen.Load() == myGen && ctx.Err() == nil
+			})
+		} else {
+			total, _, _, _, _ := pf.progress()
+			needEOF := total <= 0 || fallbackDurationMs <= 0
+			var targetBytes int64
+			if !needEOF {
+				targetBytes = (total*initSeekMs)/fallbackDurationMs + 128*1024
+				if targetBytes > total {
+					targetBytes = total
+				}
+			}
+			pf.waitForSeek(waitDur, targetBytes, needEOF, func() bool {
+				return e.gen.Load() == myGen && ctx.Err() == nil
+			})
+		}
+		if e.gen.Load() != myGen || ctx.Err() != nil {
+			cancel()
+			_ = pf.Close()
+			e.clearPendingIfGen(myGen)
+			return nil
+		}
+	}
+
 	var decoded beep.StreamSeekCloser
 	var format beep.Format
 	if (formatKind == "mp3" || formatKind == "ogg") && !pf.isEOF() {
@@ -643,6 +695,28 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 		}
 	}
 
+	e.mu.Lock()
+	var initSeekMs int64
+	if e.gen.Load() == myGen {
+		initSeekMs = e.pendingSeekMs
+	}
+	e.mu.Unlock()
+	if initSeekMs > 0 && format.SampleRate > 0 {
+		target := format.SampleRate.N(time.Duration(initSeekMs) * time.Millisecond)
+		if maxLen := decoded.Len(); maxLen > 0 && target >= maxLen {
+			target = maxLen - 1
+		}
+		if target > 0 {
+			if pf != nil {
+				pf.nonBlocking.Store(true)
+			}
+			_ = decoded.Seek(target)
+			if pf != nil {
+				pf.nonBlocking.Store(false)
+			}
+		}
+	}
+
 	pcmBuf := newAsyncPCMBuffer(decoded, format, pf)
 	gain, silent := volumeToGain(volLevel)
 	vol := &effects.Volume{
@@ -684,6 +758,7 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	ctrl.Paused = paused
 	e.pending = false
 	e.pendingPaused = false
+	e.pendingSeekMs = 0
 	e.pendingCancel = nil
 	e.pendingFile = nil
 	e.cancelDL = cancel
@@ -751,6 +826,7 @@ func (e *Engine) clearPendingIfGen(gen uint64) {
 	if e.gen.Load() == gen {
 		e.pending = false
 		e.pendingPaused = false
+		e.pendingSeekMs = 0
 		e.pendingCancel = nil
 		e.pendingFile = nil
 	}
@@ -843,6 +919,14 @@ func (e *Engine) SeekMs(ms int64) error {
 	durMs := e.durationMs
 	waitDur := e.seekWaitTimeout
 	curGen := e.gen.Load()
+	if st == nil && e.pending {
+		if durMs > 0 && ms > durMs {
+			ms = durMs
+		}
+		e.pendingSeekMs = ms
+		e.mu.Unlock()
+		return nil
+	}
 	e.mu.Unlock()
 	if st == nil || sink == nil || fmtInfo.SampleRate <= 0 {
 		return nil
@@ -951,6 +1035,8 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 	sink := e.sink
 	fmtInfo := e.format
 	pcmBuf := e.pcmBuf
+	pending := e.pending
+	pendingSeekMs := e.pendingSeekMs
 	playing = e.playing.Load()
 	durMs = e.durationMs
 	curGen := e.gen.Load()
@@ -959,6 +1045,9 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 		return pcmBuf.PlayedMs(), pcmBuf.DurationMs(durMs), playing
 	}
 	if st == nil || sink == nil || fmtInfo.SampleRate <= 0 {
+		if pending && pendingSeekMs > 0 {
+			return pendingSeekMs, durMs, playing
+		}
 		return 0, durMs, playing
 	}
 	sink.Lock()
@@ -1003,6 +1092,7 @@ func (e *Engine) detachLocked() detachedState {
 	e.playing.Store(false)
 	e.pending = false
 	e.pendingPaused = false
+	e.pendingSeekMs = 0
 	d := detachedState{
 		sink:            e.sink,
 		cancelDL:        e.cancelDL,

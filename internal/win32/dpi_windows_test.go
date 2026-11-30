@@ -102,3 +102,29 @@ func TestHasMusicFoxUIWindowAndKillPIDGuards(t *testing.T) {
 	case <-time.After(100 * time.Millisecond):
 	}
 }
+
+func TestClampRectToWorkArea(t *testing.T) {
+	// Active monitor: preserves exact position including negative multi-monitor coordinates.
+	cx, cy, cw, ch := clampRectToWorkArea(-1500, 120, 1200, 800, 860, 580, -1920, 0, 0, 1040, false)
+	if cx != -1500 || cy != 120 || cw != 1200 || ch != 800 {
+		t.Fatalf("active monitor exact placement mismatch: got (%d,%d,%d,%d)", cx, cy, cw, ch)
+	}
+
+	// Active monitor with unreachable titlebar: clamps top and minimum visible horizontal grip.
+	cx, cy, cw, ch = clampRectToWorkArea(1880, -30, 1120, 740, 860, 580, 0, 0, 1920, 1040, false)
+	if cx != 1800 || cy != 0 || cw != 1120 || ch != 740 {
+		t.Fatalf("unreachable titlebar clamp mismatch: got (%d,%d,%d,%d)", cx, cy, cw, ch)
+	}
+
+	// Unplugged monitor: clamps completely back inside nearest active work area and enforces size cap.
+	cx, cy, cw, ch = clampRectToWorkArea(2400, 200, 1120, 740, 860, 580, 0, 0, 1920, 1040, true)
+	if cx != 800 || cy != 200 || cw != 1120 || ch != 740 {
+		t.Fatalf("off-monitor clamp mismatch: got (%d,%d,%d,%d)", cx, cy, cw, ch)
+	}
+
+	// Undersized dimensions clamp up to minW/minH.
+	_, _, cw, ch = clampRectToWorkArea(100, 100, 400, 300, 860, 580, 0, 0, 1920, 1040, false)
+	if cw != 860 || ch != 580 {
+		t.Fatalf("min size clamp mismatch: got (%d,%d), want (860,580)", cw, ch)
+	}
+}

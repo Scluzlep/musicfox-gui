@@ -57,6 +57,7 @@ type window struct {
 	savedMax       bool
 	lastDPI        int
 	configured     bool
+	initialPlaced  bool
 	suppressUpdate bool
 	loop           *eventLoop
 }
@@ -913,11 +914,64 @@ func (w *window) clearFullscreenRestore() {
 }
 
 func (w *window) Configure(options []Option) {
+	var probeInitialRect image.Rectangle
+	var probeHasInitialRect bool
+	if !w.initialPlaced {
+		w.initialPlaced = true
+		var probe Config
+		probe.apply(configForDPI(windows.GetWindowDPI(w.hwnd)), options)
+		if probe.HasInitialRect && probe.InitialRect.Dx() > 0 && probe.InitialRect.Dy() > 0 {
+			probeInitialRect = probe.InitialRect
+			probeHasInitialRect = true
+			w.suppressUpdate = true
+			windows.SetWindowPos(
+				w.hwnd,
+				0,
+				int32(probeInitialRect.Min.X),
+				int32(probeInitialRect.Min.Y),
+				int32(probeInitialRect.Dx()),
+				int32(probeInitialRect.Dy()),
+				windows.SWP_NOZORDER|windows.SWP_NOACTIVATE|windows.SWP_FRAMECHANGED,
+			)
+			w.suppressUpdate = false
+		}
+	}
 	dpi := windows.GetWindowDPI(w.hwnd)
 	w.lastDPI = dpi
 	metric := configForDPI(dpi)
 	cnf := w.config
 	cnf.apply(metric, options)
+	if probeHasInitialRect {
+		cw, ch := probeInitialRect.Dx(), probeInitialRect.Dy()
+		if cnf.MinSize.X > 0 && cw < cnf.MinSize.X {
+			cw = cnf.MinSize.X
+		}
+		if cnf.MinSize.Y > 0 && ch < cnf.MinSize.Y {
+			ch = cnf.MinSize.Y
+		}
+		if cnf.MaxSize.X > 0 && cw > cnf.MaxSize.X {
+			cw = cnf.MaxSize.X
+		}
+		if cnf.MaxSize.Y > 0 && ch > cnf.MaxSize.Y {
+			ch = cnf.MaxSize.Y
+		}
+		if cw != probeInitialRect.Dx() || ch != probeInitialRect.Dy() {
+			w.suppressUpdate = true
+			windows.SetWindowPos(
+				w.hwnd,
+				0,
+				int32(probeInitialRect.Min.X),
+				int32(probeInitialRect.Min.Y),
+				int32(cw),
+				int32(ch),
+				windows.SWP_NOZORDER|windows.SWP_NOACTIVATE|windows.SWP_FRAMECHANGED,
+			)
+			w.suppressUpdate = false
+		}
+		if cnf.Mode == Windowed {
+			cnf.Size = image.Pt(cw, ch)
+		}
+	}
 	prevMode := w.config.Mode
 	prevSize := w.config.Size
 	w.config.Title = cnf.Title
@@ -983,7 +1037,7 @@ func (w *window) Configure(options []Option) {
 				saved = w.savedRect
 			}
 			w.clearFullscreenRestore()
-		} else if cnf.Size != prevSize {
+		} else if cnf.Size != prevSize || prevMode == Maximized || prevMode == Minimized {
 			if place := windows.GetWindowPlacement(w.hwnd); place.IsMaximized() || place.IsMinimized() {
 				restoreNormalBeforeSWP = true
 			}
