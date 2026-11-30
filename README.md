@@ -1,6 +1,12 @@
-# MusicFox v2.0.8
+# MusicFox v2.0.9
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词。
+
+## v2.0.9 核心亮点
+
+- **Go 1.27.4 工具链与上游依赖同步**：全量切换并声明 Go `1.27.4` 编译，同步升级上游核心库 `github.com/go-musicfox/netease-music` 至 `v1.7.0`（支持新版 `xeapi/neapi` 传输与接口）及 `UnblockNeteaseMusic` 至 `v0.1.7`。
+- **最小化延迟归还闲置内存**：窗口最小化 2 秒后若仍处于最小化状态，后台自动调用一次 `debug.FreeOSMemory()` 将闲置堆内存归还系统，同时保留字体与页面缓存以保证秒级恢复。
+- **GitHub Actions 自动追踪上游更新与发版**：新增定时工作流，自动检测 `go-musicfox` 上游依赖更新、执行全量校验后按最后一位递增版本号（`2.0.9 -> 2.0.10 -> 2.0.11 ...`）并自动构建发布 Release。
 
 ## v2.0.8 核心亮点
 

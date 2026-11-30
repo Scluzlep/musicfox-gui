@@ -2473,3 +2473,58 @@ func TestSteadyStateAllocationRegression(t *testing.T) {
 		}
 	})
 }
+
+func TestMinimizedDelayedFreeOSMemoryAndRestoreCancel(t *testing.T) {
+	var calls atomic.Int32
+	prev := freeOSMemoryFunc
+	freeOSMemoryFunc = func() {
+		calls.Add(1)
+	}
+	t.Cleanup(func() {
+		freeOSMemoryFunc = prev
+	})
+
+	a := newHeadlessTestApp()
+
+	// Minimize then quickly restore: stale generation must be canceled cleanly.
+	a.mu.Lock()
+	a.winMode = app.Minimized
+	a.mu.Unlock()
+	a.onWindowModeChange(app.Minimized)
+	staleGen := a.minimizedGen.Load()
+
+	a.mu.Lock()
+	a.winMode = app.Windowed
+	a.mu.Unlock()
+	a.onWindowModeChange(app.Windowed)
+
+	if a.tryMinimizedFreeMemory(staleGen) {
+		t.Fatal("expected restored window generation to cancel FreeOSMemory")
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("expected 0 FreeOSMemory calls after restore, got %d", calls.Load())
+	}
+
+	// Minimize cleanly and keep minimized: matching generation triggers FreeOSMemory once.
+	a.mu.Lock()
+	a.winMode = app.Minimized
+	a.mu.Unlock()
+	a.onWindowModeChange(app.Minimized)
+	activeGen := a.minimizedGen.Load()
+
+	if !a.tryMinimizedFreeMemory(activeGen) {
+		t.Fatal("expected active minimized generation to run FreeOSMemory")
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 FreeOSMemory call, got %d", calls.Load())
+	}
+
+	// Simulate restoring after measurement so background timer cannot fire into cleanup.
+	a.mu.Lock()
+	a.winMode = app.Windowed
+	a.mu.Unlock()
+	a.onWindowModeChange(app.Windowed)
+	if a.tryMinimizedFreeMemory(activeGen) {
+		t.Fatal("expected post-restore stale check to return false")
+	}
+}

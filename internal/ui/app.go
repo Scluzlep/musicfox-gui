@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,6 +42,41 @@ import (
 )
 
 type routeKind int
+
+const minimizeFreeMemoryDelay = 2 * time.Second
+
+var freeOSMemoryFunc = debug.FreeOSMemory
+
+func (a *App) onWindowModeChange(mode app.WindowMode) {
+	gen := a.minimizedGen.Add(1)
+	if mode != app.Minimized {
+		return
+	}
+	a.detailRowState = nil
+	a.searchRowState = nil
+	a.cloudRowState = nil
+	a.queueRowClicks = nil
+	if a.covers != nil {
+		a.covers.TrimToPinned()
+	}
+	time.AfterFunc(minimizeFreeMemoryDelay, func() {
+		a.tryMinimizedFreeMemory(gen)
+	})
+}
+
+func (a *App) tryMinimizedFreeMemory(gen uint64) bool {
+	if a.minimizedGen.Load() != gen {
+		return false
+	}
+	a.mu.Lock()
+	stillMin := a.winMode == app.Minimized
+	a.mu.Unlock()
+	if !stillMin || a.minimizedGen.Load() != gen {
+		return false
+	}
+	freeOSMemoryFunc()
+	return true
+}
 
 const (
 	routeHome routeKind = iota
@@ -250,6 +286,7 @@ type App struct {
 
 	// Top bar & window chrome widgets
 	winMode                   app.WindowMode
+	minimizedGen              atomic.Uint64
 	preFullscreenMode         app.WindowMode
 	preFullscreenLyricSaved   bool
 	preFullscreenLyricEnabled bool
@@ -925,14 +962,8 @@ func Run(client *protocol.Client) {
 					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
 				}
 				a.mu.Unlock()
-				if modeChanged && e.Config.Mode == app.Minimized {
-					a.detailRowState = nil
-					a.searchRowState = nil
-					a.cloudRowState = nil
-					a.queueRowClicks = nil
-					if a.covers != nil {
-						a.covers.TrimToPinned()
-					}
+				if modeChanged {
+					a.onWindowModeChange(e.Config.Mode)
 				}
 				if modeChanged && e.Config.Mode != app.Fullscreen && e.Config.Mode != app.Minimized {
 					a.restoreFullscreenLyricIfNeeded(false)

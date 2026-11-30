@@ -1,0 +1,234 @@
+name: Auto Update Upstream Dependencies
+
+on:
+  schedule:
+    - cron: '0 20 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: auto-update-deps
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  update-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: true
+
+      - name: Check and update upstream go-musicfox dependencies
+        id: check_deps
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $unmLatest = (go list -m -json github.com/go-musicfox/UnblockNeteaseMusic@latest | ConvertFrom-Json).Version
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($unmLatest)) {
+            throw "Failed to resolve latest github.com/go-musicfox/UnblockNeteaseMusic version"
+          }
+          $winrtLatest = (go list -m -json github.com/go-musicfox/winrt-go@latest | ConvertFrom-Json).Version
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($winrtLatest)) {
+            throw "Failed to resolve latest github.com/go-musicfox/winrt-go version"
+          }
+
+          go mod edit -replace="github.com/cnsilvan/UnblockNeteaseMusic=github.com/go-musicfox/UnblockNeteaseMusic@$unmLatest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go mod edit -replace="github.com/saltosystems/winrt-go=github.com/go-musicfox/winrt-go@$winrtLatest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go get github.com/go-musicfox/netease-music@latest github.com/go-musicfox/requests@latest
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go mod tidy
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $changed = (git status --porcelain go.mod go.sum) | Out-String
+          if ([string]::IsNullOrWhiteSpace($changed)) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "updated=false"
+            Write-Host "Upstream go-musicfox dependencies are already up to date."
+            exit 0
+          }
+
+          $diffLines = git diff go.mod | Select-String -Pattern '^[+-][^+-].*go-musicfox' | ForEach-Object { $_.Line }
+          $summary = if ($diffLines) { $diffLines -join "`n" } else { (git diff --stat go.mod go.sum) -join "`n" }
+          Write-Host "Detected upstream updates:`n$summary"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "updated=true"
+          $delim = "DEP_EOF_$($env:GITHUB_RUN_ID)"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "summary<<$delim"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value $summary
+          Add-Content -Path $env:GITHUB_OUTPUT -Value $delim
+
+      - name: Verify go vet, build, and tests
+        id: verify
+        if: steps.check_deps.outputs.updated == 'true'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet -tags noopengl ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Push-Location third_party/gioui
+          try {
+            go test -tags noopengl -v -count=1 -skip '^TestIndexPositionRunes$' ./internal/ops ./layout ./widget ./text ./gpu
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            Pop-Location
+          }
+
+          go test -tags noopengl -v -count=1 ./cmd/... ./internal/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $checkOut = Join-Path $env:RUNNER_TEMP "check-bin.exe"
+          go build -tags noopengl -o $checkOut ./cmd/musicfox-ui
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o $checkOut ./cmd/musicfox
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o $checkOut ./cmd/musicfox-core
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o $checkOut ./cmd/musicfox-ctl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -tags noopengl -o $checkOut ./cmd/musicfox-setup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -LiteralPath $checkOut -Force -ErrorAction SilentlyContinue
+
+      - name: Open failure issue on incompatibility
+        if: steps.check_deps.outputs.updated == 'true' && steps.verify.outcome == 'failure'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEP_SUMMARY: ${{ steps.check_deps.outputs.summary }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $issueTitle = "[Auto-Update] 上游 go-musicfox 依赖更新验证失败"
+          $existing = gh issue list --state open --search "`"$issueTitle`" in:title" --json number --jq '.[0].number'
+          $runUrl = "$($env:GITHUB_SERVER_URL)/$($env:GITHUB_REPOSITORY)/actions/runs/$($env:GITHUB_RUN_ID)"
+          if (-not $existing) {
+            $body = @"
+自动检测到上游 ``go-musicfox`` 依赖更新，但在 ``go vet`` / 单元测试 / 编译校验阶段失败，本次**未自动发版**。
+
+### 变更摘要
+``````diff
+$($env:DEP_SUMMARY)
+``````
+
+### 运行日志
+$runUrl
+"@
+            gh issue create --title $issueTitle --body $body
+          } else {
+            Write-Host "Open issue #$existing already exists."
+          }
+          exit 1
+
+      - name: Bump patch version, commit, tag, and build release
+        id: release_prep
+        if: steps.check_deps.outputs.updated == 'true' && steps.verify.outcome == 'success'
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOOS: windows
+          GOARCH: amd64
+          DEP_SUMMARY: ${{ steps.check_deps.outputs.summary }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+
+          $verFile = "internal/config/version.go"
+          $verContent = [System.IO.File]::ReadAllText((Resolve-Path $verFile).Path)
+          if ($verContent -notmatch 'var\s+AppVersion\s*=\s*"(\d+)\.(\d+)\.(\d+)"') {
+            throw "Unable to parse AppVersion from $verFile"
+          }
+          $major = $Matches[1]
+          $minor = $Matches[2]
+          $patch = [int]$Matches[3] + 1
+          while (git tag -l "v$major.$minor.$patch") {
+            $patch++
+          }
+          $newVer = "$major.$minor.$patch"
+          $newTag = "v$newVer"
+          Write-Host "Bumping version to $newTag"
+
+          $verContent = [regex]::Replace($verContent, 'var\s+AppVersion\s*=\s*"[^"]+"', "var AppVersion = `"$newVer`"")
+          [System.IO.File]::WriteAllText((Resolve-Path $verFile).Path, $verContent, $utf8NoBom)
+
+          $ps1File = "scripts/build_release.ps1"
+          $ps1Content = [System.IO.File]::ReadAllText((Resolve-Path $ps1File).Path)
+          $ps1Content = [regex]::Replace($ps1Content, '\[string\]\$Version\s*=\s*"v[^"]+"', "[string]`$Version = `"$newTag`"")
+          [System.IO.File]::WriteAllText((Resolve-Path $ps1File).Path, $ps1Content, $utf8NoBom)
+
+          $genFile = "scripts/gen_rsrc.go"
+          $genContent = [System.IO.File]::ReadAllText((Resolve-Path $genFile).Path)
+          $genContent = [regex]::Replace($genContent, 'flag\.String\("version",\s*"[^"]+"', "flag.String(`"version`", `"$newVer`"")
+          [System.IO.File]::WriteAllText((Resolve-Path $genFile).Path, $genContent, $utf8NoBom)
+
+          $buildYml = ".github/workflows/build.yml"
+          $buildContent = [System.IO.File]::ReadAllText((Resolve-Path $buildYml).Path)
+          $buildContent = [regex]::Replace($buildContent, '\}\s*else\s*\{\s*"v[0-9]+\.[0-9]+\.[0-9]+"\s*\}', "} else { `"$newTag`" }")
+          [System.IO.File]::WriteAllText((Resolve-Path $buildYml).Path, $buildContent, $utf8NoBom)
+
+          $readmePath = (Resolve-Path "README.md").Path
+          $readme = [System.IO.File]::ReadAllText($readmePath)
+          $readme = ([regex]'(?m)^# MusicFox v[0-9]+\.[0-9]+\.[0-9]+').Replace($readme, "# MusicFox $newTag", 1)
+          $bullets = ($env:DEP_SUMMARY -split "`r?`n" | Where-Object { $_ -match '^\+' } | ForEach-Object { "- 依赖同步：``$($_.Substring(1).Trim())``" }) -join "`n"
+          if ([string]::IsNullOrWhiteSpace($bullets)) {
+            $bullets = "- 自动同步上游 ``go-musicfox`` 依赖并完成全量测试验证。"
+          }
+          $newSection = "## $newTag 核心亮点`n`n$bullets`n`n"
+          $readme = ([regex]'(?m)^## v[0-9]+\.[0-9]+\.[0-9]+ 核心亮点').Replace($readme, "${newSection}`$0", 1)
+          [System.IO.File]::WriteAllText($readmePath, $readme, $utf8NoBom)
+
+          go run ./scripts/gen_rsrc.go -version $newVer
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "${newTag}: chore(deps): auto-update upstream go-musicfox dependencies [skip ci]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git tag $newTag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git push origin HEAD:main $newTag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          ./scripts/build_release.ps1 -Version $newTag
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem dist | Select-Object Name, Length
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$newTag"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "ver=$newVer"
+
+      - name: Upload build artifacts
+        if: steps.release_prep.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicFox-windows-amd64
+          path: |
+            dist/MusicFox-*-Setup.exe
+            dist/MusicFox-*-Portable.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: steps.release_prep.outcome == 'success'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.release_prep.outputs.tag }}
+          name: ${{ steps.release_prep.outputs.tag }}
+          files: |
+            dist/MusicFox-${{ steps.release_prep.outputs.tag }}-windows-amd64-Setup.exe
+            dist/MusicFox-${{ steps.release_prep.outputs.tag }}-windows-amd64-Portable.zip
+          generate_release_notes: true

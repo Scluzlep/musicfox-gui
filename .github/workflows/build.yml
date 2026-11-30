@@ -23,7 +23,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24.x'
+          go-version: '1.27.4'
           cache: true
 
       - name: Download dependencies
@@ -58,7 +58,7 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
-          $ver = if ("${{ github.ref }}" -like 'refs/tags/v*') { "${{ github.ref_name }}" } else { "v2.0.8" }
+          $ver = if ("${{ github.ref }}" -like 'refs/tags/v*') { "${{ github.ref_name }}" } else { "v2.0.9" }
           ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length
 
