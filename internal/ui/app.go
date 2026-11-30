@@ -455,10 +455,17 @@ type App struct {
 	btnThemeDark    widget.Clickable
 	btnHWAccelOn    widget.Clickable
 	btnHWAccelOff   widget.Clickable
-	btnRelaunchUI   widget.Clickable
-	btnProxyDirect  widget.Clickable
-	btnProxySystem  widget.Clickable
-	qualityClicks   []widget.Clickable
+	btnRelaunchUI       widget.Clickable
+	btnProxyDirect      widget.Clickable
+	btnProxySystem      widget.Clickable
+	btnAutoStartOff     widget.Clickable
+	btnAutoStartOn      widget.Clickable
+	btnAutoStartSilent  widget.Clickable
+	btnAutoStartOpenUI  widget.Clickable
+	btnSilentAdminOn    widget.Clickable
+	btnSilentAdminOff   widget.Clickable
+	btnHotkeyElevate    widget.Clickable
+	qualityClicks       []widget.Clickable
 	btnSetEnabled   widget.Clickable
 	btnSetLock      widget.Clickable
 	btnSetDouble    widget.Clickable
@@ -2178,6 +2185,9 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		a.Theme != b.Theme ||
 		a.DisableHWAccel != b.DisableHWAccel ||
 		a.ProxyMode != b.ProxyMode ||
+		a.SilentAdmin != b.SilentAdmin ||
+		a.AutoStart != b.AutoStart ||
+		a.AutoStartOpenUI != b.AutoStartOpenUI ||
 		a.UIFontFamily != b.UIFontFamily ||
 		a.ShowClock != b.ShowClock ||
 		a.AudioDeviceID != b.AudioDeviceID ||

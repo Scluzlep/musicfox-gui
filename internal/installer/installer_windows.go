@@ -24,6 +24,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 const (
@@ -38,16 +39,17 @@ const (
 )
 
 type InstallOptions struct {
-	InstallDir      string
-	SetupExePath    string
-	StartMenuDir    string
-	DesktopDir      string
-	PayloadZip      []byte
-	CreateStartMenu bool
-	CreateDesktop   bool
-	RegisterWindows bool
-	SkipStopDaemon  bool
-	OnProgress      func(pct int, msg string)
+	InstallDir          string
+	SetupExePath        string
+	StartMenuDir        string
+	DesktopDir          string
+	PayloadZip          []byte
+	CreateStartMenu     bool
+	CreateDesktop       bool
+	RegisterWindows     bool
+	RegisterSilentAdmin bool
+	SkipStopDaemon      bool
+	OnProgress          func(pct int, msg string)
 }
 
 type UninstallOptions struct {
@@ -273,6 +275,31 @@ func Install(opts InstallOptions) error {
 		}
 	}
 
+	if opts.RegisterSilentAdmin {
+		reportProgress(opts.OnProgress, 97, "正在配置无感提权服务...")
+		coreExe := filepath.Join(absInstallDir, "musicfox-core.exe")
+		if _, statErr := os.Stat(coreExe); statErr == nil {
+			var wantAutoStart bool
+			if dir := appDataConfigDir(); dir != "" {
+				var existing config.Config
+				if readErr := config.ReadJSON(filepath.Join(dir, "config.json"), &existing); readErr == nil {
+					wantAutoStart = existing.AutoStart
+				}
+			}
+			if !win32.IsSilentElevationTaskReady(coreExe, wantAutoStart) {
+				var taskErr error
+				if win32.IsElevated() {
+					taskErr = win32.RegisterSilentElevationTask(coreExe, "", wantAutoStart)
+				} else {
+					taskErr = win32.RunSetupTaskElevated(coreExe, wantAutoStart)
+				}
+				if taskErr == nil && wantAutoStart {
+					_ = win32.SetRegistryAutoStart(false, "")
+				}
+			}
+		}
+	}
+
 	reportProgress(opts.OnProgress, 100, "安装完成！")
 	return nil
 }
@@ -316,6 +343,21 @@ func Uninstall(opts UninstallOptions) error {
 	if !opts.SkipStopDaemon {
 		reportProgress(opts.OnProgress, 10, "正在停止运行中的 MusicFox...")
 		stopRunningDaemon(absInstallDir)
+	}
+
+	if opts.RegisterWindows {
+		reportProgress(opts.OnProgress, 22, "正在清理自启动与系统任务...")
+		_ = win32.SetRegistryAutoStart(false, "")
+		if st, qErr := win32.QuerySilentElevationTask(); qErr == nil && st.Exists && (opts.PurgeData || isPathInsideDir(st.Command, absInstallDir)) {
+			if win32.IsElevated() {
+				_ = win32.UnregisterSilentElevationTask()
+			} else {
+				coreExe := filepath.Join(absInstallDir, "musicfox-core.exe")
+				if _, statErr := os.Stat(coreExe); statErr == nil {
+					_ = win32.RunRemoveTaskElevated(coreExe)
+				}
+			}
+		}
 	}
 
 	// Remove core application binaries before deleting shortcuts and Windows registry metadata

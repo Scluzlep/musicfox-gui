@@ -223,6 +223,9 @@ type PlayerSnapshot struct {
 	CacheFiles          int                  `json:"cache_files"`
 	Hotkeys             config.HotkeysConfig `json:"hotkeys"`
 	IsAdmin             bool                 `json:"is_admin"`
+	SilentAdmin         bool                 `json:"silent_admin"`
+	AutoStart           bool                 `json:"auto_start"`
+	AutoStartOpenUI     bool                 `json:"auto_start_open_ui"`
 	StatusNote          string               `json:"status_note,omitempty"`
 	User                *UserProfile         `json:"user,omitempty"`
 	LikeVer             uint64               `json:"like_ver,omitempty"`
@@ -274,6 +277,9 @@ type ControlRequest struct {
 	CacheMaxMB          *int64                `json:"cache_max_mb,omitempty"`
 	HotkeyAction        string                `json:"hotkey_action,omitempty"`
 	Hotkey              *config.HotkeyBinding `json:"hotkey,omitempty"`
+	SilentAdmin         *bool                 `json:"silent_admin,omitempty"`
+	AutoStart           *bool                 `json:"auto_start,omitempty"`
+	AutoStartOpenUI     *bool                 `json:"auto_start_open_ui,omitempty"`
 }
 
 type QRStartResponse struct {

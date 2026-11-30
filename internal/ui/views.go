@@ -1952,6 +1952,66 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 							)
 						})
 					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "开机自启", func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnAutoStartOff, "关闭", !snap.AutoStart, func() {
+										fa := false
+										a.sendControl(protocol.ControlRequest{Action: "set_auto_start", AutoStart: &fa})
+									})
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnAutoStartOn, "开启", snap.AutoStart, func() {
+										tr := true
+										a.sendControl(protocol.ControlRequest{Action: "set_auto_start", AutoStart: &tr})
+									})
+								}),
+							)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "自启行为", func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnAutoStartSilent, "静默驻留托盘", !snap.AutoStartOpenUI, func() {
+										fa := false
+										a.sendControl(protocol.ControlRequest{Action: "set_auto_start_open_ui", AutoStartOpenUI: &fa})
+									})
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnAutoStartOpenUI, "打开主界面", snap.AutoStartOpenUI, func() {
+										tr := true
+										a.sendControl(protocol.ControlRequest{Action: "set_auto_start_open_ui", AutoStartOpenUI: &tr})
+									})
+								}),
+							)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.settingsRow(gtx, v.pal, "无感提权服务", func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnSilentAdminOn, "开启 (免 UAC)", snap.SilentAdmin, func() {
+										tr := true
+										a.sendControl(protocol.ControlRequest{Action: "set_silent_admin", SilentAdmin: &tr})
+									})
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.segOptionButton(gtx, v.pal, &a.btnSilentAdminOff, "关闭", !snap.SilentAdmin, func() {
+										fa := false
+										a.sendControl(protocol.ControlRequest{Action: "set_silent_admin", SilentAdmin: &fa})
+									})
+								}),
+							)
+						})
+					}),
 				)
 			})
 		},
@@ -2202,22 +2262,44 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 		},
 		func(gtx layout.Context) layout.Dimensions {
 			return a.settingsCardWithHeaderExtra(gtx, v.pal, "快捷键", func(gtx layout.Context) layout.Dimensions {
-				txt := "未提权"
-				bg := v.pal.CardHover
-				fg := v.pal.Muted
-				if snap.IsAdmin {
-					txt = "已提权"
-					bg = color.NRGBA{R: v.pal.Success.R, G: v.pal.Success.G, B: v.pal.Success.B, A: 36}
-					fg = v.pal.Success
-				}
-				return drawBox(gtx, gtx.Dp(unit.Dp(12)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						lbl := material.Label(a.th, unit.Sp(11), txt)
-						lbl.Font.Weight = font.SemiBold
-						lbl.Color = fg
-						lbl.MaxLines = 1
-						return lbl.Layout(gtx)
+				if snap.IsAdmin && snap.SilentAdmin {
+					bg := color.NRGBA{R: v.pal.Success.R, G: v.pal.Success.G, B: v.pal.Success.B, A: 36}
+					return drawBox(gtx, gtx.Dp(unit.Dp(12)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							lbl := material.Label(a.th, unit.Sp(11), "已提权 · 无感服务")
+							lbl.Font.Weight = font.SemiBold
+							lbl.Color = v.pal.Success
+							lbl.MaxLines = 1
+							return lbl.Layout(gtx)
+						})
 					})
+				}
+				if snap.IsAdmin {
+					bg := color.NRGBA{R: v.pal.Success.R, G: v.pal.Success.G, B: v.pal.Success.B, A: 36}
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return drawBox(gtx, gtx.Dp(unit.Dp(12)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Label(a.th, unit.Sp(11), "已提权")
+									lbl.Font.Weight = font.SemiBold
+									lbl.Color = v.pal.Success
+									lbl.MaxLines = 1
+									return lbl.Layout(gtx)
+								})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.pillButton(gtx, v.pal, &a.btnHotkeyElevate, "保存为无感服务", false, func() {
+								tr := true
+								a.sendControl(protocol.ControlRequest{Action: "set_silent_admin", SilentAdmin: &tr})
+							})
+						}),
+					)
+				}
+				return a.pillButton(gtx, v.pal, &a.btnHotkeyElevate, "未提权 · 点击开启无感提权", false, func() {
+					tr := true
+					a.sendControl(protocol.ControlRequest{Action: "set_silent_admin", SilentAdmin: &tr})
 				})
 			}, func(gtx layout.Context) layout.Dimensions {
 				var rows []layout.FlexChild

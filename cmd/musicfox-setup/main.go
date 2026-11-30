@@ -35,15 +35,16 @@ import (
 var payloadZip []byte
 
 type cliConfig struct {
-	silent       bool
-	uninstall    bool
-	launch       bool
-	installDir   string
-	startMenuDir string
-	desktopDir   string
-	noRegister   bool
-	noShortcuts  bool
-	purgeData    bool
+	silent        bool
+	uninstall     bool
+	launch        bool
+	installDir    string
+	startMenuDir  string
+	desktopDir    string
+	noRegister    bool
+	noShortcuts   bool
+	noSilentAdmin bool
+	purgeData     bool
 }
 
 func stripSurroundingQuotes(s string) string {
@@ -72,6 +73,8 @@ func parseCLIArgs(args []string, exePath string) cliConfig {
 			cfg.noRegister = true
 		case lower == "--no-shortcuts" || lower == "-no-shortcuts":
 			cfg.noShortcuts = true
+		case lower == "--no-silent-admin" || lower == "-no-silent-admin":
+			cfg.noSilentAdmin = true
 		case lower == "--purge-data" || lower == "-purge-data":
 			cfg.purgeData = true
 		case strings.HasPrefix(lower, "/d="):
@@ -113,14 +116,15 @@ func main() {
 			installDir = installer.PreferredInstallDir()
 		}
 		err := installer.Install(installer.InstallOptions{
-			InstallDir:      installDir,
-			SetupExePath:    exePath,
-			StartMenuDir:    cli.startMenuDir,
-			DesktopDir:      cli.desktopDir,
-			PayloadZip:      payloadZip,
-			CreateStartMenu: !cli.noShortcuts,
-			CreateDesktop:   !cli.noShortcuts,
-			RegisterWindows: !cli.noRegister,
+			InstallDir:          installDir,
+			SetupExePath:        exePath,
+			StartMenuDir:        cli.startMenuDir,
+			DesktopDir:          cli.desktopDir,
+			PayloadZip:          payloadZip,
+			CreateStartMenu:     !cli.noShortcuts,
+			CreateDesktop:       !cli.noShortcuts,
+			RegisterWindows:     !cli.noRegister,
+			RegisterSilentAdmin: !cli.noSilentAdmin,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "install failed: %v\n", err)
@@ -287,9 +291,10 @@ type wizardApp struct {
 	btnBrowse    widget.Clickable
 	btnCancel    widget.Clickable
 	btnAction    widget.Clickable
-	chkStartMenu widget.Bool
-	chkDesktop   widget.Bool
-	chkLaunch    widget.Bool
+	chkStartMenu   widget.Bool
+	chkDesktop     widget.Bool
+	chkSilentAdmin widget.Bool
+	chkLaunch      widget.Bool
 
 	browsing atomic.Bool
 
@@ -316,9 +321,9 @@ func runWizardGUI(cli cliConfig, exePath string) {
 		w := new(app.Window)
 		w.Option(
 			app.Title("MusicFox 安装程序"),
-			app.Size(unit.Dp(520), unit.Dp(380)),
-			app.MinSize(unit.Dp(520), unit.Dp(380)),
-			app.MaxSize(unit.Dp(520), unit.Dp(380)),
+			app.Size(unit.Dp(520), unit.Dp(416)),
+			app.MinSize(unit.Dp(520), unit.Dp(416)),
+			app.MaxSize(unit.Dp(520), unit.Dp(416)),
 		)
 
 		wa := &wizardApp{
@@ -333,6 +338,7 @@ func runWizardGUI(cli cliConfig, exePath string) {
 		wa.dirEditor.SetText(initDir)
 		wa.chkStartMenu.Value = true
 		wa.chkDesktop.Value = true
+		wa.chkSilentAdmin.Value = !cli.noSilentAdmin
 		wa.chkLaunch.Value = true
 
 		var ops op.Ops
@@ -483,6 +489,7 @@ func (w *wizardApp) layoutOptions(gtx layout.Context) layout.Dimensions {
 	}{
 		{&w.chkStartMenu, "创建开始菜单快捷方式 (推荐，支持系统媒体控制 SMTC)"},
 		{&w.chkDesktop, "创建桌面快捷方式"},
+		{&w.chkSilentAdmin, "注册无感提权服务 (推荐，免 UAC 弹窗支持游戏/全局快捷键)"},
 		{&w.chkLaunch, "安装完成后立即启动 MusicFox"},
 	}
 	var children []layout.FlexChild
@@ -605,12 +612,13 @@ func (w *wizardApp) startInstall() {
 	}
 
 	opts := installer.InstallOptions{
-		InstallDir:      dir,
-		SetupExePath:    w.exePath,
-		PayloadZip:      payloadZip,
-		CreateStartMenu: w.chkStartMenu.Value,
-		CreateDesktop:   w.chkDesktop.Value,
-		RegisterWindows: !w.noRegister,
+		InstallDir:          dir,
+		SetupExePath:        w.exePath,
+		PayloadZip:          payloadZip,
+		CreateStartMenu:     w.chkStartMenu.Value,
+		CreateDesktop:       w.chkDesktop.Value,
+		RegisterWindows:     !w.noRegister,
+		RegisterSilentAdmin: w.chkSilentAdmin.Value,
 		OnProgress: func(pct int, msg string) {
 			w.mu.Lock()
 			w.progressPct = pct

@@ -723,3 +723,59 @@ func TestCoreFlagsHTTPPostGuardsLogoutLikesAndStreamError(t *testing.T) {
 		t.Fatalf("expected playOrResume after tail stop to restart at index 0, got idx=%d endedTail=%v", restartedIdx, endedAfterRestart)
 	}
 }
+
+func TestParseCoreFlagsTaskAndAutoStartOptions(t *testing.T) {
+	f := parseCoreFlags([]string{
+		"--setup-task",
+		"--remove-task",
+		"--from-task",
+		"--autostart",
+		"--auto-start=true",
+		"--user-sid=S-1-5-21-1-2-3-1001",
+		"--elevated-relaunch",
+		"--wait-pid=42",
+		`--data-dir=C:\Temp\mf`,
+		"--reopen-ui",
+	})
+	if !f.setupTask || !f.removeTask || !f.fromTask || !f.autoStartLaunch || !f.taskAutoStart || !f.elevatedRelaunch || !f.reopenUI {
+		t.Fatalf("unexpected boolean flags parsed: %+v", f)
+	}
+	if f.waitPID != 42 || f.dataDir != `C:\Temp\mf` || f.userSID != "S-1-5-21-1-2-3-1001" {
+		t.Fatalf("unexpected value flags parsed: %+v", f)
+	}
+}
+
+func TestAutoStartOpenUIPersistenceAndSnapshot(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	initSnap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initSnap.AutoStartOpenUI {
+		t.Fatalf("expected AutoStartOpenUI default false (silent tray), got true")
+	}
+
+	tr := true
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:          "set_auto_start_open_ui",
+		AutoStartOpenUI: &tr,
+	}); err != nil {
+		t.Fatalf("set_auto_start_open_ui(true): %v", err)
+	}
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.AutoStartOpenUI {
+		t.Fatalf("expected AutoStartOpenUI=true in snapshot")
+	}
+	if !config.LoadConfig().AutoStartOpenUI {
+		t.Fatalf("expected AutoStartOpenUI=true persisted to config.json")
+	}
+}

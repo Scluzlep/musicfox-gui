@@ -217,7 +217,7 @@ func (t *trayManager) showMenu() {
 
 	addItem(mfSeparator, 0, "")
 	if IsElevated() {
-		addItem(mfString|mfChecked|mfGrayed, cmdRunAsAdmin, "管理员权限")
+		addItem(mfString|mfChecked|mfGrayed, cmdRunAsAdmin, "管理员权限 (已生效)")
 	} else {
 		addItem(mfString, cmdRunAsAdmin, "管理员权限")
 	}
@@ -276,7 +276,7 @@ func (t *trayManager) handleCommand(id uint16) {
 	case cmdRunAsAdmin:
 		if !IsElevated() {
 			go func() {
-				if err := RestartAsAdmin(); err == nil && t.cb.OnQuit != nil {
+				if err := EnableSilentAdminAndRelaunch(t.cfg.AutoStart); err == nil && t.cb.OnQuit != nil {
 					t.cb.OnQuit()
 				}
 			}()

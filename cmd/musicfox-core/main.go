@@ -66,6 +66,8 @@ type coreService struct {
 	uiStartedAt      time.Time
 	uiOpening        bool
 	hotkeySuspendGen uint64
+	silentAdmin      bool
+	autoStartActual  bool
 
 	saveQueueOnce sync.Once
 	saveQueueCh   chan struct{}
@@ -77,6 +79,12 @@ type coreFlags struct {
 	waitPID          int
 	dataDir          string
 	reopenUI         bool
+	setupTask        bool
+	removeTask       bool
+	fromTask         bool
+	autoStartLaunch  bool
+	taskAutoStart    bool
+	userSID          string
 }
 
 func parseCoreFlags(args []string) coreFlags {
@@ -87,8 +95,15 @@ func parseCoreFlags(args []string) coreFlags {
 	fs.IntVar(&out.waitPID, "wait-pid", 0, "")
 	fs.StringVar(&out.dataDir, "data-dir", "", "")
 	fs.BoolVar(&out.reopenUI, "reopen-ui", false, "")
+	fs.BoolVar(&out.setupTask, "setup-task", false, "")
+	fs.BoolVar(&out.removeTask, "remove-task", false, "")
+	fs.BoolVar(&out.fromTask, "from-task", false, "")
+	fs.BoolVar(&out.autoStartLaunch, "autostart", false, "")
+	fs.BoolVar(&out.taskAutoStart, "auto-start", false, "")
+	fs.StringVar(&out.userSID, "user-sid", "", "")
 	_ = fs.Parse(args)
 	out.dataDir = strings.TrimSpace(out.dataDir)
+	out.userSID = strings.TrimSpace(out.userSID)
 	return out
 }
 
@@ -118,6 +133,30 @@ func main() {
 	flags := parseCoreFlags(os.Args[1:])
 	if flags.dataDir != "" {
 		_ = os.Setenv("MUSICFOX_DATA_DIR", flags.dataDir)
+	}
+
+	if flags.removeTask {
+		if err := win32.UnregisterSilentElevationTask(); err != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	if flags.setupTask {
+		coreExe, exeErr := os.Executable()
+		if exeErr != nil {
+			if !flags.elevatedRelaunch {
+				os.Exit(1)
+			}
+		} else if regErr := win32.RegisterSilentElevationTask(coreExe, flags.userSID, flags.taskAutoStart); regErr != nil {
+			if !flags.elevatedRelaunch {
+				os.Exit(1)
+			}
+		} else if flags.taskAutoStart {
+			_ = win32.SetRegistryAutoStart(false, "")
+		}
+		if !flags.elevatedRelaunch {
+			os.Exit(0)
+		}
 	}
 
 	if flags.elevatedRelaunch {
@@ -189,6 +228,7 @@ func main() {
 	_ = svc.player.SetOutputConfig(cfg.AudioDeviceID, cfg.AudioEnhancements)
 
 	svc.initCacheDir(&cfg)
+	svc.syncStartupStatus()
 
 	go func() {
 		targetExe := resolveIdentityExe()
@@ -267,7 +307,8 @@ func main() {
 		_ = svc.server.Serve(ln)
 	}()
 	go svc.tickerLoop()
-	if flags.reopenUI {
+	shouldOpenUI := flags.reopenUI || ((flags.autoStartLaunch || (flags.fromTask && svc.isAutoStartEnabled())) && svc.isAutoStartOpenUI())
+	if shouldOpenUI {
 		go svc.openUI()
 	}
 
@@ -702,6 +743,9 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		CacheFiles:          cacheStats.Files,
 		Hotkeys:             s.cfg.Hotkeys,
 		IsAdmin:             win32.IsElevated(),
+		SilentAdmin:         s.silentAdmin,
+		AutoStart:           s.autoStartActual,
+		AutoStartOpenUI:     s.cfg.AutoStartOpenUI,
 		StatusNote:          s.statusNote,
 		User:                userCopy,
 		LikeVer:             s.likeVer,
@@ -1949,12 +1993,166 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			mgr.ApplyConfig(cfg)
 		}
 		s.broadcastSnapshot()
+	case "set_auto_start":
+		if req.AutoStart == nil {
+			return fmt.Errorf("missing auto_start")
+		}
+		want := *req.AutoStart
+		coreExe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		silentInstalled := win32.IsSilentElevationTaskInstalledFor(coreExe)
+		if silentInstalled {
+			if win32.IsElevated() {
+				if err := win32.RegisterSilentElevationTask(coreExe, "", want); err != nil {
+					return err
+				}
+			} else {
+				if err := win32.RunSetupTaskElevated(coreExe, want); err != nil {
+					if win32.IsUserCancelledError(err) {
+						return fmt.Errorf("已取消 UAC 授权")
+					}
+					return err
+				}
+			}
+			_ = win32.SetRegistryAutoStart(false, "")
+		} else {
+			if err := win32.SetRegistryAutoStart(want, coreExe); err != nil {
+				return err
+			}
+		}
+		s.mu.Lock()
+		s.cfg.AutoStart = want
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		s.syncStartupStatus()
+		s.broadcastSnapshot()
+	case "set_auto_start_open_ui":
+		if req.AutoStartOpenUI == nil {
+			return fmt.Errorf("missing auto_start_open_ui")
+		}
+		s.mu.Lock()
+		s.cfg.AutoStartOpenUI = *req.AutoStartOpenUI
+		cfg := s.cfg
+		s.mu.Unlock()
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "set_silent_admin":
+		if req.SilentAdmin == nil {
+			return fmt.Errorf("missing silent_admin")
+		}
+		want := *req.SilentAdmin
+		coreExe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		s.mu.RLock()
+		wantAutoStart := s.autoStartActual || s.cfg.AutoStart
+		s.mu.RUnlock()
+		if want {
+			if win32.IsElevated() {
+				if err := win32.RegisterSilentElevationTask(coreExe, "", wantAutoStart); err != nil {
+					return err
+				}
+				_ = win32.SetRegistryAutoStart(false, "")
+				s.syncStartupStatus()
+				s.broadcastSnapshot()
+			} else {
+				if err := win32.EnableSilentAdminAndRelaunch(wantAutoStart); err != nil {
+					if win32.IsUserCancelledError(err) {
+						return fmt.Errorf("已取消 UAC 授权")
+					}
+					return err
+				}
+			}
+		} else {
+			if win32.IsElevated() {
+				if err := win32.UnregisterSilentElevationTask(); err != nil {
+					return err
+				}
+			} else if win32.IsSilentElevationTaskInstalledFor(coreExe) {
+				if err := win32.RunRemoveTaskElevated(coreExe); err != nil {
+					if win32.IsUserCancelledError(err) {
+						return fmt.Errorf("已取消 UAC 授权")
+					}
+					return err
+				}
+			}
+			if wantAutoStart {
+				_ = win32.SetRegistryAutoStart(true, coreExe)
+			}
+			s.syncStartupStatus()
+			s.broadcastSnapshot()
+		}
+	case "restart_admin":
+		if !win32.IsElevated() {
+			if err := win32.RestartAsAdmin(); err != nil {
+				if win32.IsUserCancelledError(err) {
+					return fmt.Errorf("已取消 UAC 授权")
+				}
+				return err
+			}
+		}
 	case "open_ui":
 		s.openUI()
 	case "quit":
 		s.shutdown()
 	}
 	return nil
+}
+
+func (s *coreService) isAutoStartEnabled() bool {
+	s.mu.RLock()
+	enabled := s.autoStartActual
+	s.mu.RUnlock()
+	return enabled
+}
+
+func (s *coreService) isAutoStartOpenUI() bool {
+	s.mu.RLock()
+	openUI := s.cfg.AutoStartOpenUI
+	s.mu.RUnlock()
+	return openUI
+}
+
+func (s *coreService) syncStartupStatus() {
+	coreExe, err := os.Executable()
+	if err != nil || strings.TrimSpace(coreExe) == "" {
+		return
+	}
+	st, qErr := win32.QuerySilentElevationTask()
+	silentInstalled := qErr == nil && st.Exists && st.Enabled && st.RunHighest && st.HasEventTrigger && win32.SameExePath(st.Command, coreExe)
+	regEnabled := win32.IsRegistryAutoStartEnabledFor(coreExe)
+
+	s.mu.RLock()
+	cfgAuto := s.cfg.AutoStart
+	s.mu.RUnlock()
+
+	actualAuto := regEnabled
+	if silentInstalled {
+		actualAuto = st.HasLogonTrigger
+		if cfgAuto != st.HasLogonTrigger && win32.IsElevated() {
+			if regErr := win32.RegisterSilentElevationTask(coreExe, "", cfgAuto); regErr == nil {
+				actualAuto = cfgAuto
+			}
+		}
+		if regEnabled {
+			_ = win32.SetRegistryAutoStart(false, "")
+		}
+	}
+
+	s.mu.Lock()
+	changed := s.cfg.AutoStart != actualAuto
+	s.silentAdmin = silentInstalled
+	s.autoStartActual = actualAuto
+	s.cfg.AutoStart = actualAuto
+	cfg := s.cfg
+	s.mu.Unlock()
+	if changed {
+		_ = config.SaveConfig(cfg)
+	}
 }
 
 func clearConflictingHotkey(hk *config.HotkeysConfig, keepAction string, target config.HotkeyBinding) {

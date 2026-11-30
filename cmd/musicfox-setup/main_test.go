@@ -22,6 +22,12 @@ func TestParseCLIArgsLaunch(t *testing.T) {
 	if cfg := parseCLIArgs([]string{"--dir", `"D:\Apps\MusicFox"`}, ""); cfg.installDir != `D:\Apps\MusicFox` {
 		t.Fatalf("expected quotes stripped for --dir arg pair, got %+v", cfg)
 	}
+	if cfg := parseCLIArgs(nil, ""); cfg.noSilentAdmin {
+		t.Fatalf("expected noSilentAdmin=false (register silent admin by default)")
+	}
+	if cfg := parseCLIArgs([]string{"--no-silent-admin"}, ""); !cfg.noSilentAdmin {
+		t.Fatalf("expected --no-silent-admin to set noSilentAdmin=true, got %+v", cfg)
+	}
 	if config.AppVersion == "" {
 		t.Fatal("expected non-empty config.AppVersion")
 	}

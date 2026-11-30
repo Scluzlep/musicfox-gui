@@ -117,3 +117,41 @@ func CreateShortcutWithAUMID(shortcutPath, targetExe, args, workDir, desc, iconP
 func EnsureAppIdentity(aumid, displayName, targetExe, iconPath string) {}
 
 func IsSystemDarkMode() bool { return false }
+
+type TaskStatus struct {
+	Exists          bool
+	Enabled         bool
+	Command         string
+	Arguments       string
+	RunHighest      bool
+	HasLogonTrigger bool
+	HasEventTrigger bool
+}
+
+func SameExePath(a, b string) bool { return false }
+
+func CurrentUserSID() (string, error) { return "", nil }
+
+func QuerySilentElevationTask() (TaskStatus, error) { return TaskStatus{}, nil }
+
+func IsSilentElevationTaskInstalledFor(coreExe string) bool { return false }
+
+func IsSilentElevationTaskReady(coreExe string, wantAutoStart bool) bool { return false }
+
+func RegisterSilentElevationTask(coreExe, userSID string, autoStart bool) error { return nil }
+
+func UnregisterSilentElevationTask() error { return nil }
+
+func TriggerSilentElevationTask() error { return nil }
+
+func SetRegistryAutoStart(enable bool, coreExe string) error { return nil }
+
+func IsRegistryAutoStartEnabledFor(coreExe string) bool { return false }
+
+func IsUserCancelledError(err error) bool { return false }
+
+func RunSetupTaskElevated(coreExe string, autoStart bool) error { return nil }
+
+func RunRemoveTaskElevated(coreExe string) error { return nil }
+
+func EnableSilentAdminAndRelaunch(autoStart bool) error { return nil }

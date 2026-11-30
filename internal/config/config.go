@@ -66,6 +66,8 @@ type Config struct {
 	AccentColor       string        `json:"accent_color"`         // "default" | "system" | "akari" | ... | "#RRGGBB"
 	DisableHWAccel    bool          `json:"disable_hw_accel"`     // false (default) | true
 	ProxyMode         string        `json:"proxy_mode"`           // "direct" (default) | "system"
+	AutoStart         bool          `json:"auto_start"`           // false (default) | true
+	AutoStartOpenUI   bool          `json:"auto_start_open_ui"`   // false (default: silent tray) | true (open main UI on autostart)
 	UIFontFamily      string        `json:"ui_font_family"`       // "" (default: Barlow + Microsoft YaHei UI)
 	UIFontWeight      int           `json:"ui_font_weight"`       // 300 | 400 | 500 | 600 | 700
 	UIFontSize        int           `json:"ui_font_size"`         // 12..18 (default 14)
