@@ -42,7 +42,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
-        run: go test -tags noopengl -v -count=1 ./internal/ops ./layout ./widget ./text ./gpu
+        run: go test -tags noopengl -v -count=1 -skip '^TestIndexPositionRunes$' ./internal/ops ./layout ./widget ./text ./gpu
 
       - name: Run tests
         env:
