@@ -33,13 +33,48 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $unmLatest = (go list -m -json github.com/go-musicfox/UnblockNeteaseMusic@latest | ConvertFrom-Json).Version
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($unmLatest)) {
-            throw "Failed to resolve latest github.com/go-musicfox/UnblockNeteaseMusic version"
+          function Get-CurrentModuleVersion([string]$modPath) {
+            $json = go list -m -json $modPath | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $null -eq $json) {
+              throw "Failed to resolve current version for $modPath"
+            }
+            $ver = if ($null -ne $json.Replace -and -not [string]::IsNullOrWhiteSpace($json.Replace.Version)) {
+              $json.Replace.Version
+            } else {
+              $json.Version
+            }
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+              throw "Empty current version for $modPath"
+            }
+            return $ver
           }
-          $winrtLatest = (go list -m -json github.com/go-musicfox/winrt-go@latest | ConvertFrom-Json).Version
-          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($winrtLatest)) {
-            throw "Failed to resolve latest github.com/go-musicfox/winrt-go version"
+          function Get-LatestModuleVersion([string]$modPath) {
+            $json = go list -m -json "$modPath@latest" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0 -or $null -eq $json -or [string]::IsNullOrWhiteSpace($json.Version)) {
+              throw "Failed to resolve latest version for $modPath"
+            }
+            return $json.Version
+          }
+
+          $nmCur = Get-CurrentModuleVersion "github.com/go-musicfox/netease-music"
+          $nmLatest = Get-LatestModuleVersion "github.com/go-musicfox/netease-music"
+          $unmCur = Get-CurrentModuleVersion "github.com/cnsilvan/UnblockNeteaseMusic"
+          $unmLatest = Get-LatestModuleVersion "github.com/go-musicfox/UnblockNeteaseMusic"
+          $reqCur = Get-CurrentModuleVersion "github.com/go-musicfox/requests"
+          $reqLatest = Get-LatestModuleVersion "github.com/go-musicfox/requests"
+          $winrtCur = Get-CurrentModuleVersion "github.com/saltosystems/winrt-go"
+          $winrtLatest = Get-LatestModuleVersion "github.com/go-musicfox/winrt-go"
+
+          $updates = @()
+          if ($nmCur -ne $nmLatest) { $updates += "github.com/go-musicfox/netease-music: $nmCur -> $nmLatest" }
+          if ($unmCur -ne $unmLatest) { $updates += "github.com/go-musicfox/UnblockNeteaseMusic: $unmCur -> $unmLatest" }
+          if ($reqCur -ne $reqLatest) { $updates += "github.com/go-musicfox/requests: $reqCur -> $reqLatest" }
+          if ($winrtCur -ne $winrtLatest) { $updates += "github.com/go-musicfox/winrt-go: $winrtCur -> $winrtLatest" }
+
+          if ($updates.Count -eq 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "updated=false"
+            Write-Host "Upstream go-musicfox dependencies are already up to date (netease-music=$nmCur, UnblockNeteaseMusic=$unmCur, requests=$reqCur, winrt-go=$winrtCur)."
+            exit 0
           }
 
           go mod edit -replace="github.com/cnsilvan/UnblockNeteaseMusic=github.com/go-musicfox/UnblockNeteaseMusic@$unmLatest"
@@ -51,15 +86,7 @@ jobs:
           go mod tidy
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $changed = (git status --porcelain go.mod go.sum) | Out-String
-          if ([string]::IsNullOrWhiteSpace($changed)) {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "updated=false"
-            Write-Host "Upstream go-musicfox dependencies are already up to date."
-            exit 0
-          }
-
-          $diffLines = git diff go.mod | Select-String -Pattern '^[+-][^+-].*go-musicfox' | ForEach-Object { $_.Line }
-          $summary = if ($diffLines) { $diffLines -join "`n" } else { (git diff --stat go.mod go.sum) -join "`n" }
+          $summary = $updates -join "`n"
           Write-Host "Detected upstream updates:`n$summary"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "updated=true"
           $delim = "DEP_EOF_$($env:GITHUB_RUN_ID)"
@@ -177,15 +204,10 @@ jobs:
           $genContent = [regex]::Replace($genContent, 'flag\.String\("version",\s*"[^"]+"', "flag.String(`"version`", `"$newVer`"")
           [System.IO.File]::WriteAllText((Resolve-Path $genFile).Path, $genContent, $utf8NoBom)
 
-          $buildYml = ".github/workflows/build.yml"
-          $buildContent = [System.IO.File]::ReadAllText((Resolve-Path $buildYml).Path)
-          $buildContent = [regex]::Replace($buildContent, '\}\s*else\s*\{\s*"v[0-9]+\.[0-9]+\.[0-9]+"\s*\}', "} else { `"$newTag`" }")
-          [System.IO.File]::WriteAllText((Resolve-Path $buildYml).Path, $buildContent, $utf8NoBom)
-
           $readmePath = (Resolve-Path "README.md").Path
           $readme = [System.IO.File]::ReadAllText($readmePath)
           $readme = ([regex]'(?m)^# MusicFox v[0-9]+\.[0-9]+\.[0-9]+').Replace($readme, "# MusicFox $newTag", 1)
-          $bullets = ($env:DEP_SUMMARY -split "`r?`n" | Where-Object { $_ -match '^\+' } | ForEach-Object { "- 依赖同步：``$($_.Substring(1).Trim())``" }) -join "`n"
+          $bullets = ($env:DEP_SUMMARY -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $item = $_.Trim().TrimStart('+').Trim(); "- 依赖同步：``$item``" }) -join "`n"
           if ([string]::IsNullOrWhiteSpace($bullets)) {
             $bullets = "- 自动同步上游 ``go-musicfox`` 依赖并完成全量测试验证。"
           }
@@ -198,7 +220,7 @@ jobs:
 
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A
+          git add -A -- ':!.github'
           git commit -m "${newTag}: chore(deps): auto-update upstream go-musicfox dependencies [skip ci]"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git tag $newTag
