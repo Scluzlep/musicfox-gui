@@ -1268,3 +1268,133 @@ func TestEngineLoudnessBackgroundAnalysisOnCachedDownloadAndPrefetch(t *testing.
 		t.Fatalf("prefetch HasLoudness=false analyzed GetLoudness(9004) = (%+v, %v), want ~+6.0", infoC2, okC2)
 	}
 }
+
+func TestEngineLoudnessInstantEOFTinyStream(t *testing.T) {
+	// 0.45s 0 dBFS WAV (~79.4 KB < 96 KB waitForBytes threshold) hits io.EOF before markHeaderConfigured.
+	wavTiny := buildSineWAV(44100, []struct {
+		amp      float64
+		freqHz   float64
+		duration float64
+	}{{amp: 1.0, freqHz: 997, duration: 0.45}})
+	if len(wavTiny) <= 4096 || len(wavTiny) >= 96*1024 {
+		t.Fatalf("unexpected wavTiny size %d, want (4096, %d)", len(wavTiny), 96*1024)
+	}
+
+	// ~2.6s MP3 (~41.7 KB < 96 KB) with 180s fallbackDurationMs to verify deferred verifyCompleteDuration.
+	mp3Tiny := buildTestMP3(100)
+	if len(mp3Tiny) <= 4096 || len(mp3Tiny) >= 96*1024 {
+		t.Fatalf("unexpected mp3Tiny size %d, want (4096, %d)", len(mp3Tiny), 96*1024)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/tiny.wav":
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavTiny)
+		default:
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(mp3Tiny)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(1.0, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+	eng.SetLoudnessNormalization(true)
+
+	dlDone := make(chan struct{}, 2)
+	eng.SetOnDownloadComplete(func() {
+		select {
+		case dlDone <- struct{}{}:
+		default:
+		}
+	})
+
+	gen1 := eng.PreparePlay(450)
+	if err := eng.PlayTrackWithGen(gen1, 9010, "exhigh", 450, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/tiny.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			HasLoudness:   false,
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(tiny.wav) failed: %v", err)
+	}
+
+	select {
+	case <-dlDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onDownloadComplete on tiny stream")
+	}
+
+	wantGain := math.Pow(10.0, -14.0/20.0)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.GetLoudness(9010); ok {
+			eng.mu.Lock()
+			l := eng.loud
+			eng.mu.Unlock()
+			if l != nil && math.Abs(l.LinearGain()-wantGain) < 0.05 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	info, ok := eng.cache.GetLoudness(9010)
+	if !ok || math.Abs(info.GainDB-(-14.0)) > 0.3 {
+		t.Fatalf("tiny stream GetLoudness(9010) = (%+v, %v), want gain ~-14.0", info, ok)
+	}
+	eng.mu.Lock()
+	loud := eng.loud
+	eng.mu.Unlock()
+	if loud == nil || math.Abs(loud.LinearGain()-wantGain) > 0.05 {
+		t.Fatalf("expected hot-updated linear gain ~%v for tiny stream 9010, got %v", wantGain, loud)
+	}
+	samples, n, okDrain := sink.drainSamples(1024)
+	if !okDrain || n == 0 {
+		t.Fatalf("drainSamples(tiny.wav) = (%d, %v)", n, okDrain)
+	}
+	if p := maxAbsSample(samples); math.Abs(p-wantGain) > 0.03 {
+		t.Fatalf("tiny stream attenuated peak = %v, want ~%v", p, wantGain)
+	}
+
+	eng.Stop()
+	if _, ok := eng.cache.Lookup(9010, "exhigh"); !ok {
+		t.Fatal("expected tiny stream 9010 to be committed to cache after Stop")
+	}
+
+	// Truncated < 96 KB MP3 must still fail deferred verifyCompleteDuration and skip cache commit/loudness save.
+	gen2 := eng.PreparePlay(180000)
+	if err := eng.PlayTrackWithGen(gen2, 9011, "standard", 180000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/tiny-truncated.mp3",
+			Ext:           "mp3",
+			ActualQuality: "standard",
+			HasLoudness:   false,
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(tiny-truncated.mp3) failed: %v", err)
+	}
+	select {
+	case <-dlDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for onDownloadComplete on tiny truncated mp3")
+	}
+	eng.Stop()
+	if _, ok := eng.cache.Lookup(9011, "standard"); ok {
+		t.Fatal("expected tiny truncated MP3 9011 not to be cached")
+	}
+	if infoTrunc, okTrunc := eng.cache.GetLoudness(9011); okTrunc {
+		t.Fatalf("expected tiny truncated MP3 9011 not to persist loudness, got %+v", infoTrunc)
+	}
+}

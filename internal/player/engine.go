@@ -649,6 +649,7 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	}
 	pf := newProgressiveFileFromFile(tmpFile, resp.ContentLength)
 	pf.fallbackDurationMs = fallbackDurationMs
+	pf.deferComplete = true
 	if stem != "" {
 		pf.onAbort = e.cache.ReleaseActive
 	}
@@ -713,14 +714,13 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	}
 
 	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
-	pf.mu.Lock()
-	pf.formatKind = formatKind
+	var cacheTarget string
+	var onCommit func(tmpPath, targetDir, targetPath string)
 	if !stream.IsTrial && stem != "" && cacheDir != "" {
-		pf.cacheDir = cacheDir
-		pf.cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
-		pf.onCommit = e.cache.CommitTemp
+		cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
+		onCommit = e.cache.CommitTemp
 	}
-	pf.mu.Unlock()
+	pf.markHeaderConfigured(formatKind, cacheDir, cacheTarget, onCommit)
 
 	e.mu.Lock()
 	initSeekMs := e.pendingSeekMs
@@ -1638,6 +1638,8 @@ type progressiveFile struct {
 	eof                bool
 	dlErr              error
 	closed             bool
+	deferComplete      bool
+	completePending    bool
 	nonBlocking        atomic.Bool
 	stallTimeout       time.Duration
 	formatKind         string
@@ -1703,6 +1705,39 @@ func (p *progressiveFile) disableCommit() {
 	p.onCommit = nil
 	p.cacheTarget = ""
 	p.mu.Unlock()
+}
+
+func (p *progressiveFile) markHeaderConfigured(formatKind, cacheDir, cacheTarget string, onCommit func(tmpPath, targetDir, targetPath string)) {
+	p.mu.Lock()
+	p.formatKind = formatKind
+	if cacheTarget != "" {
+		p.cacheDir = cacheDir
+		p.cacheTarget = cacheTarget
+		p.onCommit = onCommit
+	}
+	p.deferComplete = false
+	runDeferred := p.completePending && !p.closed && p.dlErr == nil
+	onComplete := p.onComplete
+	p.completePending = false
+	if runDeferred {
+		p.activeIO++
+	}
+	p.mu.Unlock()
+
+	if runDeferred {
+		p.verifyCompleteDuration()
+		p.mu.Lock()
+		p.activeIO--
+		if p.closed && p.activeIO == 0 {
+			p.cond.Broadcast()
+		}
+		closed := p.closed
+		dlErr := p.dlErr
+		p.mu.Unlock()
+		if onComplete != nil && !closed && dlErr == nil {
+			go onComplete()
+		}
+	}
 }
 
 func (p *progressiveFile) endSize() (int64, error) {
@@ -1826,6 +1861,20 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 		}
 		if err != nil {
 			if err == io.EOF && !stalled.Load() {
+				p.mu.Lock()
+				if p.deferComplete {
+					if p.totalSize <= 0 {
+						p.totalSize = p.written
+					}
+					p.eof = true
+					if p.dlErr == nil && !p.closed {
+						p.completePending = true
+					}
+					p.cond.Broadcast()
+					p.mu.Unlock()
+					return
+				}
+				p.mu.Unlock()
 				p.verifyCompleteDuration()
 			}
 			var onComplete func()
@@ -2201,6 +2250,7 @@ func (p *progressiveFile) Close() error {
 		return nil
 	}
 	p.closed = true
+	p.completePending = false
 	p.cond.Broadcast()
 	for p.activeIO > 0 {
 		p.cond.Wait()
@@ -2619,12 +2669,7 @@ func (e *Engine) runPrefetch(
 	}
 
 	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
-	pf.mu.Lock()
-	pf.formatKind = formatKind
-	pf.cacheDir = cacheDir
-	pf.cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
-	pf.onCommit = e.cache.CommitTemp
-	pf.mu.Unlock()
+	pf.markHeaderConfigured(formatKind, cacheDir, filepath.Join(cacheDir, stem+"."+formatKind), e.cache.CommitTemp)
 
 	<-consumeDone
 
@@ -2658,6 +2703,8 @@ func (e *Engine) runPrefetch(
 				}
 			}
 		}
+	} else {
+		pf.disableCommit()
 	}
 	_ = pf.Close()
 }

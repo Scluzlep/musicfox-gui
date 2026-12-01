@@ -648,31 +648,20 @@ func transformRect(t f32.Affine2D, r image.Rectangle) windows.Rect {
 // hitTest returns the non-client area hit by the point, needed to
 // process WM_NCHITTEST.
 func (w *window) hitTest(x, y int) uintptr {
-	if w.config.Mode == Windowed {
+	resizable := w.config.MaxSize == (image.Point{}) || w.config.MinSize != w.config.MaxSize
+	if w.config.Mode == Windowed && resizable {
 		// Check for resize handle before system actions; otherwise it can be impossible to
 		// resize a custom-decorations window when the system move area is flush with the
 		// edge of the window.
-		top := y <= w.borderSize.Y
-		bottom := y >= w.config.Size.Y-w.borderSize.Y
-		left := x <= w.borderSize.X
-		right := x >= w.config.Size.X-w.borderSize.X
-		switch {
-		case top && left:
-			return windows.HTTOPLEFT
-		case top && right:
-			return windows.HTTOPRIGHT
-		case bottom && left:
-			return windows.HTBOTTOMLEFT
-		case bottom && right:
-			return windows.HTBOTTOMRIGHT
-		case top:
-			return windows.HTTOP
-		case bottom:
-			return windows.HTBOTTOM
-		case left:
-			return windows.HTLEFT
-		case right:
-			return windows.HTRIGHT
+		dpi := w.lastDPI
+		if dpi <= 0 && w.hwnd != 0 {
+			dpi = windows.GetWindowDPI(w.hwnd)
+		}
+		if dpi <= 0 {
+			dpi = 96
+		}
+		if ht := hitTestResizeBorder(x, y, w.config.Size, w.borderSize, dpi); ht != 0 {
+			return ht
 		}
 	}
 	p := f32.Pt(float32(x), float32(y))
@@ -680,6 +669,53 @@ func (w *window) hitTest(x, y int) uintptr {
 		return windows.HTCAPTION
 	}
 	return windows.HTCLIENT
+}
+
+// hitTestResizeBorder resolves resize border hit-testing for frameless windows using
+// DPI-scaled outer edges and L-shaped corner arms. Returns 0 outside the outer rim.
+func hitTestResizeBorder(x, y int, size, borderSize image.Point, dpi int) uintptr {
+	if size.X <= 0 || size.Y <= 0 {
+		return 0
+	}
+	if dpi <= 0 {
+		dpi = 96
+	}
+	edgeW := max(borderSize.X, (6*dpi+48)/96)
+	edgeH := max(borderSize.Y, (6*dpi+48)/96)
+	cornerW := min(max(edgeW*2, (18*dpi+48)/96), max(edgeW, size.X/3))
+	cornerH := min(max(edgeH*2, (18*dpi+48)/96), max(edgeH, size.Y/3))
+
+	onTop := y <= edgeH
+	onBottom := y >= size.Y-edgeH
+	onLeft := x <= edgeW
+	onRight := x >= size.X-edgeW
+	if !onTop && !onBottom && !onLeft && !onRight {
+		return 0
+	}
+
+	nearTop := y <= cornerH
+	nearBottom := y >= size.Y-cornerH
+	nearLeft := x <= cornerW
+	nearRight := x >= size.X-cornerW
+	switch {
+	case (onTop && nearLeft) || (onLeft && nearTop):
+		return windows.HTTOPLEFT
+	case (onTop && nearRight) || (onRight && nearTop):
+		return windows.HTTOPRIGHT
+	case (onBottom && nearLeft) || (onLeft && nearBottom):
+		return windows.HTBOTTOMLEFT
+	case (onBottom && nearRight) || (onRight && nearBottom):
+		return windows.HTBOTTOMRIGHT
+	case onTop:
+		return windows.HTTOP
+	case onBottom:
+		return windows.HTBOTTOM
+	case onLeft:
+		return windows.HTLEFT
+	case onRight:
+		return windows.HTRIGHT
+	}
+	return 0
 }
 
 func (w *window) pointerUpdate(pi windows.PointerInfo, pid pointer.ID, kind pointer.Kind, lParam uintptr) {

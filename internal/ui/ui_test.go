@@ -2738,6 +2738,7 @@ func TestNowPlayingLyricScrollResetOnTrackSwitch(t *testing.T) {
 	// Simulate manual scroll and active spring right before track switches.
 	a.manualScrollAt = now
 	a.lyricScrollOffsetPx = 28
+	a.lyricSpringActive = true
 
 	// Switch to a short track in instrumental intro (ActiveLine == -1).
 	shortLyrics := make([]protocol.LyricLine, 8)
@@ -2754,8 +2755,8 @@ func TestNowPlayingLyricScrollResetOnTrackSwitch(t *testing.T) {
 	if a.lyricList.List.Position.First != 0 || a.lyricList.List.Position.Offset != 0 {
 		t.Fatalf("expected intro track switch to reset lyric scroll to First=0 Offset=0, got %+v", a.lyricList.List.Position)
 	}
-	if !a.manualScrollAt.IsZero() || a.lyricScrollOffsetPx != 0 {
-		t.Fatalf("expected track switch to clear manualScrollAt and lyricScrollOffsetPx, got manual=%v off=%v", a.manualScrollAt, a.lyricScrollOffsetPx)
+	if !a.manualScrollAt.IsZero() || a.lyricScrollOffsetPx != 0 || a.lyricSpringActive {
+		t.Fatalf("expected track switch to clear manualScrollAt, lyricScrollOffsetPx, and lyricSpringActive, got manual=%v off=%v spring=%v", a.manualScrollAt, a.lyricScrollOffsetPx, a.lyricSpringActive)
 	}
 	if a.lastLyricTrackID != 102 || a.lastLyricVer != 2 || a.lastLyricLine != -1 {
 		t.Fatalf("unexpected lyric tracking state: id=%d ver=%d line=%d", a.lastLyricTrackID, a.lastLyricVer, a.lastLyricLine)
@@ -3095,5 +3096,110 @@ func TestEnterMiniModeAndOpenRouteSettings(t *testing.T) {
 	renderTestFrame(a, &r, now)
 	if a.currentEntry().kind != routeSettings || a.lastOpenRouteSeq != 2 {
 		t.Fatalf("expected OpenRouteSeq=2 to navigate to settings, got route=%v seq=%d", a.currentEntry().kind, a.lastOpenRouteSeq)
+	}
+}
+
+func TestAutoLyricScrollNeverShowsScrollbarOrWakesFullscreenTopBar(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.winMode = app.Fullscreen
+	a.showNowPlaying = true
+	a.npAnim = 1
+
+	lyrics := make([]protocol.LyricLine, 24)
+	for i := range lyrics {
+		lyrics[i] = protocol.LyricLine{
+			StartMs:     int64((i + 1) * 3000),
+			Text:        fmt.Sprintf("Lyric line %d with enough text to test font size transition cleanly", i),
+			Translation: fmt.Sprintf("Translation line %d", i),
+		}
+	}
+	a.snap.Current = &protocol.Track{ID: 77, Name: "Auto Scroll Song", Artist: "Tester", DurationMs: 240000}
+	a.snap.Lyrics = lyrics
+	a.snap.LyricsVer = 1
+	a.snap.ActiveLine = 0
+
+	var r input.Router
+	now := time.Now()
+	a.lastPtrActivity = now
+	renderTestFrame(a, &r, now)
+
+	// Idle > 2.5s until fullscreen topbar chrome and lyric scrollbar are completely hidden.
+	for i := 0; i < 65; i++ {
+		now = now.Add(50 * time.Millisecond)
+		renderTestFrame(a, &r, now)
+	}
+	if a.npChromeAlpha != 0 || a.lyricScrollAlpha != 0 {
+		t.Fatalf("expected fullscreen chrome and lyric scrollbar hidden after >2.5s idle, got npChromeAlpha=%v lyricScrollAlpha=%v",
+			a.npChromeAlpha, a.lyricScrollAlpha)
+	}
+	idlePtrAt := a.lastPtrActivity
+
+	// Step ActiveLine across 0 -> 1 -> 2 -> 3 -> end and decay springs over 60+ frames.
+	steps := []int{1, 2, 3, len(lyrics) - 2, len(lyrics) - 1}
+	totalFrames := 0
+	for _, line := range steps {
+		a.snap.ActiveLine = line
+		for f := 0; f < 45; f++ {
+			now = now.Add(16 * time.Millisecond)
+			renderTestFrame(a, &r, now)
+			totalFrames++
+			if a.lyricScrollAlpha != 0 || !a.lyricScrollShowAt.IsZero() {
+				t.Fatalf("step ActiveLine=%d frame=%d: auto lyric scroll falsely showed scrollbar (alpha=%v showAt=%v)",
+					line, f, a.lyricScrollAlpha, a.lyricScrollShowAt)
+			}
+			if !a.lastPtrActivity.Equal(idlePtrAt) || a.npChromeAlpha > 0.02 {
+				t.Fatalf("step ActiveLine=%d frame=%d: auto lyric scroll falsely woke fullscreen chrome (ptrAt=%v want=%v npChromeAlpha=%v)",
+					line, f, a.lastPtrActivity, idlePtrAt, a.npChromeAlpha)
+			}
+			if !a.manualScrollAt.IsZero() {
+				t.Fatalf("step ActiveLine=%d frame=%d: auto lyric scroll falsely set manualScrollAt=%v",
+					line, f, a.manualScrollAt)
+			}
+		}
+	}
+	if totalFrames < 60 {
+		t.Fatalf("expected >= 60 decay frames, ran %d", totalFrames)
+	}
+	if a.lyricSpringActive {
+		t.Fatalf("expected lyricSpringActive to settle to false after decay frames")
+	}
+
+	// Send a real pointer.Scroll event over the right-column lyric list -> scrollbar MUST show,
+	// auto-scroll MUST pause, and lastPtrActivity MUST update.
+	posBeforeScroll := a.lyricList.List.Position
+	r.Queue(pointer.Event{
+		Kind:      pointer.Scroll,
+		Source:    pointer.Mouse,
+		Position:  f32.Pt(760, 380),
+		Scroll:    f32.Pt(0, -120),
+		PointerID: 1,
+	})
+	scrollTime := now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, scrollTime)
+	if a.lyricScrollShowAt.IsZero() || a.lyricScrollAlpha <= 0 {
+		t.Fatalf("expected real pointer.Scroll over lyric list to show scrollbar, got showAt=%v alpha=%v",
+			a.lyricScrollShowAt, a.lyricScrollAlpha)
+	}
+	if !a.lastPtrActivity.Equal(scrollTime) {
+		t.Fatalf("expected real pointer.Scroll to update lastPtrActivity to %v, got %v", scrollTime, a.lastPtrActivity)
+	}
+	if a.manualScrollAt.IsZero() {
+		t.Fatalf("expected real pointer.Scroll to set manualScrollAt")
+	}
+	posAfterScroll := a.lyricList.List.Position
+	if posAfterScroll == posBeforeScroll {
+		t.Fatalf("expected real pointer.Scroll to move lyricList position from %+v", posBeforeScroll)
+	}
+
+	// Next frame wakes fullscreen chrome and pauses lyric auto-scroll despite ActiveLine changing.
+	a.snap.ActiveLine = 2
+	now = scrollTime.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.npChromeAlpha <= 0.02 {
+		t.Fatalf("expected real pointer.Scroll to wake fullscreen chrome on next frame, got npChromeAlpha=%v", a.npChromeAlpha)
+	}
+	if a.lyricList.List.Position.First != posAfterScroll.First || a.lyricList.List.Position.Offset != posAfterScroll.Offset {
+		t.Fatalf("expected auto-scroll to stay paused during manual scroll window, pos changed from %+v to %+v",
+			posAfterScroll, a.lyricList.List.Position)
 	}
 }

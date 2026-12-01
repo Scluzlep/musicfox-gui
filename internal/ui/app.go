@@ -209,12 +209,8 @@ type frameView struct {
 }
 
 type listScrollState struct {
-	initialized bool
-	lastFirst   int
-	lastOffset  int
-	lastCount   int
-	showUntil   time.Time
-	alpha       float32
+	showUntil time.Time
+	alpha     float32
 }
 
 type widgetAnim struct {
@@ -731,13 +727,13 @@ type App struct {
 	lyricRowHeights     []int
 	lyricEstRowY        []int
 	lastLyricLine       int
-	lastLyricCount      int
 	lastLyricTrackID    int64
 	lastLyricVer        uint64
 	manualScrollAt      time.Time
 	lyricScrollShowAt   time.Time
 	lyricScrollAlpha    float32
 	lyricScrollOffsetPx float32
+	lyricSpringActive   bool
 	lyricActiveFlash    float32
 
 	// Updater state

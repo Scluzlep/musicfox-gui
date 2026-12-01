@@ -336,3 +336,93 @@ func TestFullscreenRestoreRectInvariants(t *testing.T) {
 		}
 	})
 }
+
+func TestHitTestResizeBorderLShapedCornersAndGuards(t *testing.T) {
+	const W, H = 1120, 740
+	winSize := image.Pt(W, H)
+	borderSize := image.Pt(4, 4)
+
+	for _, dpi := range []int{96, 144, 192} {
+		t.Run(fmt.Sprintf("DPI_%d", dpi), func(t *testing.T) {
+			cases := []struct {
+				name string
+				x, y int
+				want uintptr
+			}{
+				// L-shaped corner arms on all 4 corners (including outside unscaled 4px border).
+				{name: "TopLeft_VerticalArm", x: 2, y: 15, want: windows.HTTOPLEFT},
+				{name: "TopLeft_HorizontalArm", x: 15, y: 2, want: windows.HTTOPLEFT},
+				{name: "TopRight_VerticalArm", x: W - 2, y: 15, want: windows.HTTOPRIGHT},
+				{name: "TopRight_HorizontalArm", x: W - 15, y: 2, want: windows.HTTOPRIGHT},
+				{name: "BottomLeft_VerticalArm", x: 2, y: H - 15, want: windows.HTBOTTOMLEFT},
+				{name: "BottomLeft_HorizontalArm", x: 15, y: H - 2, want: windows.HTBOTTOMLEFT},
+				{name: "BottomRight_VerticalArm", x: W - 2, y: H - 15, want: windows.HTBOTTOMRIGHT},
+				{name: "BottomRight_HorizontalArm", x: W - 15, y: H - 2, want: windows.HTBOTTOMRIGHT},
+
+				// Mid-edge hits inside scaled edge band (edge >= 6dp even when borderSize is 4px).
+				{name: "TopEdge", x: W / 2, y: 5, want: windows.HTTOP},
+				{name: "BottomEdge", x: W / 2, y: H - 5, want: windows.HTBOTTOM},
+				{name: "LeftEdge", x: 5, y: H / 2, want: windows.HTLEFT},
+				{name: "RightEdge", x: W - 5, y: H / 2, want: windows.HTRIGHT},
+
+				// Interior close button and interior client pixels must return 0.
+				{name: "CloseButtonInterior", x: W - 20, y: 20, want: 0},
+				{name: "WindowCenter", x: W / 2, y: H / 2, want: 0},
+			}
+			for _, tc := range cases {
+				got := hitTestResizeBorder(tc.x, tc.y, winSize, borderSize, dpi)
+				if got != tc.want {
+					t.Errorf("%s (%d,%d) @ %d DPI: got %d, want %d", tc.name, tc.x, tc.y, dpi, got, tc.want)
+				}
+			}
+		})
+	}
+
+	t.Run("WindowHitTestGuards", func(t *testing.T) {
+		newTestWin := func(mode WindowMode, minSz, maxSz image.Point, dpi int) *window {
+			gw := new(Window)
+			return &window{
+				w:          &callbacks{w: gw},
+				borderSize: borderSize,
+				lastDPI:    dpi,
+				config: Config{
+					Mode:    mode,
+					Size:    winSize,
+					MinSize: minSz,
+					MaxSize: maxSz,
+				},
+			}
+		}
+
+		// Resizable Windowed window with MaxSize == (0,0) and zero lastDPI falls back to 96 DPI.
+		wResizable := newTestWin(Windowed, image.Pt(800, 600), image.Point{}, 0)
+		if got := wResizable.hitTest(W-2, H-15); got != windows.HTBOTTOMRIGHT {
+			t.Fatalf("resizable window corner arm (W-2, H-15): got %d, want HTBOTTOMRIGHT (%d)", got, windows.HTBOTTOMRIGHT)
+		}
+		if got := wResizable.hitTest(W-20, 20); got != windows.HTCLIENT {
+			t.Fatalf("resizable window close button (W-20, 20): got %d, want HTCLIENT (%d)", got, windows.HTCLIENT)
+		}
+
+		// Resizable Windowed window with distinct MinSize != MaxSize allows resize.
+		wBounded := newTestWin(Windowed, image.Pt(800, 600), image.Pt(1600, 1200), 144)
+		if got := wBounded.hitTest(W-15, H-2); got != windows.HTBOTTOMRIGHT {
+			t.Fatalf("bounded resizable window corner arm: got %d, want HTBOTTOMRIGHT (%d)", got, windows.HTBOTTOMRIGHT)
+		}
+
+		// Non-resizable window (MinSize == MaxSize != 0) must NOT return resize handles.
+		wFixed := newTestWin(Windowed, winSize, winSize, 96)
+		for _, pt := range []image.Point{{X: 2, Y: 15}, {X: W - 2, Y: H - 15}, {X: W / 2, Y: 2}, {X: 2, Y: H / 2}} {
+			if got := wFixed.hitTest(pt.X, pt.Y); got != windows.HTCLIENT {
+				t.Fatalf("fixed-size window at %v: got %d, want HTCLIENT (%d)", pt, got, windows.HTCLIENT)
+			}
+		}
+
+		// Non-Windowed modes (Maximized / Fullscreen) must NOT return resize handles.
+		for _, mode := range []WindowMode{Maximized, Fullscreen} {
+			wNonWin := newTestWin(mode, image.Pt(800, 600), image.Point{}, 96)
+			if got := wNonWin.hitTest(W-2, H-15); got != windows.HTCLIENT {
+				t.Fatalf("mode %v at corner arm: got %d, want HTCLIENT (%d)", mode, got, windows.HTCLIENT)
+			}
+		}
+	})
+}

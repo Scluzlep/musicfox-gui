@@ -4456,11 +4456,13 @@ func (a *App) layoutAutoHideList(gtx layout.Context, pal ThemePalette, listState
 
 	dims := ls.Layout(gtx, count, elem)
 
-	posAfter := listState.List.Position
-	posChanged := st.initialized && count == st.lastCount && (posAfter.First != st.lastFirst || posAfter.Offset != st.lastOffset)
-	if posChanged || listState.List.Dragging() || listState.Scrollbar.Dragging() || listState.Scrollbar.IndicatorHovered() || listState.Scrollbar.ScrollDistance() != 0 {
+	userScrolled := listState.List.ScrollDelta() != 0 ||
+		listState.List.Dragging() ||
+		listState.Scrollbar.Dragging() ||
+		listState.Scrollbar.ScrollDistance() != 0
+	if userScrolled || listState.Scrollbar.IndicatorHovered() {
 		st.showUntil = now.Add(1100 * time.Millisecond)
-		if listState.Scrollbar.ScrollDistance() != 0 || listState.List.Dragging() || listState.Scrollbar.Dragging() {
+		if userScrolled {
 			a.lastPtrActivity = now
 		}
 		if st.alpha < 0.99 {
@@ -4468,10 +4470,6 @@ func (a *App) layoutAutoHideList(gtx layout.Context, pal ThemePalette, listState
 			gtx.Execute(op.InvalidateCmd{})
 		}
 	}
-	st.initialized = true
-	st.lastFirst = posAfter.First
-	st.lastOffset = posAfter.Offset
-	st.lastCount = count
 	return dims
 }
 

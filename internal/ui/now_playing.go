@@ -1184,7 +1184,7 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		a.lastLyricVer = snap.LyricsVer
 		a.manualScrollAt = time.Time{}
 		a.lyricScrollOffsetPx = 0
-		a.lastLyricCount = 0
+		a.lyricSpringActive = false
 		clear(a.lyricRowHeights)
 		initFirst := 0
 		if len(snap.Lyrics) > 0 && snap.ActiveLine > 0 {
@@ -1194,9 +1194,9 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		a.lastLyricLine = snap.ActiveLine
 	}
 	if len(snap.Lyrics) == 0 {
-		a.lastLyricCount = 0
 		a.lastLyricLine = -1
 		a.lyricScrollOffsetPx = 0
+		a.lyricSpringActive = false
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(a.th, unit.Sp(17), "暂无滚动歌词")
 			lbl.Font.Typeface = a.lyricTypeface
@@ -1250,18 +1250,23 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			a.lyricList.List.Position.Offset = -deltaPx
 			a.lyricList.List.Position.BeforeEnd = false
 			a.lyricScrollOffsetPx = float32(-deltaPx)
+			a.lyricSpringActive = math.Abs(float64(deltaPx)) > 0.35
 			didAutoScroll = true
 		}
 	}
 
-	appliedSpringOffset := false
-	springOff := 0
-	if !didAutoScroll && snap.ActiveLine >= 0 && now.Sub(a.manualScrollAt) > 3500*time.Millisecond && math.Abs(float64(a.lyricScrollOffsetPx)) > 0.35 {
-		springOff = int(math.Round(float64(a.lyricScrollOffsetPx)))
-		a.lyricList.List.Position.First = targetItem
-		a.lyricList.List.Position.Offset = springOff
-		a.lyricList.List.Position.BeforeEnd = false
-		appliedSpringOffset = true
+	if !didAutoScroll && snap.ActiveLine >= 0 && now.Sub(a.manualScrollAt) > 3500*time.Millisecond {
+		if math.Abs(float64(a.lyricScrollOffsetPx)) > 0.35 {
+			springOff := int(math.Round(float64(a.lyricScrollOffsetPx)))
+			a.lyricList.List.Position.First = targetItem
+			a.lyricList.List.Position.Offset = springOff
+			a.lyricList.List.Position.BeforeEnd = false
+			a.lyricSpringActive = true
+		} else if a.lyricSpringActive {
+			a.lyricList.List.Position = layout.Position{First: targetItem, Offset: 0, BeforeEnd: false}
+			a.lyricScrollOffsetPx = 0
+			a.lyricSpringActive = false
+		}
 	}
 
 	// Compact/restrained YPM sizes (default 20sp -> 23sp active), keeping user's chosen NP size exact.
@@ -1277,11 +1282,6 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		activeSubSp = unit.Sp(cfgBase * 0.86)
 	}
 
-	sameCount := a.lastLyricCount == len(snap.Lyrics)
-	a.lastLyricCount = len(snap.Lyrics)
-	posBefore := a.lyricList.List.Position
-	prependedH := 0
-
 	// Estimate current Y positions for smooth 12% top/bottom edge alpha fade.
 	needEstY := len(snap.Lyrics) + 2
 	if cap(a.lyricEstRowY) < needEstY {
@@ -1291,9 +1291,10 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		clear(a.lyricEstRowY)
 	}
 	estRowY := a.lyricEstRowY
-	if posBefore.First >= 0 && posBefore.First < len(estRowY) {
-		curY := -posBefore.Offset
-		for i := posBefore.First; i < len(estRowY); i++ {
+	estPos := a.lyricList.List.Position
+	if estPos.First >= 0 && estPos.First < len(estRowY) {
+		curY := -estPos.Offset
+		for i := estPos.First; i < len(estRowY); i++ {
 			estRowY[i] = curY
 			h := a.lyricRowHeights[i]
 			if h <= 0 {
@@ -1301,8 +1302,8 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			}
 			curY += h
 		}
-		curY = -posBefore.Offset
-		for i := posBefore.First - 1; i >= 0; i-- {
+		curY = -estPos.Offset
+		for i := estPos.First - 1; i >= 0; i-- {
 			h := a.lyricRowHeights[i]
 			if h <= 0 {
 				h = gtx.Dp(unit.Dp(54))
@@ -1468,29 +1469,19 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			return renderLine(gtx)
 		})
 		a.lyricRowHeights[itemIdx] = rowDims.Size.Y
-		if appliedSpringOffset && itemIdx < targetItem {
-			prependedH += rowDims.Size.Y
-		}
 		return rowDims
 	})
 
 	posAfter := a.lyricList.List.Position
-	manualWheelMidSpring := false
-	if appliedSpringOffset && springOff < 0 && posAfter.First+posAfter.Count < totalItems {
-		expectedOff := springOff + prependedH
-		if expectedOff >= 0 && math.Abs(float64(posAfter.Offset-expectedOff)) > 4 {
-			manualWheelMidSpring = true
-		}
-	}
-	userScrolled := a.lyricList.List.Dragging() ||
+	userScrolled := a.lyricList.List.ScrollDelta() != 0 ||
+		a.lyricList.List.Dragging() ||
 		a.lyricList.Scrollbar.Dragging() ||
-		a.lyricList.Scrollbar.ScrollDistance() != 0 ||
-		manualWheelMidSpring ||
-		(!didAutoScroll && !appliedSpringOffset && sameCount && (posAfter.First != posBefore.First || posAfter.Offset != posBefore.Offset))
+		a.lyricList.Scrollbar.ScrollDistance() != 0
 	if userScrolled {
 		a.manualScrollAt = now
 		a.lyricScrollShowAt = now
 		a.lyricScrollOffsetPx = 0
+		a.lyricSpringActive = false
 		a.lastPtrActivity = now
 	}
 

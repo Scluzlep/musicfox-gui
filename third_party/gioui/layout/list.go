@@ -148,6 +148,11 @@ func (l *List) Dragging() bool {
 	return l.scroll.State() == gesture.StateDragging
 }
 
+// ScrollDelta reports the scroll distance in pixels applied during the most recent Layout.
+func (l *List) ScrollDelta() int {
+	return l.scrollDelta
+}
+
 func (l *List) update(gtx Context) {
 	min, max := int(-inf), int(inf)
 	if l.Position.First == 0 {
