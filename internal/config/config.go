@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -56,6 +57,42 @@ type HotkeysConfig struct {
 	PrevTrack       HotkeyBinding `json:"prev_track"`
 	LikeTrack       HotkeyBinding `json:"like_track"`
 	ToggleLyricLock HotkeyBinding `json:"toggle_lyric_lock"`
+	ToggleLyric     HotkeyBinding `json:"toggle_lyric"`
+}
+
+// UnmarshalJSON preserves pre-populated defaults for omitted hotkey slots while resetting explicitly provided keys (e.g. VK: 0).
+func (h *HotkeysConfig) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	slots := []struct {
+		key string
+		dst *HotkeyBinding
+	}{
+		{"toggle_play", &h.TogglePlay},
+		{"next_track", &h.NextTrack},
+		{"prev_track", &h.PrevTrack},
+		{"like_track", &h.LikeTrack},
+		{"toggle_lyric_lock", &h.ToggleLyricLock},
+		{"toggle_lyric", &h.ToggleLyric},
+	}
+	for _, slot := range slots {
+		v, ok := raw[slot.key]
+		if !ok || bytes.Equal(bytes.TrimSpace(v), []byte("null")) {
+			continue
+		}
+		var b HotkeyBinding
+		if err := json.Unmarshal(v, &b); err != nil {
+			return err
+		}
+		*slot.dst = b
+	}
+	return nil
 }
 
 type Config struct {
@@ -78,6 +115,9 @@ type Config struct {
 	ShowClock         bool          `json:"show_clock"`
 	AudioDeviceID     string        `json:"audio_device_id"`
 	AudioEnhancements bool          `json:"audio_enhancements"`
+	LoudnessNorm      bool          `json:"loudness_norm"`
+	MiniX             int           `json:"mini_x"`
+	MiniY             int           `json:"mini_y"`
 	CacheDir          string        `json:"cache_dir"`    // persistent audio cache folder
 	CacheMaxMB        int64         `json:"cache_max_mb"` // >0 max MB, 0 disabled, -1 unlimited
 	Lyric             LyricConfig   `json:"lyric"`
@@ -238,6 +278,9 @@ func DefaultConfig() Config {
 		ShowClock:         true,
 		AudioDeviceID:     "default",
 		AudioEnhancements: false,
+		LoudnessNorm:      false,
+		MiniX:             -1,
+		MiniY:             -1,
 		CacheDir:          DefaultCacheDir(),
 		CacheMaxMB:        2048,
 		Lyric: LyricConfig{
@@ -266,6 +309,7 @@ func DefaultConfig() Config {
 			PrevTrack:       HotkeyBinding{Modifiers: ModControl | ModAlt, VK: 0x25, Label: "Ctrl+Alt+Left"},
 			LikeTrack:       HotkeyBinding{Modifiers: ModControl | ModAlt, VK: 'L', Label: "Ctrl+Alt+L"},
 			ToggleLyricLock: HotkeyBinding{Modifiers: ModControl | ModAlt | ModShift, VK: 'L', Label: "Ctrl+Alt+Shift+L"},
+			ToggleLyric:     HotkeyBinding{Modifiers: ModControl | ModAlt, VK: 'D', Label: "Ctrl+Alt+D"},
 		},
 	}
 }

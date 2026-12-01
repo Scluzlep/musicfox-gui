@@ -239,3 +239,40 @@ func drawYPMPlusIcon(gtx layout.Context, dp unit.Dp, col color.NRGBA) layout.Dim
 	strokeRoundedBar(gtx.Ops, mid-thick/2, inset, mid+thick/2, sz-inset, r, col)
 	return layout.Dimensions{Size: image.Pt(px, px)}
 }
+
+func drawMiniModeIcon(ops *op.Ops, cx, cy, s, strokeW float32, col color.NRGBA) {
+	if col.A == 0 {
+		return
+	}
+	w := int(math.Round(float64(s * 2.2)))
+	h := int(math.Round(float64(s * 1.9)))
+	if w < 8 {
+		w = 8
+	}
+	if h < 7 {
+		h = 7
+	}
+	ox := int(math.Round(float64(cx))) - w/2
+	oy := int(math.Round(float64(cy))) - h/2
+	r := int(math.Round(float64(s * 0.35)))
+	if r < 2 {
+		r = 2
+	}
+	outer := clip.UniformRRect(image.Rect(ox, oy, ox+w, oy+h), r)
+	paint.FillShape(ops, col, clip.Stroke{Path: outer.Path(ops), Width: strokeW}.Op())
+
+	pad := int(math.Round(float64(strokeW * 1.6)))
+	if pad < 2 {
+		pad = 2
+	}
+	iw := w/2 - 1
+	if iw < 3 {
+		iw = 3
+	}
+	ih := h/2 - 1
+	if ih < 3 {
+		ih = 3
+	}
+	inner := clip.UniformRRect(image.Rect(ox+pad, oy+h-pad-ih, ox+pad+iw, oy+h-pad), 1)
+	paint.FillShape(ops, col, inner.Op(ops))
+}

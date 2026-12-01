@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -54,6 +55,11 @@ type coreService struct {
 	lyricsVer        uint64
 	statusNote       string
 	likeVer          uint64
+	miniMode         bool
+	openRoute        string
+	openRouteSeq     uint64
+	cachedQueueVer   uint64
+	cachedMiniQueue  []win32.MiniTrackItem
 
 	audioMu         sync.RWMutex
 	audioDevices    []protocol.AudioDevice
@@ -73,6 +79,11 @@ type coreService struct {
 	hotkeySuspendGen uint64
 	silentAdmin      bool
 	autoStartActual  bool
+
+	onOpenUI      func(route string)
+	onCloseUI     func()
+	onOverlayPush func(win32.OverlayState)
+	onShellPush   func(win32.ShellState)
 
 	saveQueueOnce sync.Once
 	saveQueueCh   chan struct{}
@@ -232,6 +243,7 @@ func main() {
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
+	svc.player.SetLoudnessNormalization(cfg.LoudnessNorm)
 	svc.player.SetOnStreamError(svc.onStreamError)
 	svc.player.SetOnDownloadComplete(svc.triggerPrefetchNext)
 	svc.player.SetProxyMode(cfg.ProxyMode)
@@ -283,38 +295,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	mgr, err := win32.StartManager(cfg, win32.ActionCallbacks{
-		OnToggle:        svc.togglePlay,
-		OnNext:          func() { svc.stepTrack(1) },
-		OnPrev:          func() { svc.stepTrack(-1) },
-		OnLike:          func() { _ = svc.toggleLikeCurrent() },
-		OnToggleEnabled: svc.toggleLyricEnabled,
-		OnToggleLock:    svc.toggleLyricLock,
-		OnToggleDouble:  svc.toggleDoubleLine,
-		OnToggleTriple:  svc.toggleTripleClick,
-		OnResetTopEdge:  svc.resetTopEdge,
-		OnOpenUI:        svc.openUI,
-		OnQuit:          svc.shutdown,
-		OnPositionSaved: func(x, y, width int, fontSize float32) {
-			svc.mu.Lock()
-			svc.cfg.Lyric.X = x
-			svc.cfg.Lyric.Y = y
-			if width > 0 {
-				svc.cfg.Lyric.Width = width
-			}
-			svc.cfg.Lyric.FontSize = fontSize
-			config.NormalizeLyricConfig(&svc.cfg.Lyric)
-			c := svc.cfg
-			svc.mu.Unlock()
-			_ = config.SaveConfig(c)
-			svc.broadcastSnapshot()
-		},
-	})
+	mgr, err := win32.StartManager(cfg, svc.win32Callbacks())
 	if err != nil {
 		config.RemoveDaemonInfoIfPID(os.Getpid())
 		os.Exit(1)
 	}
 	svc.winMgr = mgr
+	_, initOv := svc.buildSnapshotAndOverlay(true)
+	svc.pushOverlayState(initOv)
+	svc.pushShellState()
 
 	go func() {
 		_ = svc.server.Serve(ln)
@@ -705,9 +694,9 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 	hasSubs := s.hasSubscribers()
 	if !hasSubs {
 		s.mu.RLock()
-		lyricOn := s.cfg.Lyric.Enabled
+		needOverlay := s.cfg.Lyric.Enabled || s.miniMode
 		s.mu.RUnlock()
-		if !lyricOn {
+		if !needOverlay {
 			if tick%25 == 0 {
 				posMs, durMs, playing := s.effectivePositionMs()
 				if s.smtcCtrl != nil {
@@ -729,7 +718,7 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 
 	posMs, durMs, playing := s.effectivePositionMs()
 	s.mu.RLock()
-	lyricOn := s.cfg.Lyric.Enabled
+	needOverlay := s.cfg.Lyric.Enabled || s.miniMode
 	ov, activeLine, hasYRC := s.computeOverlayStateLocked(posMs, playing)
 	s.mu.RUnlock()
 
@@ -737,7 +726,7 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 		s.broadcastSnapshot()
 		return activeLine
 	}
-	if lyricOn {
+	if needOverlay {
 		s.pushOverlayState(ov)
 	}
 	if s.smtcCtrl != nil {
@@ -758,10 +747,94 @@ func (s *coreService) syncSMTCTrack(tr *protocol.Track) {
 }
 
 func (s *coreService) pushOverlayState(ov win32.OverlayState) {
+	if s.onOverlayPush != nil {
+		s.onOverlayPush(ov)
+	}
 	if s.winMgr == nil {
 		return
 	}
 	s.winMgr.UpdateLyric(ov)
+}
+
+func (s *coreService) buildShellState() win32.ShellState {
+	_, _, playing := s.effectivePositionMs()
+	var vol float64
+	if s.player != nil {
+		vol = s.player.Volume()
+	}
+
+	s.mu.RLock()
+	if s.cachedQueueVer == s.queueVer {
+		st := s.buildShellStateLocked(playing, vol)
+		s.mu.RUnlock()
+		return st
+	}
+	s.mu.RUnlock()
+
+	s.mu.Lock()
+	if s.cachedQueueVer != s.queueVer {
+		act := s.qm.Active(s.cfg.PlayMode)
+		if len(act) == 0 {
+			s.cachedMiniQueue = nil
+		} else {
+			items := make([]win32.MiniTrackItem, len(act))
+			for i, tr := range act {
+				items[i] = win32.MiniTrackItem{
+					ID:     tr.ID,
+					Name:   tr.Name,
+					Artist: tr.Artist,
+				}
+			}
+			s.cachedMiniQueue = items
+		}
+		s.cachedQueueVer = s.queueVer
+	}
+	st := s.buildShellStateLocked(playing, vol)
+	s.mu.Unlock()
+	return st
+}
+
+func (s *coreService) buildShellStateLocked(playing bool, vol float64) win32.ShellState {
+	var trackID int64
+	var trackName, artist, picURL string
+	var liked bool
+	if s.current != nil {
+		trackID = s.current.ID
+		trackName = s.current.Name
+		artist = s.current.Artist
+		picURL = s.current.PicURL
+		if s.ncm != nil {
+			liked = s.ncm.IsLiked(s.current.ID)
+		} else {
+			liked = s.current.Liked
+		}
+	}
+	return win32.ShellState{
+		TrackID:    trackID,
+		TrackName:  trackName,
+		Artist:     artist,
+		PicURL:     picURL,
+		Liked:      liked,
+		Playing:    playing,
+		Volume:     vol,
+		PlayMode:   s.cfg.PlayMode,
+		MiniMode:   s.miniMode,
+		Queue:      s.cachedMiniQueue,
+		QueueIndex: s.qm.ActiveIndex(s.cfg.PlayMode),
+	}
+}
+
+func (s *coreService) pushShellState() {
+	if s.winMgr == nil && s.onShellPush == nil {
+		return
+	}
+	st := s.buildShellState()
+	if s.onShellPush != nil {
+		s.onShellPush(st)
+	}
+	if s.winMgr != nil {
+		s.winMgr.UpdateShellState(st)
+	}
 }
 
 func (s *coreService) buildSnapshot(lite bool) protocol.PlayerSnapshot {
@@ -878,6 +951,7 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		ShowClock:           s.cfg.ShowClock,
 		AudioDeviceID:       s.cfg.AudioDeviceID,
 		AudioEnhancements:   s.cfg.AudioEnhancements,
+		LoudnessNorm:        s.cfg.LoudnessNorm,
 		SystemVolumePercent: sysVolPct,
 		SystemMuted:         sysMuted,
 		SpatialAudioActive:  spatialActive,
@@ -890,6 +964,9 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		SilentAdmin:         s.silentAdmin,
 		AutoStart:           s.autoStartActual,
 		AutoStartOpenUI:     s.cfg.AutoStartOpenUI,
+		MiniMode:            s.miniMode,
+		OpenRoute:           s.openRoute,
+		OpenRouteSeq:        s.openRouteSeq,
 		StatusNote:          s.statusNote,
 		User:                userCopy,
 		LikeVer:             s.likeVer,
@@ -907,6 +984,7 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 func (s *coreService) broadcastSnapshot() {
 	snap, ov := s.buildSnapshotAndOverlay(true)
 	s.pushOverlayState(ov)
+	s.pushShellState()
 	if s.smtcCtrl != nil {
 		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
 	}
@@ -916,6 +994,7 @@ func (s *coreService) broadcastSnapshot() {
 func (s *coreService) broadcastFullSnapshot() {
 	snap, ov := s.buildSnapshotAndOverlay(false)
 	s.pushOverlayState(ov)
+	s.pushShellState()
 	if s.smtcCtrl != nil {
 		s.smtcCtrl.UpdatePlayback(snap.Playing, snap.PositionMs, snap.DurationMs)
 	}
@@ -1209,7 +1288,154 @@ func (s *coreService) resetTopEdge() {
 	s.broadcastSnapshot()
 }
 
+func clampVolume(v float64) float64 {
+	if math.IsNaN(v) || v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func uiLaunchArgs(route string) []string {
+	route = strings.TrimSpace(route)
+	if route == "" {
+		return nil
+	}
+	return []string{"--route=" + route}
+}
+
+func (s *coreService) win32Callbacks() win32.ActionCallbacks {
+	return win32.ActionCallbacks{
+		OnToggle:          s.togglePlay,
+		OnNext:            func() { s.stepTrack(1) },
+		OnPrev:            func() { s.stepTrack(-1) },
+		OnLike:            func() { _ = s.toggleLikeCurrent() },
+		OnToggleEnabled:   s.toggleLyricEnabled,
+		OnToggleLock:      s.toggleLyricLock,
+		OnToggleDouble:    s.toggleDoubleLine,
+		OnToggleTriple:    s.toggleTripleClick,
+		OnResetTopEdge:    s.resetTopEdge,
+		OnOpenUI:          func() { s.exitMiniAndOpenUI("") },
+		OnOpenSettings:    func() { s.exitMiniAndOpenUI("settings") },
+		OnQuit:            s.shutdown,
+		OnPositionSaved:   s.saveLyricPosition,
+		OnSetVolume:       s.setVolume,
+		OnSetPlayMode:     s.setPlayMode,
+		OnSetMiniMode:     s.setMiniMode,
+		OnCloseMiniToTray: s.closeMiniToTray,
+		OnPlayQueueIndex:  s.playAtIndex,
+		OnMiniPosSaved:    s.saveMiniPos,
+	}
+}
+
+func (s *coreService) saveLyricPosition(x, y, width int, fontSize float32) {
+	s.mu.Lock()
+	s.cfg.Lyric.X = x
+	s.cfg.Lyric.Y = y
+	if width > 0 {
+		s.cfg.Lyric.Width = width
+	}
+	s.cfg.Lyric.FontSize = fontSize
+	config.NormalizeLyricConfig(&s.cfg.Lyric)
+	c := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(c)
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) setVolume(v float64) {
+	v = clampVolume(v)
+	s.player.SetVolume(v)
+	s.mu.Lock()
+	s.cfg.Volume = s.player.Volume()
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) setPlayMode(mode string) {
+	norm := config.NormalizePlayMode(mode)
+	s.mu.Lock()
+	oldMode := s.cfg.PlayMode
+	s.cfg.PlayMode = norm
+	s.qm.SwitchMode(oldMode, norm)
+	if oldMode != norm && (oldMode == "shuffle" || norm == "shuffle") {
+		s.queueVer++
+	}
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	s.saveQueueAsync()
+	s.broadcastFullSnapshot()
+	if s.hasLoadedTrackForPrefetch() {
+		s.triggerPrefetchNext()
+	}
+}
+
+func (s *coreService) setMiniMode(mini bool) {
+	if !mini {
+		s.exitMiniAndOpenUI("")
+		return
+	}
+	s.mu.Lock()
+	s.miniMode = true
+	s.mu.Unlock()
+	s.broadcastSnapshot()
+	if s.onCloseUI != nil {
+		s.onCloseUI()
+	} else {
+		_ = win32.CloseWindowByTitle("MusicFox")
+	}
+}
+
+func (s *coreService) closeMiniToTray() {
+	s.mu.Lock()
+	s.miniMode = false
+	s.mu.Unlock()
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) saveMiniPos(x, y int) {
+	s.mu.Lock()
+	s.cfg.MiniX = x
+	s.cfg.MiniY = y
+	c := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(c)
+	if s.winMgr != nil {
+		s.winMgr.ApplyConfig(c)
+	}
+	s.broadcastSnapshot()
+}
+
+func (s *coreService) exitMiniAndOpenUI(route string) {
+	cleanRoute := strings.TrimSpace(route)
+	s.mu.Lock()
+	s.miniMode = false
+	if cleanRoute != "" {
+		s.openRoute = cleanRoute
+		s.openRouteSeq++
+	} else {
+		s.openRoute = ""
+	}
+	s.mu.Unlock()
+
+	s.broadcastSnapshot()
+	if s.onOpenUI != nil {
+		s.onOpenUI(cleanRoute)
+		return
+	}
+	s.openUIWithRoute(cleanRoute)
+}
+
 func (s *coreService) openUI() {
+	s.openUIWithRoute("")
+}
+
+func (s *coreService) openUIWithRoute(route string) {
 	s.uiMu.Lock()
 	if win32.FocusWindowByTitle("MusicFox") {
 		s.uiMu.Unlock()
@@ -1228,7 +1454,7 @@ func (s *coreService) openUI() {
 	s.uiOpening = true
 	uiPath := filepath.Join(filepath.Dir(exe), "musicfox-ui.exe")
 	win32.AllowForeground()
-	proc, err := win32.StartGUIProcess(uiPath)
+	proc, err := win32.StartGUIProcess(uiPath, uiLaunchArgs(route)...)
 	if err != nil {
 		s.uiOpening = false
 		s.uiMu.Unlock()
@@ -1754,31 +1980,11 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.saveQueueAsync()
 		s.broadcastSnapshot()
 	case "volume":
-		s.player.SetVolume(req.Volume)
-		s.mu.Lock()
-		s.cfg.Volume = s.player.Volume()
-		cfg := s.cfg
-		s.mu.Unlock()
-		_ = config.SaveConfig(cfg)
-		s.broadcastSnapshot()
+		s.setVolume(req.Volume)
 	case "mode":
 		reqMode := strings.ToLower(strings.TrimSpace(req.Mode))
 		if reqMode == "loop" || reqMode == "list" || reqMode == "single" || reqMode == "shuffle" {
-			s.mu.Lock()
-			oldMode := s.cfg.PlayMode
-			s.cfg.PlayMode = reqMode
-			s.qm.SwitchMode(oldMode, reqMode)
-			if oldMode != reqMode && (oldMode == "shuffle" || reqMode == "shuffle") {
-				s.queueVer++
-			}
-			cfg := s.cfg
-			s.mu.Unlock()
-			_ = config.SaveConfig(cfg)
-			s.saveQueueAsync()
-			s.broadcastFullSnapshot()
-			if s.hasLoadedTrackForPrefetch() {
-				s.triggerPrefetchNext()
-			}
+			s.setPlayMode(reqMode)
 		}
 	case "quality":
 		if req.Quality != "" {
@@ -2082,6 +2288,25 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			_, _ = s.refreshAudioEnv()
 			s.broadcastSnapshot()
 		}
+	case "set_loudness_norm":
+		if req.LoudnessNorm == nil {
+			return fmt.Errorf("missing loudness_norm")
+		}
+		enabled := *req.LoudnessNorm
+		s.mu.Lock()
+		s.cfg.LoudnessNorm = enabled
+		cfg := s.cfg
+		s.mu.Unlock()
+		s.player.SetLoudnessNormalization(enabled)
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
+	case "enter_mini_mode":
+		s.mu.Lock()
+		s.miniMode = true
+		s.mu.Unlock()
+		s.broadcastSnapshot()
+	case "exit_mini_mode":
+		s.exitMiniAndOpenUI("")
 	case "open_sound_settings":
 		mode := req.Mode
 		go func() {
@@ -2162,6 +2387,8 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.cfg.Hotkeys.LikeTrack = *req.Hotkey
 		case "toggle_lyric_lock":
 			s.cfg.Hotkeys.ToggleLyricLock = *req.Hotkey
+		case "toggle_lyric":
+			s.cfg.Hotkeys.ToggleLyric = *req.Hotkey
 		default:
 			s.mu.Unlock()
 			return fmt.Errorf("unknown hotkey_action %q", req.HotkeyAction)
@@ -2280,7 +2507,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			}
 		}
 	case "open_ui":
-		s.openUI()
+		s.exitMiniAndOpenUI("")
 	case "quit":
 		s.shutdown()
 	}
@@ -2352,6 +2579,7 @@ func clearConflictingHotkey(hk *config.HotkeysConfig, keepAction string, target 
 		{"prev_track", &hk.PrevTrack},
 		{"like_track", &hk.LikeTrack},
 		{"toggle_lyric_lock", &hk.ToggleLyricLock},
+		{"toggle_lyric", &hk.ToggleLyric},
 	}
 	for _, slot := range slots {
 		if slot.action != keepAction && slot.bind.VK == target.VK && slot.bind.Modifiers == target.Modifiers {

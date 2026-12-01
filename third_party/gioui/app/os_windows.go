@@ -55,6 +55,7 @@ type window struct {
 	frameDims      image.Point
 	savedRect      windows.Rect
 	savedMax       bool
+	inFullscreen   bool
 	lastDPI        int
 	configured     bool
 	initialPlaced  bool
@@ -249,11 +250,10 @@ func (w *window) update() {
 		windows.GetSystemMetrics(windows.SM_CXSIZEFRAME),
 		windows.GetSystemMetrics(windows.SM_CYSIZEFRAME),
 	)
-	style := windows.GetWindowLong(w.hwnd, windows.GWL_STYLE)
 	switch {
 	case p.IsMinimized():
 		w.config.Mode = Minimized
-	case style&windows.WS_OVERLAPPEDWINDOW == 0:
+	case w.inFullscreen:
 		w.config.Mode = Fullscreen
 	case p.IsMaximized():
 		w.config.Mode = Maximized
@@ -415,7 +415,7 @@ func windowProc(hwnd syscall.Handle, msg uint32, wParam, lParam uintptr) uintptr
 			break
 		}
 		// No client areas; we draw decorations ourselves.
-		if wParam != 1 || w.config.Mode == Fullscreen {
+		if wParam != 1 || w.inFullscreen || w.config.Mode == Fullscreen {
 			return 0
 		}
 		// lParam contains an NCCALCSIZE_PARAMS for us to adjust.
@@ -891,6 +891,14 @@ func (w *window) processDataEvent(content string) {
 	})
 }
 
+func hasValidRect(r windows.Rect) bool {
+	return r.Right > r.Left && r.Bottom > r.Top
+}
+
+func rectOriginAndSize(r windows.Rect) (x, y, width, height int32) {
+	return r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top
+}
+
 func (w *window) captureFullscreenRestore(place windows.WindowPlacement) {
 	w.savedMax = place.IsMaximized()
 	if !w.savedMax && !place.IsMinimized() {
@@ -911,6 +919,46 @@ func (w *window) captureFullscreenRestore(place windows.WindowPlacement) {
 func (w *window) clearFullscreenRestore() {
 	w.savedRect = windows.Rect{}
 	w.savedMax = false
+}
+
+func (w *window) enterFullscreen(wasFullscreen bool, place windows.WindowPlacement) {
+	w.inFullscreen = true
+	if !wasFullscreen {
+		w.captureFullscreenRestore(place)
+	}
+}
+
+func (w *window) consumeFullscreenRestore(wasFullscreen bool) (saved windows.Rect, useSavedRect bool) {
+	w.inFullscreen = false
+	if !wasFullscreen {
+		return windows.Rect{}, false
+	}
+	if hasValidRect(w.savedRect) {
+		saved = w.savedRect
+		useSavedRect = true
+	}
+	w.clearFullscreenRestore()
+	return saved, useSavedRect
+}
+
+func resolveWindowedRect(useSavedRect bool, saved windows.Rect, cnf Config, style uintptr) (x, y, width, height int32) {
+	if useSavedRect {
+		return rectOriginAndSize(saved)
+	}
+	width = int32(cnf.Size.X)
+	height = int32(cnf.Size.Y)
+	if cnf.Decorated {
+		// Compute client size and position. Note that the client size is
+		// equal to the window size when we are in control of decorations.
+		r := windows.Rect{
+			Right:  width,
+			Bottom: height,
+		}
+		windows.AdjustWindowRectEx(&r, uint32(style), 0, dwExStyle)
+		width = r.Right - r.Left
+		height = r.Bottom - r.Top
+	}
+	return 0, 0, width, height
 }
 
 func (w *window) Configure(options []Option) {
@@ -997,7 +1045,7 @@ func (w *window) Configure(options []Option) {
 	}
 	w.config.TopMost = cnf.TopMost
 	winStyle := uintptr(windows.WS_OVERLAPPEDWINDOW)
-	wasFullscreen := prevMode == Fullscreen || oldStyle&winStyle == 0
+	wasFullscreen := w.inFullscreen || prevMode == Fullscreen
 	style &^= winStyle
 	var restoreNormalBeforeSWP bool
 	useSavedRect := false
@@ -1005,16 +1053,8 @@ func (w *window) Configure(options []Option) {
 	case Minimized:
 		style |= winStyle
 		showMode = windows.SW_SHOWMINIMIZED
-		if wasFullscreen {
-			if w.savedRect.Right > w.savedRect.Left && w.savedRect.Bottom > w.savedRect.Top {
-				x = w.savedRect.Left
-				y = w.savedRect.Top
-				width = w.savedRect.Right - w.savedRect.Left
-				height = w.savedRect.Bottom - w.savedRect.Top
-			} else {
-				swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
-			}
-			w.clearFullscreenRestore()
+		if saved, ok := w.consumeFullscreenRestore(wasFullscreen); ok {
+			x, y, width, height = rectOriginAndSize(saved)
 		} else {
 			swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		}
@@ -1023,67 +1063,26 @@ func (w *window) Configure(options []Option) {
 		style |= winStyle
 		swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		showMode = windows.SW_SHOWMAXIMIZED
-		if wasFullscreen {
-			w.clearFullscreenRestore()
-		}
+		w.consumeFullscreenRestore(wasFullscreen)
 
 	case Windowed:
 		style |= winStyle
 		showMode = windows.SW_SHOWNORMAL
 		var saved windows.Rect
-		if wasFullscreen {
-			if w.savedRect.Right > w.savedRect.Left && w.savedRect.Bottom > w.savedRect.Top {
-				useSavedRect = true
-				saved = w.savedRect
-			}
-			w.clearFullscreenRestore()
-		} else if cnf.Size != prevSize || prevMode == Maximized || prevMode == Minimized {
+		saved, useSavedRect = w.consumeFullscreenRestore(wasFullscreen)
+		if wasFullscreen || cnf.Size != prevSize || prevMode == Maximized || prevMode == Minimized {
 			if place := windows.GetWindowPlacement(w.hwnd); place.IsMaximized() || place.IsMinimized() {
 				restoreNormalBeforeSWP = true
 			}
 		}
-		if useSavedRect && (cnf.Size == prevSize || cnf.Size.X <= 0 || cnf.Size.Y <= 0) {
-			x = saved.Left
-			y = saved.Top
-			width = saved.Right - saved.Left
-			height = saved.Bottom - saved.Top
-		} else {
-			if useSavedRect {
-				x = saved.Left
-				y = saved.Top
-			}
-			width = int32(cnf.Size.X)
-			height = int32(cnf.Size.Y)
-			if cnf.Decorated {
-				// Compute client size and position. Note that the client size is
-				// equal to the window size when we are in control of decorations.
-				r := windows.Rect{
-					Right:  width,
-					Bottom: height,
-				}
-				windows.AdjustWindowRectEx(&r, uint32(style), 0, dwExStyle)
-				width = r.Right - r.Left
-				height = r.Bottom - r.Top
-			}
-		}
-		if !cnf.Decorated {
-			// Enable drop shadows when we draw decorations.
-			windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{
-				CxLeftWidth:    -1,
-				CxRightWidth:   -1,
-				CyTopHeight:    -1,
-				CyBottomHeight: -1,
-			})
-		}
+		x, y, width, height = resolveWindowedRect(useSavedRect, saved, cnf, style)
 
 	case Fullscreen:
 		windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{})
 		showMode = windows.SW_SHOWNORMAL
 		swpStyle |= windows.SWP_SHOWWINDOW
 		place := windows.GetWindowPlacement(w.hwnd)
-		if !wasFullscreen {
-			w.captureFullscreenRestore(place)
-		}
+		w.enterFullscreen(wasFullscreen, place)
 		if !wasFullscreen || place.IsMaximized() || place.IsMinimized() {
 			if place.IsMaximized() || place.IsMinimized() {
 				// Clear maximize/minimize state before SetWindowPos so DWM does not clamp to WorkArea.
@@ -1094,16 +1093,23 @@ func (w *window) Configure(options []Option) {
 				refRect = windows.GetWindowRect(w.hwnd)
 			}
 			if mi, ok := windows.GetMonitorInfo(refRect, windows.MONITOR_DEFAULTTOPRIMARY); ok {
-				x = mi.Monitor.Left
-				y = mi.Monitor.Top
-				width = mi.Monitor.Right - mi.Monitor.Left
-				height = mi.Monitor.Bottom - mi.Monitor.Top
+				x, y, width, height = rectOriginAndSize(mi.Monitor)
 			} else {
 				swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 			}
 		} else {
 			swpStyle |= windows.SWP_NOMOVE | windows.SWP_NOSIZE
 		}
+	}
+
+	if !cnf.Decorated && (cnf.Mode == Windowed || (wasFullscreen && cnf.Mode != Fullscreen)) {
+		// Enable drop shadows when we draw decorations.
+		windows.DwmExtendFrameIntoClientArea(w.hwnd, windows.Margins{
+			CxLeftWidth:    -1,
+			CxRightWidth:   -1,
+			CyTopHeight:    -1,
+			CyBottomHeight: -1,
+		})
 	}
 
 	// Disable the maximize button if MaxSize is set.

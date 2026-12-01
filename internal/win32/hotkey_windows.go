@@ -17,12 +17,13 @@ var (
 )
 
 const (
-	modNoRepeat        = 0x4000
-	hotkeyIDTogglePlay = 1
-	hotkeyIDNextTrack  = 2
-	hotkeyIDPrevTrack  = 3
-	hotkeyIDLikeTrack  = 4
-	hotkeyIDToggleLock = 5
+	modNoRepeat         = 0x4000
+	hotkeyIDTogglePlay  = 1
+	hotkeyIDNextTrack   = 2
+	hotkeyIDPrevTrack   = 3
+	hotkeyIDLikeTrack   = 4
+	hotkeyIDToggleLock  = 5
+	hotkeyIDToggleLyric = 6
 
 	ridInput              = 0x10000003
 	rimTypeMouse          = 0
@@ -91,6 +92,7 @@ func (h *hotkeyManager) registerAll(cfg config.Config) {
 		{hotkeyIDPrevTrack, cfg.Hotkeys.PrevTrack},
 		{hotkeyIDLikeTrack, cfg.Hotkeys.LikeTrack},
 		{hotkeyIDToggleLock, cfg.Hotkeys.ToggleLyricLock},
+		{hotkeyIDToggleLyric, cfg.Hotkeys.ToggleLyric},
 	}
 	for _, item := range bindings {
 		_, _, _ = procUnregisterHotKey.Call(h.hwnd, uintptr(item.id))
@@ -107,7 +109,7 @@ func (h *hotkeyManager) registerAll(cfg config.Config) {
 }
 
 func (h *hotkeyManager) unregisterAll() {
-	for id := hotkeyIDTogglePlay; id <= hotkeyIDToggleLock; id++ {
+	for id := hotkeyIDTogglePlay; id <= hotkeyIDToggleLyric; id++ {
 		_, _, _ = procUnregisterHotKey.Call(h.hwnd, uintptr(id))
 	}
 }
@@ -133,6 +135,10 @@ func (h *hotkeyManager) handleHotKey(id int) {
 	case hotkeyIDToggleLock:
 		if h.cb.OnToggleLock != nil {
 			go h.cb.OnToggleLock()
+		}
+	case hotkeyIDToggleLyric:
+		if h.cb.OnToggleEnabled != nil {
+			go h.cb.OnToggleEnabled()
 		}
 	}
 }
@@ -252,7 +258,7 @@ func (h *hotkeyManager) handleRawInput(lParam uintptr, winX, winY, winW, winH in
 }
 
 func (h *hotkeyManager) cleanup() {
-	for id := hotkeyIDTogglePlay; id <= hotkeyIDToggleLock; id++ {
+	for id := hotkeyIDTogglePlay; id <= hotkeyIDToggleLyric; id++ {
 		_, _, _ = procUnregisterHotKey.Call(h.hwnd, uintptr(id))
 	}
 	if h.rawRegistered {

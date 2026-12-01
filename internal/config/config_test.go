@@ -561,3 +561,74 @@ func TestUIWindowStatePersistenceAndSentinels(t *testing.T) {
 		}
 	}
 }
+
+func TestLoudnessMiniAndToggleLyricHotkeyConfig(t *testing.T) {
+	def := DefaultConfig()
+	if def.LoudnessNorm {
+		t.Fatalf("DefaultConfig().LoudnessNorm = true, want false")
+	}
+	if def.MiniX != -1 || def.MiniY != -1 {
+		t.Fatalf("DefaultConfig() MiniX/MiniY = (%d,%d), want (-1,-1)", def.MiniX, def.MiniY)
+	}
+	wantToggleLyric := HotkeyBinding{Modifiers: ModControl | ModAlt, VK: 'D', Label: "Ctrl+Alt+D"}
+	if def.Hotkeys.ToggleLyric != wantToggleLyric {
+		t.Fatalf("DefaultConfig().Hotkeys.ToggleLyric = %+v, want %+v", def.Hotkeys.ToggleLyric, wantToggleLyric)
+	}
+
+	exeDir := t.TempDir()
+	dataDir := t.TempDir()
+	t.Setenv("MUSICFOX_EXE_DIR", exeDir)
+	t.Setenv("MUSICFOX_DATA_DIR", dataDir)
+	cfgPath := filepath.Join(dataDir, "config.json")
+
+	// Legacy config omitting toggle_lyric, loudness_norm, mini_x, mini_y keeps defaults.
+	legacyJSON := `{"hotkeys":{"toggle_play":{"modifiers":3,"vk":80,"label":"Ctrl+Alt+P"}}}`
+	if err := os.WriteFile(cfgPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacy := LoadConfig()
+	if legacy.Hotkeys.ToggleLyric != wantToggleLyric {
+		t.Fatalf("omitted toggle_lyric lost default: got %+v, want %+v", legacy.Hotkeys.ToggleLyric, wantToggleLyric)
+	}
+	if legacy.LoudnessNorm || legacy.MiniX != -1 || legacy.MiniY != -1 {
+		t.Fatalf("omitted fields mismatch: loudness=%v mini=(%d,%d)", legacy.LoudnessNorm, legacy.MiniX, legacy.MiniY)
+	}
+
+	// Round-trip persistence with cleared ToggleLyric (VK: 0), LoudnessNorm: true, and MiniX/MiniY including 0.
+	saved := DefaultConfig()
+	saved.LoudnessNorm = true
+	saved.MiniX = 0
+	saved.MiniY = 240
+	saved.Hotkeys.ToggleLyric = HotkeyBinding{}
+	if err := SaveConfig(saved); err != nil {
+		t.Fatalf("SaveConfig failed: %v", err)
+	}
+	reloaded := LoadConfig()
+	if !reloaded.LoudnessNorm || reloaded.MiniX != 0 || reloaded.MiniY != 240 {
+		t.Fatalf("round-trip LoudnessNorm/Mini mismatch: loudness=%v mini=(%d,%d)", reloaded.LoudnessNorm, reloaded.MiniX, reloaded.MiniY)
+	}
+	if reloaded.Hotkeys.ToggleLyric != (HotkeyBinding{}) {
+		t.Fatalf("cleared ToggleLyric was reset to default on LoadConfig: %+v", reloaded.Hotkeys.ToggleLyric)
+	}
+
+	// Explicit JSON key with VK: 0 (without modifiers/label) also stays cleared.
+	if err := os.WriteFile(cfgPath, []byte(`{"hotkeys":{"toggle_lyric":{"vk":0}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	partialCleared := LoadConfig()
+	if partialCleared.Hotkeys.ToggleLyric != (HotkeyBinding{}) {
+		t.Fatalf("explicit VK:0 toggle_lyric not cleared: %+v", partialCleared.Hotkeys.ToggleLyric)
+	}
+
+	// Explicit empty object key stays cleared too, while omitted sibling hotkeys preserve defaults.
+	if err := os.WriteFile(cfgPath, []byte(`{"hotkeys":{"toggle_lyric":{}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	emptyObjCleared := LoadConfig()
+	if emptyObjCleared.Hotkeys.ToggleLyric != (HotkeyBinding{}) {
+		t.Fatalf("empty object toggle_lyric not cleared: %+v", emptyObjCleared.Hotkeys.ToggleLyric)
+	}
+	if emptyObjCleared.Hotkeys.TogglePlay != def.Hotkeys.TogglePlay {
+		t.Fatalf("omitted TogglePlay lost default: %+v", emptyObjCleared.Hotkeys.TogglePlay)
+	}
+}

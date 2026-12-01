@@ -367,7 +367,7 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 								})
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return a.layoutWindowControlsWithDivider(gtx, v.winMode, &a.btnTopFullscreen, &a.btnWinMin, &a.btnWinMax, &a.btnWinClose, v.pal.Text, v.pal.CardHover, v.pal.Border)
+								return a.layoutWindowControlsWithDivider(gtx, v.winMode, &a.btnTopMiniMode, &a.btnTopFullscreen, &a.btnWinMin, &a.btnWinMax, &a.btnWinClose, v.pal.Text, v.pal.CardHover, v.pal.Border)
 							}),
 						)
 					}),
@@ -1772,6 +1772,7 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 		{"prev_track", "上一首", snap.Hotkeys.PrevTrack},
 		{"like_track", "喜欢", snap.Hotkeys.LikeTrack},
 		{"toggle_lyric_lock", "锁定歌词", snap.Hotkeys.ToggleLyricLock},
+		{"toggle_lyric", "打开 / 关闭桌面歌词", snap.Hotkeys.ToggleLyric},
 	}
 
 	weightOpts := []struct {
@@ -2811,6 +2812,26 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 							})
 						}
 					})
+				})
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.settingsRow(gtx, v.pal, "响度均衡", func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.segOptionButton(gtx, v.pal, &a.btnLoudnessNormOn, "开启", snap.LoudnessNorm, func() {
+								next := true
+								a.sendControl(protocol.ControlRequest{Action: "set_loudness_norm", LoudnessNorm: &next})
+							})
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.segOptionButton(gtx, v.pal, &a.btnLoudnessNormOff, "关闭", !snap.LoudnessNorm, func() {
+								next := false
+								a.sendControl(protocol.ControlRequest{Action: "set_loudness_norm", LoudnessNorm: &next})
+							})
+						}),
+					)
 				})
 			}),
 		)
@@ -5887,7 +5908,7 @@ func (a *App) dragTitleSpacer(gtx layout.Context, minH unit.Dp) layout.Dimension
 	return layout.Dimensions{Size: sz}
 }
 
-func (a *App) layoutWindowControlsWithDivider(gtx layout.Context, mode app.WindowMode, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg, dividerCol color.NRGBA) layout.Dimensions {
+func (a *App) layoutWindowControlsWithDivider(gtx layout.Context, mode app.WindowMode, miniClk, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg, dividerCol color.NRGBA) layout.Dimensions {
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -5901,13 +5922,25 @@ func (a *App) layoutWindowControlsWithDivider(gtx layout.Context, mode app.Windo
 		}),
 		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return a.layoutWindowControls(gtx, mode, fullClk, minClk, maxClk, closeClk, fg, hoverBg)
+			return a.layoutWindowControls(gtx, mode, miniClk, fullClk, minClk, maxClk, closeClk, fg, hoverBg)
 		}),
 	)
 }
 
-func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg color.NRGBA) layout.Dimensions {
-	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, miniClk, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg color.NRGBA) layout.Dimensions {
+	var buf [9]layout.FlexChild
+	children := buf[:0]
+	if miniClk != nil {
+		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.drawWinControlButton(gtx, miniClk, 6, fg, hoverBg, func() {
+					a.enterMiniMode()
+				})
+			}),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(2)}.Layout),
+		)
+	}
+	children = append(children,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			fullKind := 4
 			if mode == app.Fullscreen {
@@ -5940,6 +5973,7 @@ func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, full
 			})
 		}),
 	)
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, children...)
 }
 
 func (a *App) drawWinControlButton(gtx layout.Context, clk *widget.Clickable, kind int, fg, hoverBg color.NRGBA, onClick func()) layout.Dimensions {
@@ -6054,6 +6088,8 @@ func (a *App) drawWinControlButton(gtx layout.Context, clk *widget.Clickable, ki
 				p.LineTo(f32.Pt(cx-g, cy+g))
 				p.LineTo(f32.Pt(cx-s, cy+g))
 				paint.FillShape(gtx.Ops, glyphCol, clip.Stroke{Path: p.End(), Width: strokeW}.Op())
+			case 6: // Mini mode vector icon
+				drawMiniModeIcon(gtx.Ops, cx, cy, s, strokeW, glyphCol)
 			}
 			return layout.Dimensions{Size: sz}
 		})
@@ -6408,7 +6444,7 @@ func (a *App) layoutUserMenu(gtx layout.Context, v frameView) layout.Dimensions 
 	menuW := gtx.Dp(unit.Dp(154))
 	maxX := gtx.Constraints.Max.X
 	minPad := gtx.Dp(unit.Dp(8))
-	posX := maxX - gtx.Dp(unit.Dp(192)) - menuW/2
+	posX := maxX - gtx.Dp(unit.Dp(226)) - menuW/2
 	if posX > maxX-menuW-minPad {
 		posX = maxX - menuW - minPad
 	}

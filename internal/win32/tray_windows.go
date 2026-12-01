@@ -18,41 +18,17 @@ var (
 	procLoadImageW          = user32.NewProc("LoadImageW")
 	procDestroyIcon         = user32.NewProc("DestroyIcon")
 	procCreateBitmap        = gdi32.NewProc("CreateBitmap")
-	procCreatePopupMenu     = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW         = user32.NewProc("AppendMenuW")
-	procDestroyMenu         = user32.NewProc("DestroyMenu")
-	procTrackPopupMenu      = user32.NewProc("TrackPopupMenu")
 	procSetForegroundWindow = user32.NewProc("SetForegroundWindow")
 )
 
 const (
 	nimAdd    = 0x00000000
+	nimModify = 0x00000001
 	nimDelete = 0x00000002
 
 	nifMessage = 0x00000001
 	nifIcon    = 0x00000002
 	nifTip     = 0x00000004
-
-	mfString    = 0x00000000
-	mfChecked   = 0x00000008
-	mfGrayed    = 0x00000001
-	mfSeparator = 0x00000800
-
-	tpmRightButton = 0x0002
-	tpmBottomAlign = 0x0020
-
-	cmdOpenUI        = 1001
-	cmdTogglePlay    = 1002
-	cmdPrevTrack     = 1003
-	cmdNextTrack     = 1004
-	cmdLikeTrack     = 1005
-	cmdToggleLock    = 1006
-	cmdResetTopEdge  = 1007
-	cmdToggleDouble  = 1008
-	cmdToggleTriple  = 1009
-	cmdRunAsAdmin    = 1010
-	cmdToggleEnabled = 1011
-	cmdQuit          = 1099
 )
 
 type guid struct {
@@ -89,11 +65,14 @@ type iconInfo struct {
 }
 
 type trayManager struct {
-	hwnd  uintptr
-	cfg   config.Config
-	cb    ActionCallbacks
-	hIcon uintptr
-	added bool
+	hwnd    uintptr
+	cfg     config.Config
+	shell   ShellState
+	cb      ActionCallbacks
+	hIcon   uintptr
+	added   bool
+	popup   *trayPopup
+	lastTip string
 }
 
 func loadAppTrayIcon() uintptr {
@@ -114,6 +93,11 @@ func newTrayManager(hwnd uintptr, cfg config.Config, cb ActionCallbacks) *trayMa
 		cfg:   cfg,
 		cb:    cb,
 		hIcon: loadAppTrayIcon(),
+		popup: newTrayPopup(hwnd, cfg, cb),
+		shell: ShellState{
+			Volume:   cfg.Volume,
+			PlayMode: config.NormalizePlayMode(cfg.PlayMode),
+		},
 	}
 }
 
@@ -122,20 +106,52 @@ func (t *trayManager) install() {
 	nid.UFlags = nifMessage | nifIcon | nifTip
 	nid.UCallbackMsg = wmTrayCallback
 	nid.HIcon = t.hIcon
-	tip, _ := syscall.UTF16FromString("MusicFox")
+	tipStr := formatTrayTitle(t.shell)
+	tip, _ := syscall.UTF16FromString(tipStr)
+	if len(tip) > len(nid.SzTip) {
+		tip = tip[:len(nid.SzTip)-1]
+		tip = append(tip, 0)
+	}
 	copy(nid.SzTip[:], tip)
 
 	r, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
 	if r != 0 {
 		t.added = true
+		t.lastTip = tipStr
 	}
 }
 
 func (t *trayManager) updateConfig(cfg config.Config) {
 	t.cfg = cfg
+	if t.popup != nil {
+		t.popup.updateConfig(cfg)
+	}
+}
+
+func (t *trayManager) updateShellState(st ShellState) {
+	t.shell = st
+	if t.popup != nil {
+		t.popup.updateShellState(st)
+	}
+	tipStr := formatTrayTitle(st)
+	if t.added && tipStr != t.lastTip {
+		nid := t.baseNID()
+		nid.UFlags = nifTip
+		tip, _ := syscall.UTF16FromString(tipStr)
+		if len(tip) > len(nid.SzTip) {
+			tip = tip[:len(nid.SzTip)-1]
+			tip = append(tip, 0)
+		}
+		copy(nid.SzTip[:], tip)
+		_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+		t.lastTip = tipStr
+	}
 }
 
 func (t *trayManager) remove() {
+	if t.popup != nil {
+		t.popup.cleanup()
+	}
 	if t.added {
 		nid := t.baseNID()
 		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
@@ -159,8 +175,13 @@ func (t *trayManager) handleTrayEvent(lParam uintptr) {
 	msg := uint32(lParam & 0xffff)
 	switch msg {
 	case wmLButtonDblClk, wmLButtonUp:
-		if msg == wmLButtonUp && t.cb.OnOpenUI != nil {
-			go t.cb.OnOpenUI()
+		if msg == wmLButtonUp {
+			if t.popup != nil && t.popup.visible {
+				t.popup.dismiss()
+			}
+			if t.cb.OnOpenUI != nil {
+				go t.cb.OnOpenUI()
+			}
 		}
 	case wmRButtonUp:
 		t.showMenu()
@@ -168,124 +189,12 @@ func (t *trayManager) handleTrayEvent(lParam uintptr) {
 }
 
 func (t *trayManager) showMenu() {
-	menu, _, _ := procCreatePopupMenu.Call()
-	if menu == 0 {
+	if t.popup == nil {
 		return
 	}
-	defer procDestroyMenu.Call(menu)
-
-	addItem := func(flags uintptr, id uintptr, label string) {
-		var lp *uint16
-		if label != "" {
-			lp = utf16Ptr(label)
-		}
-		_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(lp)))
-	}
-
-	addItem(mfString, cmdOpenUI, "打开 MusicFox")
-	addItem(mfSeparator, 0, "")
-	addItem(mfString, cmdTogglePlay, "播放 / 暂停")
-	addItem(mfString, cmdPrevTrack, "上一首")
-	addItem(mfString, cmdNextTrack, "下一首")
-	addItem(mfString, cmdLikeTrack, "喜欢")
-	addItem(mfSeparator, 0, "")
-
-	enabledFlags := uintptr(mfString)
-	if t.cfg.Lyric.Enabled {
-		enabledFlags |= mfChecked
-	}
-	addItem(enabledFlags, cmdToggleEnabled, "显示桌面歌词")
-
-	lockFlags := uintptr(mfString)
-	if t.cfg.Lyric.Locked {
-		lockFlags |= mfChecked
-	}
-	addItem(lockFlags, cmdToggleLock, "锁定歌词")
-
-	doubleFlags := uintptr(mfString)
-	if t.cfg.Lyric.DoubleLine {
-		doubleFlags |= mfChecked
-	}
-	addItem(doubleFlags, cmdToggleDouble, "双行歌词")
-
-	tripleFlags := uintptr(mfString)
-	if t.cfg.Lyric.TripleClickControl {
-		tripleFlags |= mfChecked
-	}
-	addItem(tripleFlags, cmdToggleTriple, "三击控制")
-	addItem(mfString, cmdResetTopEdge, "贴顶归位")
-
-	addItem(mfSeparator, 0, "")
-	if IsElevated() {
-		addItem(mfString|mfChecked|mfGrayed, cmdRunAsAdmin, "管理员权限 (已生效)")
-	} else {
-		addItem(mfString, cmdRunAsAdmin, "管理员权限")
-	}
-	addItem(mfSeparator, 0, "")
-	addItem(mfString, cmdQuit, "退出")
-
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	_, _, _ = procSetForegroundWindow.Call(t.hwnd)
-	_, _, _ = procTrackPopupMenu.Call(menu, tpmRightButton|tpmBottomAlign, uintptr(pt.X), uintptr(pt.Y), 0, t.hwnd, 0)
-	_, _, _ = procPostMessageW.Call(t.hwnd, 0, 0, 0)
-}
-
-func (t *trayManager) handleCommand(id uint16) {
-	switch id {
-	case cmdOpenUI:
-		if t.cb.OnOpenUI != nil {
-			go t.cb.OnOpenUI()
-		}
-	case cmdTogglePlay:
-		if t.cb.OnToggle != nil {
-			go t.cb.OnToggle()
-		}
-	case cmdPrevTrack:
-		if t.cb.OnPrev != nil {
-			go t.cb.OnPrev()
-		}
-	case cmdNextTrack:
-		if t.cb.OnNext != nil {
-			go t.cb.OnNext()
-		}
-	case cmdLikeTrack:
-		if t.cb.OnLike != nil {
-			go t.cb.OnLike()
-		}
-	case cmdToggleEnabled:
-		if t.cb.OnToggleEnabled != nil {
-			go t.cb.OnToggleEnabled()
-		}
-	case cmdToggleLock:
-		if t.cb.OnToggleLock != nil {
-			go t.cb.OnToggleLock()
-		}
-	case cmdResetTopEdge:
-		if t.cb.OnResetTopEdge != nil {
-			go t.cb.OnResetTopEdge()
-		}
-	case cmdToggleDouble:
-		if t.cb.OnToggleDouble != nil {
-			go t.cb.OnToggleDouble()
-		}
-	case cmdToggleTriple:
-		if t.cb.OnToggleTriple != nil {
-			go t.cb.OnToggleTriple()
-		}
-	case cmdRunAsAdmin:
-		if !IsElevated() {
-			go func() {
-				if err := EnableSilentAdminAndRelaunch(t.cfg.AutoStart); err == nil && t.cb.OnQuit != nil {
-					t.cb.OnQuit()
-				}
-			}()
-		}
-	case cmdQuit:
-		if t.cb.OnQuit != nil {
-			go t.cb.OnQuit()
-		}
-	}
+	t.popup.show(pt.X, pt.Y, t.cfg, t.shell)
 }
 
 func createTrayIcon() uintptr {

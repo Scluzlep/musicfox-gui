@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -719,4 +720,82 @@ func TestCheckQRLoginNoCookiePollutionAndMerge(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestDecodeResolvedStreamLoudness(t *testing.T) {
+	cases := []struct {
+		name            string
+		body            string
+		wantHasLoudness bool
+		wantGainDB      float64
+		wantPeak        float64
+	}{
+		{
+			name:            "gain and peak present",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.flac","type":"flac","gain":-7.25,"peak":0.94,"closedGain":-5.0,"closedPeak":0.8}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      -7.25,
+			wantPeak:        0.94,
+		},
+		{
+			name:            "gain present with null peak falls back to closedPeak",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.mp3","type":"mp3","gain":-3.5,"peak":null,"closedPeak":0.82}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      -3.5,
+			wantPeak:        0.82,
+		},
+		{
+			name:            "gain present without any positive peak defaults peak to 1.0",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.mp3","type":"mp3","gain":2.1,"peak":0,"closedPeak":0}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      2.1,
+			wantPeak:        1.0,
+		},
+		{
+			name:            "closedGain and closedPeak fallback when gain zero",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.flac","type":"flac","gain":0,"closedGain":-5.4,"closedPeak":0.76}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      -5.4,
+			wantPeak:        0.76,
+		},
+		{
+			name:            "closedGain fallback uses peak when closedPeak zero",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.flac","type":"flac","closedGain":-4.0,"peak":0.89}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      -4.0,
+			wantPeak:        0.89,
+		},
+		{
+			name:            "closedGain fallback defaults peak to 1.0 when both peaks missing",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.flac","type":"flac","closedGain":1.75}]}`,
+			wantHasLoudness: true,
+			wantGainDB:      1.75,
+			wantPeak:        1.0,
+		},
+		{
+			name:            "missing loudness fields",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.mp3","type":"mp3"}]}`,
+			wantHasLoudness: false,
+		},
+		{
+			name:            "near-zero loudness fields ignored",
+			body:            `{"code":200,"data":[{"url":"https://cdn.example.com/a.mp3","type":"mp3","gain":0.00005,"peak":0.9,"closedGain":-0.00005,"closedPeak":0.8}]}`,
+			wantHasLoudness: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := decodeResolvedStream([]byte(tc.body), "exhigh")
+			if !ok {
+				t.Fatalf("decodeResolvedStream returned ok=false")
+			}
+			if got.HasLoudness != tc.wantHasLoudness {
+				t.Fatalf("HasLoudness = %v, want %v (stream=%+v)", got.HasLoudness, tc.wantHasLoudness, got)
+			}
+			if math.Abs(got.GainDB-tc.wantGainDB) > 1e-9 || math.Abs(got.Peak-tc.wantPeak) > 1e-9 {
+				t.Fatalf("GainDB/Peak = (%v, %v), want (%v, %v)", got.GainDB, got.Peak, tc.wantGainDB, tc.wantPeak)
+			}
+		})
+	}
 }

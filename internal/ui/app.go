@@ -272,6 +272,10 @@ type App struct {
 	lastDrawPosMs       int64
 	lastDrawSweep       float64
 	autoRefreshInFlight bool
+	lastOpenRouteSeq    uint64
+
+	winOptionHook  func(...app.Option)
+	winPerformHook func(system.Action)
 
 	volMu       sync.Mutex
 	volTarget   float64
@@ -315,10 +319,12 @@ type App struct {
 	btnUserMenuBg             widget.Clickable
 	userMenuClicks            [2]widget.Clickable
 	btnTopSettings            widget.Clickable
+	btnTopMiniMode            widget.Clickable
 	btnTopFullscreen          widget.Clickable
 	btnWinMin                 widget.Clickable
 	btnWinMax                 widget.Clickable
 	btnWinClose               widget.Clickable
+	btnNpMiniMode             widget.Clickable
 	btnNpWinMin               widget.Clickable
 	btnNpWinMax               widget.Clickable
 	btnNpWinClose             widget.Clickable
@@ -514,7 +520,7 @@ type App struct {
 	btnOffsetMinus  widget.Clickable
 	btnOffsetPlus   widget.Clickable
 	btnOffsetReset  widget.Clickable
-	hotkeyClicks    [5]widget.Clickable
+	hotkeyClicks    [6]widget.Clickable
 	recordingAction string
 
 	// Cache controls
@@ -566,6 +572,8 @@ type App struct {
 	btnAudioEnhOn           widget.Clickable
 	btnAudioEnhOff          widget.Clickable
 	btnAudioEnhInfo         widget.Clickable
+	btnLoudnessNormOn       widget.Clickable
+	btnLoudnessNormOff      widget.Clickable
 
 	// Font picker modal
 	fontPickerVisible  bool
@@ -712,6 +720,7 @@ type App struct {
 	npVolHoverUntil   time.Time
 	npVolPopoverAnim  float32
 	npVolFloat        widget.Float
+	npBottomSpacePx   int
 	miniVolHoverTag   byte
 	miniVolHovered    bool
 	miniVolHoverUntil time.Time
@@ -723,6 +732,8 @@ type App struct {
 	lyricEstRowY        []int
 	lastLyricLine       int
 	lastLyricCount      int
+	lastLyricTrackID    int64
+	lastLyricVer        uint64
 	manualScrollAt      time.Time
 	lyricScrollShowAt   time.Time
 	lyricScrollAlpha    float32
@@ -752,13 +763,32 @@ type App struct {
 	lastNpClockRendered    bool
 	lastNpCoverPx          int
 	lastVolPopWidth        int
+	lastVolPopHeight       int
 	lastVolPopLabelW       int
+	lastVolPopLabelBoxW    int
 	lastVolPopLabelCenterX float32
+	lastVolPopX            int
+	lastVolPopY            int
+	lastVolPopDown         bool
+}
+
+func parseInitialRoute(args []string) routeKind {
+	for i := 0; i < len(args); i++ {
+		arg := strings.TrimSpace(args[i])
+		if strings.EqualFold(arg, "--route=settings") {
+			return routeSettings
+		}
+		if strings.EqualFold(arg, "--route") && i+1 < len(args) && strings.EqualFold(strings.TrimSpace(args[i+1]), "settings") {
+			return routeSettings
+		}
+	}
+	return routeHome
 }
 
 func Run(client *protocol.Client) {
 	cfg := config.LoadConfig()
 	savedWin := config.LoadUIWindowState()
+	initRoute := parseInitialRoute(os.Args[1:])
 	go func() {
 		w := new(app.Window)
 		initRestoreW, initRestoreH := unit.Dp(1120), unit.Dp(740)
@@ -768,8 +798,9 @@ func Run(client *protocol.Client) {
 			app.Decorated(false),
 			app.MinSize(unit.Dp(860), unit.Dp(580)),
 		}
+		var dpiScale float32
 		if savedWin.HasPosition && savedWin.Width > 0 && savedWin.Height > 0 {
-			dpiScale := win32.DPIAtRect(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height)
+			dpiScale = win32.DPIAtRect(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height)
 			if dpiScale <= 0 {
 				dpiScale = 1.0
 			}
@@ -788,9 +819,16 @@ func Run(client *protocol.Client) {
 			}
 			winOpts = append(winOpts, app.InitialPlacement(cx, cy, cw, ch, savedWin.Maximized))
 		} else {
+			dpiScale = win32.DPIAtRect(0, 0, 1120, 740)
+			if dpiScale <= 0 {
+				dpiScale = 1.0
+			}
 			winOpts = append(winOpts, app.Size(unit.Dp(1120), unit.Dp(740)))
 		}
-		w.Option(winOpts...)
+		initWinMode := app.Windowed
+		if initWinState.HasPosition && initWinState.Maximized {
+			initWinMode = app.Maximized
+		}
 
 		preMuteVol := cfg.Volume
 		if preMuteVol <= 0.01 {
@@ -833,6 +871,7 @@ func Run(client *protocol.Client) {
 				ShowClock:           cfg.ShowClock,
 				AudioDeviceID:       cfg.AudioDeviceID,
 				AudioEnhancements:   cfg.AudioEnhancements,
+				LoudnessNorm:        cfg.LoudnessNorm,
 				CacheDir:            cfg.CacheDir,
 				CacheMaxMB:          cfg.CacheMaxMB,
 				Quality:             cfg.Quality,
@@ -861,12 +900,13 @@ func Run(client *protocol.Client) {
 			searchType:          1,
 			coverScale:          0.95,
 			npChromeAlpha:       1.0,
+			winMode:             initWinMode,
 			preFullscreenMode:   app.Windowed,
 			restoreW:            initRestoreW,
 			restoreH:            initRestoreH,
 			winState:            initWinState,
 			lastSavedWinState:   initWinState,
-			lastPxPerDp:         1.0,
+			lastPxPerDp:         dpiScale,
 			sysDark:             sysDark,
 			themeMix:            initThemeMix,
 			themeMixReady:       true,
@@ -916,6 +956,7 @@ func Run(client *protocol.Client) {
 		a.covers = NewCoverManager(func() {
 			w.Invalidate()
 		})
+		w.Option(winOpts...)
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
@@ -952,6 +993,12 @@ func Run(client *protocol.Client) {
 			}
 		}()
 		a.ensureHomeLoaded()
+		if initRoute == routeSettings {
+			a.showNowPlaying = false
+			a.queueOpen = false
+			a.navigateTo(navEntry{kind: routeSettings})
+			a.routeAnim = 1
+		}
 
 		var ops op.Ops
 		for {
@@ -976,37 +1023,7 @@ func Run(client *protocol.Client) {
 					a.syncWindowState(false)
 				}
 			case app.ConfigEvent:
-				if !e.Config.Focused && a.recordingAction != "" {
-					a.setRecordingAction("")
-				}
-				curSysDark := win32.IsSystemDarkMode()
-				a.mu.Lock()
-				modeChanged := e.Config.Mode != a.winMode
-				sizeChanged := e.Config.Size != a.lastWinSize
-				darkChanged := curSysDark != a.sysDark
-				a.winMode = e.Config.Mode
-				a.lastWinSize = e.Config.Size
-				a.sysDark = curSysDark
-				if e.Config.Mode == app.Windowed && e.Config.Size.X > 0 && e.Config.Size.Y > 0 {
-					pxPerDp := a.lastPxPerDp
-					if pxPerDp <= 0 {
-						pxPerDp = 1.0
-					}
-					a.restoreW = unit.Dp(float32(e.Config.Size.X) / pxPerDp)
-					a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
-				}
-				a.mu.Unlock()
-				if modeChanged {
-					a.onWindowModeChange(e.Config.Mode)
-				}
-				if modeChanged && e.Config.Mode != app.Fullscreen && e.Config.Mode != app.Minimized {
-					a.restoreFullscreenLyricIfNeeded(false)
-				}
-				a.syncWindowState(false)
-				if modeChanged {
-					a.lastPtrActivity = time.Now()
-				}
-				if modeChanged || sizeChanged || darkChanged {
+				if modeChanged, sizeChanged, darkChanged := a.handleConfigEvent(e); modeChanged || sizeChanged || darkChanged {
 					w.Invalidate()
 				}
 			case app.FrameEvent:
@@ -1027,6 +1044,63 @@ func Run(client *protocol.Client) {
 		}
 	}()
 	app.Main()
+}
+
+func (a *App) handleConfigEvent(e app.ConfigEvent) (modeChanged, sizeChanged, darkChanged bool) {
+	if !e.Config.Focused && a.recordingAction != "" {
+		a.setRecordingAction("")
+	}
+	curSysDark := win32.IsSystemDarkMode()
+
+	a.mu.Lock()
+	hwnd := a.hwnd
+	pxPerDp := a.lastPxPerDp
+	a.mu.Unlock()
+
+	var placementInfo win32.WindowPlacementInfo
+	var havePlacement bool
+	if pxPerDp <= 0 && hwnd != 0 {
+		if info, ok := win32.QueryWindowPlacement(hwnd); ok {
+			placementInfo = info
+			havePlacement = true
+			pxPerDp = win32.DPIAtRect(info.NormalX, info.NormalY, info.NormalW, info.NormalH)
+		}
+		if pxPerDp <= 0 {
+			pxPerDp = win32.WindowDPI(hwnd)
+		}
+	}
+
+	a.mu.Lock()
+	prevMode := a.winMode
+	if a.lastPxPerDp > 0 {
+		pxPerDp = a.lastPxPerDp
+	} else if pxPerDp > 0 {
+		a.lastPxPerDp = pxPerDp
+	}
+	modeChanged = e.Config.Mode != prevMode
+	sizeChanged = e.Config.Size != a.lastWinSize
+	darkChanged = curSysDark != a.sysDark
+	a.winMode = e.Config.Mode
+	a.lastWinSize = e.Config.Size
+	a.sysDark = curSysDark
+	notFullscreen := e.Config.Mode != app.Fullscreen && prevMode != app.Fullscreen && (!havePlacement || !placementInfo.Fullscreen)
+	if e.Config.Mode == app.Windowed && prevMode == app.Windowed && notFullscreen && pxPerDp > 0 && e.Config.Size.X > 0 && e.Config.Size.Y > 0 {
+		a.restoreW = unit.Dp(float32(e.Config.Size.X) / pxPerDp)
+		a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
+	}
+	a.mu.Unlock()
+
+	if modeChanged {
+		a.onWindowModeChange(e.Config.Mode)
+	}
+	if modeChanged && e.Config.Mode != app.Fullscreen && e.Config.Mode != app.Minimized {
+		a.restoreFullscreenLyricIfNeeded(false)
+	}
+	a.syncWindowState(false)
+	if modeChanged {
+		a.lastPtrActivity = time.Now()
+	}
+	return modeChanged, sizeChanged, darkChanged
 }
 
 func (a *App) currentEntryLocked() navEntry {
@@ -1571,7 +1645,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			a.toggleShowNowPlaying()
 		case key.NameF7:
 			if a.isShowNowPlaying() {
-				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(208)))
+				a.toggleQualityMenu(true, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(242)))
 			} else {
 				a.toggleQualityMenu(false, gtx.Constraints.Max.X-gtx.Dp(unit.Dp(248)))
 			}
@@ -2216,7 +2290,16 @@ func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
 		a.cloudLoaded = false
 		a.exploreLoadedCat = ""
 	}
-	changed := (userChanged && a.winMode != app.Minimized) || shouldInvalidateSnapshot(prevSnap, s, a.winMode, a.showNowPlaying, a.lastDrawPosMs, a.lastDrawSweep)
+	openRouteTriggered := false
+	if s.OpenRouteSeq != a.lastOpenRouteSeq {
+		a.lastOpenRouteSeq = s.OpenRouteSeq
+		if strings.EqualFold(strings.TrimSpace(s.OpenRoute), "settings") {
+			a.showNowPlaying = false
+			a.pendingNav = &navEntry{kind: routeSettings}
+			openRouteTriggered = true
+		}
+	}
+	changed := openRouteTriggered || (userChanged && a.winMode != app.Minimized) || shouldInvalidateSnapshot(prevSnap, s, a.winMode, a.showNowPlaying, a.lastDrawPosMs, a.lastDrawSweep)
 	if changed {
 		a.lastDrawPosMs = s.PositionMs
 		a.lastDrawSweep = s.WordProgress
@@ -2280,6 +2363,10 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		a.ShowClock != b.ShowClock ||
 		a.AudioDeviceID != b.AudioDeviceID ||
 		a.AudioEnhancements != b.AudioEnhancements ||
+		a.LoudnessNorm != b.LoudnessNorm ||
+		a.MiniMode != b.MiniMode ||
+		a.OpenRoute != b.OpenRoute ||
+		a.OpenRouteSeq != b.OpenRouteSeq ||
 		a.SystemVolumePercent != b.SystemVolumePercent ||
 		a.SystemMuted != b.SystemMuted ||
 		a.SpatialAudioActive != b.SpatialAudioActive ||
@@ -2742,8 +2829,28 @@ func (a *App) openTrackMenu(target trackMenuTarget) {
 	}
 }
 
+func (a *App) applyWinOptions(opts ...app.Option) {
+	if a.winOptionHook != nil {
+		a.winOptionHook(opts...)
+		return
+	}
+	if a.win != nil {
+		a.win.Option(opts...)
+	}
+}
+
+func (a *App) performWindowAction(act system.Action) {
+	if a.winPerformHook != nil {
+		a.winPerformHook(act)
+		return
+	}
+	if a.win != nil {
+		a.win.Perform(act)
+	}
+}
+
 func (a *App) minimizeWindow() {
-	a.win.Option(app.Minimized.Option())
+	a.applyWinOptions(app.Minimized.Option())
 }
 
 func (a *App) toggleMaximizeWindow() {
@@ -2755,7 +2862,7 @@ func (a *App) toggleMaximizeWindow() {
 		a.toggleFullscreen()
 		return
 	}
-	if a.win == nil {
+	if a.win == nil && a.winOptionHook == nil {
 		return
 	}
 	if rw < 860 {
@@ -2765,9 +2872,9 @@ func (a *App) toggleMaximizeWindow() {
 		rh = 740
 	}
 	if curMode == app.Maximized {
-		a.win.Option(app.Size(rw, rh))
+		a.applyWinOptions(app.Size(rw, rh))
 	} else {
-		a.win.Option(app.Maximized.Option())
+		a.applyWinOptions(app.Maximized.Option())
 	}
 }
 
@@ -2925,7 +3032,6 @@ func (a *App) toggleFullscreen() {
 	a.mu.Lock()
 	curMode := a.winMode
 	preMode := a.preFullscreenMode
-	rw, rh := a.restoreW, a.restoreH
 	if curMode != app.Fullscreen {
 		if curMode == app.Maximized {
 			a.preFullscreenMode = app.Maximized
@@ -2964,26 +3070,36 @@ func (a *App) toggleFullscreen() {
 		a.restoreFullscreenLyricIfNeeded(false)
 	}
 
-	if a.win == nil {
+	if a.win == nil && a.winOptionHook == nil {
 		return
 	}
-	if rw < 860 {
-		rw = 1120
-	}
-	if rh < 580 {
-		rh = 740
-	}
 	if curMode != app.Fullscreen {
-		a.win.Option(app.Fullscreen.Option())
+		a.applyWinOptions(app.Fullscreen.Option())
 	} else if preMode == app.Maximized {
-		a.win.Option(app.Maximized.Option())
+		a.applyWinOptions(app.Maximized.Option())
 	} else {
-		a.win.Option(app.Windowed.Option(), app.Size(rw, rh))
+		a.applyWinOptions(app.Windowed.Option())
 	}
 }
 
 func (a *App) closeWindow() {
-	a.win.Perform(system.ActionClose)
+	a.performWindowAction(system.ActionClose)
+}
+
+func (a *App) enterMiniMode() {
+	a.unsuspendHotkeysSyncIfRecording()
+	a.restoreFullscreenLyricIfNeeded(true)
+	a.syncWindowState(true)
+	if a.client != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		err := a.client.Control(ctx, protocol.ControlRequest{Action: "enter_mini_mode"})
+		cancel()
+		if err != nil {
+			a.setError("进入迷你模式失败: " + err.Error())
+			return
+		}
+	}
+	a.performWindowAction(system.ActionClose)
 }
 
 func expApproach(cur *float32, target float32, dt, speed float64, eps float32) bool {

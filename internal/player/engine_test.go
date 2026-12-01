@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -41,6 +42,14 @@ func (s *mockSink) drainFrames(frames int) (int, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.mixer.Stream(buf)
+}
+
+func (s *mockSink) drainSamples(frames int) ([][2]float64, int, bool) {
+	buf := make([][2]float64, frames)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, ok := s.mixer.Stream(buf)
+	return buf[:n], n, ok
 }
 
 func buildTestWAV(sampleRate, numFrames int) []byte {
@@ -966,5 +975,296 @@ func TestPreparePlayAtInitialSeekMs(t *testing.T) {
 	}
 	if posStarted < 2900 || posStarted > 3400 {
 		t.Fatalf("started PositionMs() = %d, want ~3000 without resetting to 0", posStarted)
+	}
+}
+
+func maxAbsSample(samples [][2]float64) float64 {
+	var m float64
+	for _, s := range samples {
+		if a := math.Abs(s[0]); a > m {
+			m = a
+		}
+		if a := math.Abs(s[1]); a > m {
+			m = a
+		}
+	}
+	return m
+}
+
+func TestEngineLoudnessNormalizationLiveToggleAndSeek(t *testing.T) {
+	// 2s stereo 0.5 amplitude 997 Hz WAV.
+	wavData := buildSineWAV(44100, []struct {
+		amp      float64
+		freqHz   float64
+		duration float64
+	}{{amp: 0.5, freqHz: 997, duration: 2.0}})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/wav")
+		_, _ = w.Write(wavData)
+	}))
+	defer srv.Close()
+
+	eng := NewEngine(1.0, nil)
+	if err := eng.ConfigureCache(t.TempDir(), 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	if eng.LoudnessNormalization() {
+		t.Fatal("expected default LoudnessNormalization() == false")
+	}
+
+	gen := eng.PreparePlay(2000)
+	if err := eng.PlayTrackWithGen(gen, 8001, "exhigh", 2000, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/norm.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			HasLoudness:   true,
+			GainDB:        -6.0,
+			Peak:          0.5,
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen failed: %v", err)
+	}
+
+	// Stream loudness metadata should be persisted immediately.
+	info, ok := eng.cache.GetLoudness(8001)
+	if !ok || info.GainDB != -6.0 || info.Peak != 0.5 {
+		t.Fatalf("GetLoudness(8001) = (%+v, %v), want (-6.0, 0.5, true)", info, ok)
+	}
+
+	eng.mu.Lock()
+	origStreamer := eng.streamer
+	origLoud := eng.loud
+	eng.mu.Unlock()
+	if origLoud == nil {
+		t.Fatal("expected engine.loud to be initialized")
+	}
+
+	// Disabled: drains at ~0.5 peak without attenuation.
+	s1, n1, ok1 := sink.drainSamples(1024)
+	if !ok1 || n1 == 0 {
+		t.Fatalf("drainSamples(disabled) = (%d, %v)", n1, ok1)
+	}
+	if p := maxAbsSample(s1); math.Abs(p-0.5) > 0.02 {
+		t.Fatalf("disabled peak = %v, want ~0.5", p)
+	}
+
+	// Enable mid-song: live attenuation (~0.5 * 10^(-6/20) ~= 0.2506) without reopening stream.
+	eng.SetLoudnessNormalization(true)
+	if !eng.LoudnessNormalization() {
+		t.Fatal("expected LoudnessNormalization() == true")
+	}
+	eng.mu.Lock()
+	afterStreamer := eng.streamer
+	eng.mu.Unlock()
+	if afterStreamer != origStreamer || eng.gen.Load() != gen {
+		t.Fatal("SetLoudnessNormalization reopened stream instead of updating live")
+	}
+	s2, n2, ok2 := sink.drainSamples(1024)
+	if !ok2 || n2 == 0 {
+		t.Fatalf("drainSamples(enabled) = (%d, %v)", n2, ok2)
+	}
+	wantAtten := 0.5 * math.Pow(10.0, -6.0/20.0)
+	if p := maxAbsSample(s2); math.Abs(p-wantAtten) > 0.02 {
+		t.Fatalf("enabled peak = %v, want ~%v", p, wantAtten)
+	}
+
+	// SeekMs preserves enabled state and track loudness gain.
+	if err := eng.SeekMs(500); err != nil {
+		t.Fatalf("SeekMs failed: %v", err)
+	}
+	s3, n3, ok3 := sink.drainSamples(1024)
+	if !ok3 || n3 == 0 {
+		t.Fatalf("drainSamples(after seek) = (%d, %v)", n3, ok3)
+	}
+	if p := maxAbsSample(s3); math.Abs(p-wantAtten) > 0.02 {
+		t.Fatalf("post-seek enabled peak = %v, want ~%v", p, wantAtten)
+	}
+
+	// Disable mid-song: immediately restores ~0.5 peak.
+	eng.SetLoudnessNormalization(false)
+	s4, n4, ok4 := sink.drainSamples(1024)
+	if !ok4 || n4 == 0 {
+		t.Fatalf("drainSamples(re-disabled) = (%d, %v)", n4, ok4)
+	}
+	if p := maxAbsSample(s4); math.Abs(p-0.5) > 0.02 {
+		t.Fatalf("re-disabled peak = %v, want ~0.5", p)
+	}
+}
+
+func TestEngineLoudnessBackgroundAnalysisOnCachedDownloadAndPrefetch(t *testing.T) {
+	// 1.2s -20 dBFS WAV (amp=0.1) -> analyzed gainDB ~ +6.0 dB, peak ~ 0.1.
+	wavQuiet := buildSineWAV(44100, []struct {
+		amp      float64
+		freqHz   float64
+		duration float64
+	}{{amp: 0.1, freqHz: 997, duration: 1.2}})
+
+	// 1.2s 0 dBFS WAV (amp=1.0) -> analyzed gainDB ~ -14.0 dB, peak ~ 1.0.
+	wavLoud := buildSineWAV(44100, []struct {
+		amp      float64
+		freqHz   float64
+		duration float64
+	}{{amp: 1.0, freqHz: 997, duration: 1.2}})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/wav")
+		switch r.URL.Path {
+		case "/quiet.wav":
+			_, _ = w.Write(wavQuiet)
+		default:
+			_, _ = w.Write(wavLoud)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(1.0, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+	eng.SetLoudnessNormalization(true)
+
+	// Case A: Pre-populate cached file WITHOUT loudness.json entry -> background analysis hot-updates e.loud and saves.
+	f, d, stem, err := eng.cache.PrepareTemp(9001, "exhigh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(wavQuiet); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	cachedPath := filepath.Join(d, stem+".wav")
+	eng.cache.CommitTemp(f.Name(), d, cachedPath)
+
+	gen1 := eng.PreparePlay(1200)
+	if err := eng.PlayTrackWithGen(gen1, 9001, "exhigh", 1200, func(_ context.Context) (protocol.ResolvedStream, error) {
+		t.Fatal("resolve should not be called on cache hit")
+		return protocol.ResolvedStream{}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(cached) failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.GetLoudness(9001); ok {
+			eng.mu.Lock()
+			l := eng.loud
+			eng.mu.Unlock()
+			if l != nil && math.Abs(l.LinearGain()-math.Pow(10.0, 6.0/20.0)) < 0.1 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	infoA, okA := eng.cache.GetLoudness(9001)
+	if !okA || math.Abs(infoA.GainDB-6.0) > 0.3 {
+		t.Fatalf("cached background GetLoudness(9001) = (%+v, %v), want gain ~+6.0", infoA, okA)
+	}
+	eng.mu.Lock()
+	loudA := eng.loud
+	eng.mu.Unlock()
+	if loudA == nil || math.Abs(loudA.LinearGain()-math.Pow(10.0, 6.0/20.0)) > 0.1 {
+		t.Fatalf("expected hot-updated linear gain ~1.995, got %v", loudA)
+	}
+	sA, nA, okSA := sink.drainSamples(2048)
+	if !okSA || nA == 0 {
+		t.Fatalf("drainSamples(cached hot-update) = (%d, %v)", nA, okSA)
+	}
+	wantBoosted := 0.1 * math.Pow(10.0, 6.0/20.0)
+	if p := maxAbsSample(sA); math.Abs(p-wantBoosted) > 0.02 {
+		t.Fatalf("hot-updated cached peak = %v, want ~%v", p, wantBoosted)
+	}
+
+	// Case B: Online progressive download with HasLoudness=false -> analyzes after download completes and hot-updates.
+	gen2 := eng.PreparePlay(1200)
+	if err := eng.PlayTrackWithGen(gen2, 9002, "exhigh", 1200, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/loud.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			HasLoudness:   false,
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(online) failed: %v", err)
+	}
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.GetLoudness(9002); ok {
+			eng.mu.Lock()
+			l := eng.loud
+			eng.mu.Unlock()
+			if l != nil && math.Abs(l.LinearGain()-math.Pow(10.0, -14.0/20.0)) < 0.05 {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	infoB, okB := eng.cache.GetLoudness(9002)
+	if !okB || math.Abs(infoB.GainDB-(-14.0)) > 0.3 {
+		t.Fatalf("online post-download GetLoudness(9002) = (%+v, %v), want gain ~-14.0", infoB, okB)
+	}
+	eng.mu.Lock()
+	loudB := eng.loud
+	eng.mu.Unlock()
+	if loudB == nil || math.Abs(loudB.LinearGain()-math.Pow(10.0, -14.0/20.0)) > 0.05 {
+		t.Fatalf("expected hot-updated linear gain ~0.1995 for 9002, got %v", loudB)
+	}
+
+	// Case C: PrefetchTrack saves HasLoudness=true directly, and analyzes HasLoudness=false on completion.
+	eng.Stop()
+	eng.PrefetchTrack(9003, "exhigh", 1200, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/quiet.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			HasLoudness:   true,
+			GainDB:        -4.5,
+			Peak:          0.88,
+		}, nil
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.Lookup(9003, "exhigh"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	infoC1, okC1 := eng.cache.GetLoudness(9003)
+	if !okC1 || infoC1.GainDB != -4.5 || infoC1.Peak != 0.88 {
+		t.Fatalf("prefetch HasLoudness=true GetLoudness(9003) = (%+v, %v)", infoC1, okC1)
+	}
+
+	eng.PrefetchTrack(9004, "exhigh", 1200, func(_ context.Context) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/quiet.wav",
+			Ext:           "wav",
+			ActualQuality: "exhigh",
+			HasLoudness:   false,
+		}, nil
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := eng.cache.Lookup(9004, "exhigh"); ok {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	infoC2, okC2 := eng.cache.GetLoudness(9004)
+	if !okC2 || math.Abs(infoC2.GainDB-6.0) > 0.3 {
+		t.Fatalf("prefetch HasLoudness=false analyzed GetLoudness(9004) = (%+v, %v), want ~+6.0", infoC2, okC2)
 	}
 }

@@ -1,13 +1,17 @@
 package player
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
 var cachedAudioExts = []string{".flac", ".mp3", ".ogg", ".wav"}
@@ -22,6 +26,12 @@ type resolvedTierEntry struct {
 	at     time.Time
 }
 
+// LoudnessInfo stores per-track loudness normalization metadata persisted in loudness.json.
+type LoudnessInfo struct {
+	GainDB float64 `json:"gain_db"`
+	Peak   float64 `json:"peak"`
+}
+
 // CacheStats describes the configured audio disk cache directory and usage.
 type CacheStats struct {
 	Dir       string
@@ -32,14 +42,16 @@ type CacheStats struct {
 
 // AudioCache manages persistent per-track audio files with LRU size eviction.
 type AudioCache struct {
-	mu            sync.Mutex
-	dir           string
-	maxMB         int64
-	usedBytes     int64
-	fileCount     int
-	activeSet     map[string]int
-	resolvedTiers map[string]resolvedTierEntry
-	onChanged     func()
+	mu              sync.Mutex
+	loudnessWriteMu sync.Mutex
+	dir             string
+	maxMB           int64
+	usedBytes       int64
+	fileCount       int
+	activeSet       map[string]int
+	resolvedTiers   map[string]resolvedTierEntry
+	loudness        map[int64]LoudnessInfo
+	onChanged       func()
 }
 
 // NewAudioCache constructs an AudioCache and performs an initial directory scan.
@@ -49,13 +61,38 @@ func NewAudioCache(dir string, maxMB int64, onChanged func()) *AudioCache {
 		maxMB:         maxMB,
 		activeSet:     make(map[string]int),
 		resolvedTiers: make(map[string]resolvedTierEntry),
+		loudness:      make(map[int64]LoudnessInfo),
 		onChanged:     onChanged,
 	}
 	if c.maxMB < -1 {
 		c.maxMB = 2048
 	}
+	if c.dir != "" && c.maxMB != 0 {
+		c.loudness = loadLoudnessFile(c.dir)
+	}
 	c.Scan(true)
 	return c
+}
+
+func loadLoudnessFile(dir string) map[int64]LoudnessInfo {
+	m := make(map[int64]LoudnessInfo)
+	if dir == "" {
+		return m
+	}
+	var loaded map[int64]LoudnessInfo
+	if err := config.ReadJSON(filepath.Join(dir, "loudness.json"), &loaded); err == nil && loaded != nil {
+		for id, info := range loaded {
+			if id > 0 &&
+				!math.IsNaN(info.GainDB) && !math.IsInf(info.GainDB, 0) &&
+				!math.IsNaN(info.Peak) && !math.IsInf(info.Peak, 0) {
+				if info.Peak < 0 {
+					info.Peak = 0
+				}
+				m[id] = info
+			}
+		}
+	}
+	return m
 }
 
 func cleanCacheDir(dir string) string {
@@ -117,15 +154,39 @@ func (c *AudioCache) Configure(dir string, maxMB int64) error {
 		_ = os.Remove(probeName)
 	}
 
+	var diskLoudness map[int64]LoudnessInfo
+	if cleanDir != "" && maxMB != 0 {
+		diskLoudness = loadLoudnessFile(cleanDir)
+	}
+
+	c.loudnessWriteMu.Lock()
 	c.mu.Lock()
-	if c.dir != cleanDir || maxMB == 0 {
+	dirChanged := c.dir != cleanDir
+	wasDisabled := c.maxMB == 0
+	if dirChanged || maxMB == 0 {
 		clear(c.resolvedTiers)
+	}
+	if dirChanged {
+		if diskLoudness != nil {
+			c.loudness = diskLoudness
+		} else {
+			c.loudness = make(map[int64]LoudnessInfo)
+		}
+	} else if maxMB == 0 {
+		clear(c.loudness)
+	} else if wasDisabled && diskLoudness != nil {
+		for id, info := range diskLoudness {
+			if _, exists := c.loudness[id]; !exists {
+				c.loudness[id] = info
+			}
+		}
 	}
 	c.dir = cleanDir
 	c.maxMB = maxMB
 	c.scanAndEnforceLocked(true)
 	cb := c.onChanged
 	c.mu.Unlock()
+	c.loudnessWriteMu.Unlock()
 
 	if cb != nil {
 		cb()
@@ -342,22 +403,27 @@ func (c *AudioCache) CommitTemp(tmpPath, targetDir, targetPath string) {
 
 // Clear removes all managed audio cache files in the cache directory except currently open handles.
 func (c *AudioCache) Clear() error {
+	c.loudnessWriteMu.Lock()
 	c.mu.Lock()
 	clear(c.resolvedTiers)
+	clear(c.loudness)
 	dir := c.dir
 	if dir == "" {
 		c.usedBytes = 0
 		c.fileCount = 0
 		cb := c.onChanged
 		c.mu.Unlock()
+		c.loudnessWriteMu.Unlock()
 		if cb != nil {
 			cb()
 		}
 		return nil
 	}
+	_ = os.Remove(filepath.Join(dir, "loudness.json"))
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		c.mu.Unlock()
+		c.loudnessWriteMu.Unlock()
 		return err
 	}
 	for _, e := range entries {
@@ -377,11 +443,59 @@ func (c *AudioCache) Clear() error {
 	c.scanAndEnforceLocked(false)
 	cb := c.onChanged
 	c.mu.Unlock()
+	c.loudnessWriteMu.Unlock()
 
 	if cb != nil {
 		cb()
 	}
 	return nil
+}
+
+// GetLoudness returns persisted or in-session loudness metadata for trackID.
+func (c *AudioCache) GetLoudness(trackID int64) (LoudnessInfo, bool) {
+	if trackID <= 0 {
+		return LoudnessInfo{}, false
+	}
+	c.mu.Lock()
+	info, ok := c.loudness[trackID]
+	c.mu.Unlock()
+	return info, ok
+}
+
+// SaveLoudness records loudness metadata for trackID and atomically persists loudness.json.
+func (c *AudioCache) SaveLoudness(trackID int64, gainDB, peak float64) {
+	if trackID <= 0 || math.IsNaN(gainDB) || math.IsInf(gainDB, 0) || math.IsNaN(peak) || math.IsInf(peak, 0) {
+		return
+	}
+	if peak < 0 {
+		peak = 0
+	}
+	info := LoudnessInfo{GainDB: gainDB, Peak: peak}
+
+	c.loudnessWriteMu.Lock()
+	defer c.loudnessWriteMu.Unlock()
+
+	c.mu.Lock()
+	if c.loudness == nil {
+		c.loudness = make(map[int64]LoudnessInfo)
+	}
+	if prev, exists := c.loudness[trackID]; exists && prev == info {
+		c.mu.Unlock()
+		return
+	}
+	c.loudness[trackID] = info
+	dir := c.dir
+	persist := dir != "" && c.maxMB != 0
+	var data []byte
+	var err error
+	if persist {
+		data, err = json.MarshalIndent(c.loudness, "", "  ")
+	}
+	c.mu.Unlock()
+
+	if persist && err == nil {
+		_ = config.WriteBytesAtomic(filepath.Join(dir, "loudness.json"), data)
+	}
 }
 
 // Invalidate removes a corrupted cache file and recalculates cache usage.

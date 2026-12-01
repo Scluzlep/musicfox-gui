@@ -14,94 +14,102 @@ import (
 )
 
 const (
-	wsPopup           = 0x80000000
-	wsExTopmost       = 0x00000008
-	wsExTransparent   = 0x00000020
-	wsExToolWindow    = 0x00000080
-	wsExLayered       = 0x00080000
-	wsExNoActivate    = 0x08000000
-	swShowNA          = 8
-	swHide            = 0
-	swpNoSize         = 0x0001
-	swpNoMove         = 0x0002
-	swpNoActivate     = 0x0010
-	swpFrameChanged   = 0x0020
-	gwlExStyle        = -20
-	hwndTopmost       = ^uintptr(0) // (HWND)-1
-	wmDestroy         = 0x0002
-	wmPaint           = 0x000F
-	wmClose           = 0x0010
-	wmQueryEndSession = 0x0011
-	wmEndSession      = 0x0016
-	wmCancelMode      = 0x001F
-	wmSetCursor       = 0x0020
-	wmMouseActivate   = 0x0021
-	wmNcHitTest       = 0x0084
-	wmCommand         = 0x0111
-	wmTimer           = 0x0113
-	wmMouseMove       = 0x0200
-	wmLButtonDown     = 0x0201
-	wmLButtonUp       = 0x0202
-	wmLButtonDblClk   = 0x0203
-	wmRButtonUp       = 0x0205
-	wmMouseWheel      = 0x020A
-	wmCaptureChanged  = 0x0215
-	wmDpiChanged      = 0x02E0
-	wmHotKey          = 0x0312
-	wmInput           = 0x00FF
+	wsPopup             = 0x80000000
+	wsExTopmost         = 0x00000008
+	wsExTransparent     = 0x00000020
+	wsExToolWindow      = 0x00000080
+	wsExLayered         = 0x00080000
+	wsExNoActivate      = 0x08000000
+	swShowNA            = 8
+	swHide              = 0
+	swpNoSize           = 0x0001
+	swpNoMove           = 0x0002
+	swpNoActivate       = 0x0010
+	swpFrameChanged     = 0x0020
+	gwlExStyle          = -20
+	hwndTopmost         = ^uintptr(0) // (HWND)-1
+	wmDestroy           = 0x0002
+	wmPaint             = 0x000F
+	wmClose             = 0x0010
+	wmQueryEndSession   = 0x0011
+	wmEndSession        = 0x0016
+	wmCancelMode        = 0x001F
+	wmSetCursor         = 0x0020
+	wmMouseActivate     = 0x0021
+	wmNcHitTest         = 0x0084
+	wmCommand           = 0x0111
+	wmTimer             = 0x0113
+	wmMouseMove         = 0x0200
+	wmLButtonDown       = 0x0201
+	wmLButtonUp         = 0x0202
+	wmLButtonDblClk     = 0x0203
+	wmRButtonUp         = 0x0205
+	wmMouseWheel        = 0x020A
+	wmCaptureChanged    = 0x0215
+	wmDpiChanged        = 0x02E0
+	wmHotKey            = 0x0312
+	wmInput             = 0x00FF
 	wmAppUpdateLyric    = 0x8001
 	wmAppApplyConfig    = 0x8002
 	wmAppQuit           = 0x8003
 	wmAppSuspendHotkeys = 0x8004
+	wmAppUpdateShell    = 0x8005
 	wmTrayCallback      = 0x8010
-	maNoActivate      = 3
-	htClient          = 1
-	htTransparent     = ^uintptr(0) // -1
-	idcArrow          = 32512
-	idcSizeWE         = 32644
-	idcSizeAll        = 32646
-	edgeResizeMargin  = 12
-	timerTopmostGuard = 1
+	maNoActivate        = 3
+	htClient            = 1
+	htTransparent       = ^uintptr(0) // -1
+	idcArrow            = 32512
+	idcSizeWE           = 32644
+	idcSizeAll          = 32646
+	edgeResizeMargin    = 12
+	timerTopmostGuard   = 1
 )
 
 var (
 	procRegisterClassExW       = user32.NewProc("RegisterClassExW")
 	procRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
 	procCreateWindowExW        = user32.NewProc("CreateWindowExW")
-	procDestroyWindow     = user32.NewProc("DestroyWindow")
-	procDefWindowProcW    = user32.NewProc("DefWindowProcW")
-	procGetMessageW       = user32.NewProc("GetMessageW")
-	procTranslateMessage  = user32.NewProc("TranslateMessage")
-	procDispatchMessageW  = user32.NewProc("DispatchMessageW")
-	procPostMessageW      = user32.NewProc("PostMessageW")
-	procPostQuitMessage   = user32.NewProc("PostQuitMessage")
-	procShowWindow        = user32.NewProc("ShowWindow")
-	procSetWindowPos      = user32.NewProc("SetWindowPos")
-	procGetWindowLongPtrW = user32.NewProc("GetWindowLongPtrW")
-	procSetWindowLongPtrW = user32.NewProc("SetWindowLongPtrW")
-	procGetCursorPos      = user32.NewProc("GetCursorPos")
-	procLoadCursorW       = user32.NewProc("LoadCursorW")
-	procSetCursor         = user32.NewProc("SetCursor")
-	procSetCapture        = user32.NewProc("SetCapture")
-	procReleaseCapture    = user32.NewProc("ReleaseCapture")
-	procSetTimer          = user32.NewProc("SetTimer")
-	procKillTimer         = user32.NewProc("KillTimer")
-	procGetModuleHandleW  = kernel32.NewProc("GetModuleHandleW")
+	procDestroyWindow          = user32.NewProc("DestroyWindow")
+	procDefWindowProcW         = user32.NewProc("DefWindowProcW")
+	procGetMessageW            = user32.NewProc("GetMessageW")
+	procTranslateMessage       = user32.NewProc("TranslateMessage")
+	procDispatchMessageW       = user32.NewProc("DispatchMessageW")
+	procPostMessageW           = user32.NewProc("PostMessageW")
+	procPostQuitMessage        = user32.NewProc("PostQuitMessage")
+	procShowWindow             = user32.NewProc("ShowWindow")
+	procSetWindowPos           = user32.NewProc("SetWindowPos")
+	procGetWindowLongPtrW      = user32.NewProc("GetWindowLongPtrW")
+	procSetWindowLongPtrW      = user32.NewProc("SetWindowLongPtrW")
+	procGetCursorPos           = user32.NewProc("GetCursorPos")
+	procLoadCursorW            = user32.NewProc("LoadCursorW")
+	procSetCursor              = user32.NewProc("SetCursor")
+	procSetCapture             = user32.NewProc("SetCapture")
+	procReleaseCapture         = user32.NewProc("ReleaseCapture")
+	procSetTimer               = user32.NewProc("SetTimer")
+	procKillTimer              = user32.NewProc("KillTimer")
+	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
 )
 
 type ActionCallbacks struct {
-	OnToggle        func()
-	OnNext          func()
-	OnPrev          func()
-	OnLike          func()
-	OnToggleEnabled func()
-	OnToggleLock    func()
-	OnToggleDouble  func()
-	OnToggleTriple  func()
-	OnResetTopEdge  func()
-	OnOpenUI        func()
-	OnQuit          func()
-	OnPositionSaved func(x, y, width int, fontSize float32)
+	OnToggle          func()
+	OnNext            func()
+	OnPrev            func()
+	OnLike            func()
+	OnToggleEnabled   func()
+	OnToggleLock      func()
+	OnToggleDouble    func()
+	OnToggleTriple    func()
+	OnResetTopEdge    func()
+	OnOpenUI          func()
+	OnOpenSettings    func()
+	OnQuit            func()
+	OnPositionSaved   func(x, y, width int, fontSize float32)
+	OnSetVolume       func(float64)
+	OnSetPlayMode     func(string)
+	OnSetMiniMode     func(bool)
+	OnCloseMiniToTray func()
+	OnPlayQueueIndex  func(int)
+	OnMiniPosSaved    func(x, y int)
 }
 
 type OverlayState struct {
@@ -113,29 +121,52 @@ type OverlayState struct {
 	Playing    bool
 }
 
+type MiniTrackItem struct {
+	ID     int64
+	Name   string
+	Artist string
+}
+
+type ShellState struct {
+	TrackID    int64
+	TrackName  string
+	Artist     string
+	PicURL     string
+	Liked      bool
+	Playing    bool
+	Volume     float64
+	PlayMode   string
+	MiniMode   bool
+	Queue      []MiniTrackItem
+	QueueIndex int
+}
+
 type Manager struct {
-	mu            sync.RWMutex
-	cfg           config.Config
-	state         OverlayState
-	cb            ActionCallbacks
-	hwnd          uintptr
-	ready         chan error
-	done          chan struct{}
-	overlay          *lyricOverlay
-	hotkeys          *hotkeyManager
-	hotkeysSuspended bool
-	tray             *trayManager
+	mu                sync.RWMutex
+	cfg               config.Config
+	state             OverlayState
+	shellState        ShellState
+	cb                ActionCallbacks
+	hwnd              uintptr
+	ready             chan error
+	done              chan struct{}
+	overlay           *lyricOverlay
+	hotkeys           *hotkeyManager
+	hotkeysSuspended  bool
+	tray              *trayManager
+	mini              *miniWindow
 	msgTaskbarCreated uint32
-	cursorArrow   uintptr
-	cursorSizeWE  uintptr
-	cursorSizeAll uintptr
-	dragging      bool
-	resizingEdge  int // -1 left, 0 none, +1 right
-	dragCurX      int32
-	dragCurY      int32
-	dragWinX      int
-	dragWinY      int
-	dragWinW      int
+	cursorArrow       uintptr
+	cursorSizeWE      uintptr
+	cursorSizeAll     uintptr
+	dragging          bool
+	dragMoved         bool
+	resizingEdge      int // -1 left, 0 none, +1 right
+	dragCurX          int32
+	dragCurY          int32
+	dragWinX          int
+	dragWinY          int
+	dragWinW          int
 
 	lastPostValid   bool
 	lastPostLine1   string
@@ -144,6 +175,9 @@ type Manager struct {
 	lastPostLocked  bool
 	lastPostDouble  bool
 	lastPostPlaying bool
+
+	lastShellValid bool
+	lastShellPost  ShellState
 }
 
 var (
@@ -181,6 +215,39 @@ type msg struct {
 	Pt      point
 }
 
+func cloneShellState(st ShellState) ShellState {
+	if len(st.Queue) > 0 {
+		q := make([]MiniTrackItem, len(st.Queue))
+		copy(q, st.Queue)
+		st.Queue = q
+	} else {
+		st.Queue = nil
+	}
+	return st
+}
+
+func shellStateEqual(a, b ShellState) bool {
+	if a.TrackID != b.TrackID ||
+		a.TrackName != b.TrackName ||
+		a.Artist != b.Artist ||
+		a.PicURL != b.PicURL ||
+		a.Liked != b.Liked ||
+		a.Playing != b.Playing ||
+		math.Abs(a.Volume-b.Volume) >= 1e-4 ||
+		a.PlayMode != b.PlayMode ||
+		a.MiniMode != b.MiniMode ||
+		a.QueueIndex != b.QueueIndex ||
+		len(a.Queue) != len(b.Queue) {
+		return false
+	}
+	for i := range a.Queue {
+		if a.Queue[i] != b.Queue[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 	m := &Manager{
 		cfg:   cfg,
@@ -190,6 +257,10 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 		state: OverlayState{
 			Locked:     cfg.Lyric.Locked,
 			DoubleLine: cfg.Lyric.DoubleLine,
+		},
+		shellState: ShellState{
+			Volume:   cfg.Volume,
+			PlayMode: config.NormalizePlayMode(cfg.PlayMode),
 		},
 	}
 	activeManagerMu.Lock()
@@ -203,12 +274,31 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 	return m, nil
 }
 
-func (m *Manager) UpdateLyric(st OverlayState) {
-	sweepKey := int(math.Round(st.SweepRatio * 800))
+func (m *Manager) UpdateShellState(st ShellState) {
+	st = cloneShellState(st)
 	m.mu.Lock()
-	m.state = st
+	enteredMini := st.MiniMode && !m.shellState.MiniMode
+	m.shellState = st
+	if enteredMini {
+		m.lastPostValid = false
+	}
 	hwnd := m.hwnd
-	disabledAndHidden := !m.cfg.Lyric.Enabled && (m.overlay == nil || !m.overlay.isVisible())
+	same := m.lastShellValid && shellStateEqual(m.lastShellPost, st)
+	if hwnd == 0 || same {
+		m.mu.Unlock()
+		return
+	}
+	m.lastShellValid = true
+	m.lastShellPost = cloneShellState(st)
+	m.mu.Unlock()
+	_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateShell, 0, 0)
+}
+
+func (m *Manager) shouldAcceptLyricUpdateLocked(st OverlayState, sweepKey int) bool {
+	lyricActive := m.cfg.Lyric.Enabled || (m.overlay != nil && m.overlay.isVisible())
+	if !lyricActive && !m.shellState.MiniMode {
+		return false
+	}
 	same := m.lastPostValid &&
 		st.Line1 == m.lastPostLine1 &&
 		st.Line2 == m.lastPostLine2 &&
@@ -216,10 +306,10 @@ func (m *Manager) UpdateLyric(st OverlayState) {
 		st.Locked == m.lastPostLocked &&
 		st.DoubleLine == m.lastPostDouble &&
 		st.Playing == m.lastPostPlaying
-	if hwnd == 0 || disabledAndHidden || same {
-		m.mu.Unlock()
-		return
-	}
+	return !same
+}
+
+func (m *Manager) recordLyricPostLocked(st OverlayState, sweepKey int) {
 	m.lastPostValid = true
 	m.lastPostLine1 = st.Line1
 	m.lastPostLine2 = st.Line2
@@ -227,6 +317,18 @@ func (m *Manager) UpdateLyric(st OverlayState) {
 	m.lastPostLocked = st.Locked
 	m.lastPostDouble = st.DoubleLine
 	m.lastPostPlaying = st.Playing
+}
+
+func (m *Manager) UpdateLyric(st OverlayState) {
+	sweepKey := int(math.Round(st.SweepRatio * 800))
+	m.mu.Lock()
+	m.state = st
+	hwnd := m.hwnd
+	if hwnd == 0 || !m.shouldAcceptLyricUpdateLocked(st, sweepKey) {
+		m.mu.Unlock()
+		return
+	}
+	m.recordLyricPostLocked(st, sweepKey)
 	m.mu.Unlock()
 	_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateLyric, 0, 0)
 }
@@ -320,6 +422,7 @@ func (m *Manager) runLoop() {
 	m.overlay = newLyricOverlay(hwnd, cfg)
 	m.hotkeys = newHotkeyManager(hwnd, cfg, m.cb)
 	m.tray = newTrayManager(hwnd, cfg, m.cb)
+	m.mini = newMiniWindow(hwnd, cfg, m.cb)
 	m.mu.Unlock()
 
 	taskbarMsgName := utf16Ptr("TaskbarCreated")
@@ -331,9 +434,13 @@ func (m *Manager) runLoop() {
 	runtime.KeepAlive(taskbarMsgName)
 
 	m.overlay.applyConfig(cfg)
-	m.overlay.render(m.snapshotState())
+	initOv := m.snapshotState()
+	initShell := m.snapshotShellState()
+	m.overlay.render(initOv)
 	m.hotkeys.registerAll(cfg)
+	m.tray.updateShellState(initShell)
 	m.tray.install()
+	m.mini.updateShellState(initShell, initOv, cfg)
 	_, _, _ = procSetTimer.Call(hwnd, timerTopmostGuard, 1500, 0)
 
 	m.ready <- nil
@@ -353,6 +460,9 @@ func (m *Manager) runLoop() {
 	m.mu.Unlock()
 
 	_, _, _ = procKillTimer.Call(hwnd, timerTopmostGuard)
+	if m.mini != nil {
+		m.mini.cleanup()
+	}
 	if m.tray != nil {
 		m.tray.remove()
 	}
@@ -368,6 +478,12 @@ func (m *Manager) snapshotState() OverlayState {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.state
+}
+
+func (m *Manager) snapshotShellState() ShellState {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return cloneShellState(m.shellState)
 }
 
 func globalWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
@@ -405,6 +521,63 @@ func (m *Manager) edgeAtCursor() int {
 	return 0
 }
 
+func exceedDragThreshold(dx, dy int32, dpi float32) bool {
+	if dpi <= 0 {
+		dpi = 1.0
+	}
+	thresh := int32(4 * dpi)
+	if dx < 0 {
+		dx = -dx
+	}
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx > thresh || dy > thresh
+}
+
+func (m *Manager) beginLyricDrag(pt point, edge, winX, winY, winW int) {
+	m.dragging = true
+	m.dragMoved = false
+	m.resizingEdge = edge
+	m.dragCurX = pt.X
+	m.dragCurY = pt.Y
+	m.dragWinX = winX
+	m.dragWinY = winY
+	m.dragWinW = winW
+}
+
+func (m *Manager) shouldMoveLyricDrag(pt point, dpi float32) bool {
+	if !m.dragging {
+		return false
+	}
+	if m.resizingEdge != 0 {
+		m.dragMoved = true
+		return true
+	}
+	if !m.dragMoved {
+		if !exceedDragThreshold(pt.X-m.dragCurX, pt.Y-m.dragCurY, dpi) {
+			return false
+		}
+		m.dragMoved = true
+	}
+	return true
+}
+
+func (m *Manager) endLyricDrag() (triggerLock, shouldSave bool) {
+	if !m.dragging {
+		return false, false
+	}
+	moved := m.dragMoved
+	edge := m.resizingEdge
+	m.dragging = false
+	m.resizingEdge = 0
+	m.dragMoved = false
+	if !moved && edge == 0 {
+		return true, false
+	}
+	return false, moved
+}
+
 func (m *Manager) finishDrag() {
 	x := m.overlay.winX
 	y := m.overlay.winY
@@ -428,6 +601,38 @@ func (m *Manager) finishDrag() {
 	}
 }
 
+func (m *Manager) applyAppUpdateLyric() {
+	m.mu.RLock()
+	cfgEnabled := m.cfg.Lyric.Enabled
+	st := m.state
+	m.mu.RUnlock()
+	if m.overlay != nil && (cfgEnabled || m.overlay.isVisible()) {
+		m.overlay.render(st)
+	}
+	if m.mini != nil {
+		m.mini.updateOverlay(st)
+	}
+}
+
+func (m *Manager) applyAppUpdateShell() {
+	m.mu.RLock()
+	cfg := m.cfg
+	m.mu.RUnlock()
+	st := m.snapshotShellState()
+	ov := m.snapshotState()
+	if m.mini != nil && !m.mini.visible && st.MiniMode {
+		m.mu.Lock()
+		m.lastPostValid = false
+		m.mu.Unlock()
+	}
+	if m.tray != nil {
+		m.tray.updateShellState(st)
+	}
+	if m.mini != nil {
+		m.mini.updateShellState(st, ov, cfg)
+	}
+}
+
 func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	m.mu.RLock()
 	taskbarMsg := m.msgTaskbarCreated
@@ -441,7 +646,10 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 
 	switch uMsg {
 	case wmAppUpdateLyric:
-		m.overlay.render(m.snapshotState())
+		m.applyAppUpdateLyric()
+		return 0
+	case wmAppUpdateShell:
+		m.applyAppUpdateShell()
 		return 0
 	case wmAppApplyConfig:
 		m.mu.RLock()
@@ -450,15 +658,19 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		susp := m.hotkeysSuspended
 		m.mu.RUnlock()
 		if (cfg.Lyric.Locked || !cfg.Lyric.Enabled) && m.dragging {
+			moved := m.dragMoved
 			m.dragging = false
 			m.resizingEdge = 0
+			m.dragMoved = false
 			_, _, _ = procReleaseCapture.Call()
-			m.finishDrag()
-			m.mu.RLock()
-			cfg.Lyric.X = m.cfg.Lyric.X
-			cfg.Lyric.Y = m.cfg.Lyric.Y
-			cfg.Lyric.Width = m.cfg.Lyric.Width
-			m.mu.RUnlock()
+			if moved {
+				m.finishDrag()
+				m.mu.RLock()
+				cfg.Lyric.X = m.cfg.Lyric.X
+				cfg.Lyric.Y = m.cfg.Lyric.Y
+				cfg.Lyric.Width = m.cfg.Lyric.Width
+				m.mu.RUnlock()
+			}
 		}
 		m.setClickThrough(hwnd, cfg.Lyric.Locked)
 		m.overlay.applyConfig(cfg)
@@ -470,6 +682,9 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		}
 		m.hotkeys.updateRawInput(cfg)
 		m.tray.updateConfig(cfg)
+		if m.mini != nil {
+			m.mini.applyConfig(cfg)
+		}
 		return 0
 	case wmAppSuspendHotkeys:
 		m.mu.RLock()
@@ -502,8 +717,13 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		_, _, _ = procDestroyWindow.Call(hwnd)
 		return 0
 	case wmTimer:
-		if wParam == timerTopmostGuard && !m.dragging {
-			m.overlay.ensureTopmost()
+		if wParam == timerTopmostGuard {
+			if !m.dragging {
+				m.overlay.ensureTopmost()
+			}
+			if m.mini != nil {
+				m.mini.ensureTopmost()
+			}
 		}
 		return 0
 	case wmHotKey:
@@ -524,9 +744,6 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		return r
 	case wmTrayCallback:
 		m.tray.handleTrayEvent(lParam)
-		return 0
-	case wmCommand:
-		m.tray.handleCommand(uint16(wParam & 0xffff))
 		return 0
 	case wmMouseActivate:
 		return maNoActivate
@@ -566,13 +783,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		if !locked {
 			var pt point
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-			m.dragging = true
-			m.resizingEdge = m.edgeAtCursor()
-			m.dragCurX = pt.X
-			m.dragCurY = pt.Y
-			m.dragWinX = m.overlay.winX
-			m.dragWinY = m.overlay.winY
-			m.dragWinW = m.overlay.winW
+			m.beginLyricDrag(pt, m.edgeAtCursor(), m.overlay.winX, m.overlay.winY, m.overlay.winW)
 			if m.resizingEdge != 0 && m.cursorSizeWE != 0 {
 				_, _, _ = procSetCursor.Call(m.cursorSizeWE)
 			} else if m.cursorSizeAll != 0 {
@@ -585,11 +796,14 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		if m.dragging {
 			var pt point
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+			dpi := m.overlay.dpiScale
+			if dpi <= 0 {
+				dpi = 1.0
+			}
+			if !m.shouldMoveLyricDrag(pt, dpi) {
+				return 0
+			}
 			if m.resizingEdge != 0 {
-				dpi := m.overlay.dpiScale
-				if dpi <= 0 {
-					dpi = 1.0
-				}
 				minPx := int(400 * dpi)
 				maxPx := int(2400 * dpi)
 				delta := int(pt.X - m.dragCurX)
@@ -648,20 +862,26 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 		return 0
 	case wmLButtonUp:
 		if m.dragging {
-			m.dragging = false
-			m.resizingEdge = 0
+			triggerLock, shouldSave := m.endLyricDrag()
 			_, _, _ = procReleaseCapture.Call()
-			m.finishDrag()
 			if m.cursorArrow != 0 {
 				_, _, _ = procSetCursor.Call(m.cursorArrow)
+			}
+			if triggerLock {
+				if m.cb.OnToggleLock != nil {
+					go m.cb.OnToggleLock()
+				}
+			} else if shouldSave {
+				m.finishDrag()
 			}
 		}
 		return 0
 	case wmCancelMode, wmCaptureChanged:
 		if m.dragging && (uMsg == wmCancelMode || lParam != hwnd) {
-			m.dragging = false
-			m.resizingEdge = 0
-			m.finishDrag()
+			_, shouldSave := m.endLyricDrag()
+			if shouldSave {
+				m.finishDrag()
+			}
 		}
 		return 0
 	case wmMouseWheel:
@@ -683,6 +903,7 @@ func (m *Manager) handleMessage(hwnd uintptr, uMsg uint32, wParam, lParam uintpt
 			}
 			m.mu.Lock()
 			if m.dragging {
+				m.dragMoved = true
 				x := m.overlay.winX
 				if x == -1 {
 					x = -2

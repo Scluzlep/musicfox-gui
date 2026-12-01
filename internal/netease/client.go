@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -1436,6 +1437,10 @@ func decodeResolvedStream(body []byte, fallbackQuality string) (protocol.Resolve
 			Type          string          `json:"type"`
 			Level         string          `json:"level"`
 			FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
+			Gain          float64         `json:"gain"`
+			Peak          *float64        `json:"peak"`
+			ClosedGain    float64         `json:"closedGain"`
+			ClosedPeak    float64         `json:"closedPeak"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Data) == 0 || payload.Data[0].URL == "" {
@@ -1452,11 +1457,46 @@ func decodeResolvedStream(body []byte, fallbackQuality string) (protocol.Resolve
 	}
 	ft := bytes.TrimSpace(item.FreeTrialInfo)
 	isTrial := len(ft) > 0 && string(ft) != "null"
+
+	var (
+		gainDB      float64
+		peak        float64
+		hasLoudness bool
+	)
+	itemPeak := 0.0
+	if item.Peak != nil && *item.Peak > 0 {
+		itemPeak = *item.Peak
+	}
+	if math.Abs(item.Gain) > 1e-4 {
+		hasLoudness = true
+		gainDB = item.Gain
+		if itemPeak > 0 {
+			peak = itemPeak
+		} else if item.ClosedPeak > 0 {
+			peak = item.ClosedPeak
+		} else {
+			peak = 1.0
+		}
+	} else if math.Abs(item.ClosedGain) > 1e-4 {
+		hasLoudness = true
+		gainDB = item.ClosedGain
+		if item.ClosedPeak > 0 {
+			peak = item.ClosedPeak
+		} else if itemPeak > 0 {
+			peak = itemPeak
+		} else {
+			peak = 1.0
+		}
+	}
+
 	return protocol.ResolvedStream{
 		URL:           item.URL,
 		Ext:           ext,
 		ActualQuality: actualQuality,
 		IsTrial:       isTrial,
+		GainDB:        gainDB,
+		Peak:          peak,
+		HasLoudness:   hasLoudness,
 	}, true
 }
 

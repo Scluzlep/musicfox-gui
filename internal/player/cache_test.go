@@ -2,9 +2,11 @@ package player
 
 import (
 	"bytes"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -236,5 +238,74 @@ func TestAudioCacheRememberAndLookupResolvedTier(t *testing.T) {
 	}
 	if _, ok := c.LookupResolved(5003, "jymaster"); ok {
 		t.Fatal("expected Clear to reset resolvedTiers")
+	}
+}
+
+func TestAudioCacheLoudnessPersistenceAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	c := NewAudioCache(dir, 64, nil)
+
+	if _, ok := c.GetLoudness(1001); ok {
+		t.Fatal("expected GetLoudness miss on empty cache")
+	}
+	c.SaveLoudness(0, -5.0, 0.9) // invalid trackID ignored
+	c.SaveLoudness(1001, math.NaN(), 0.9)
+	if _, ok := c.GetLoudness(1001); ok {
+		t.Fatal("expected NaN SaveLoudness to be ignored")
+	}
+
+	c.SaveLoudness(1001, -6.25, 0.93)
+	c.SaveLoudness(2002, 2.5, 0.61)
+
+	info, ok := c.GetLoudness(1001)
+	if !ok || math.Abs(info.GainDB-(-6.25)) > 1e-9 || math.Abs(info.Peak-0.93) > 1e-9 {
+		t.Fatalf("GetLoudness(1001) = (%+v, %v)", info, ok)
+	}
+
+	// loudness.json must persist across AudioCache instances without affecting audio Stats().
+	loudPath := filepath.Join(dir, "loudness.json")
+	if _, err := os.Stat(loudPath); err != nil {
+		t.Fatalf("expected loudness.json on disk: %v", err)
+	}
+	if st := c.Stats(); st.Files != 0 || st.UsedBytes != 0 {
+		t.Fatalf("loudness.json should not be counted in audio cache stats: %+v", st)
+	}
+
+	cReload := NewAudioCache(dir, 64, nil)
+	got1, ok1 := cReload.GetLoudness(1001)
+	got2, ok2 := cReload.GetLoudness(2002)
+	if !ok1 || !ok2 || got1.GainDB != -6.25 || got1.Peak != 0.93 || got2.GainDB != 2.5 || got2.Peak != 0.61 {
+		t.Fatalf("reloaded loudness mismatch: (%+v, %v) (%+v, %v)", got1, ok1, got2, ok2)
+	}
+
+	// Concurrent SaveLoudness + GetLoudness must be race-free and retain all keys.
+	var wg sync.WaitGroup
+	for i := int64(1); i <= 20; i++ {
+		wg.Add(1)
+		go func(id int64) {
+			defer wg.Done()
+			cReload.SaveLoudness(3000+id, -float64(id)*0.25, 0.85)
+			_, _ = cReload.GetLoudness(3000 + id)
+		}(i)
+	}
+	wg.Wait()
+
+	cReload2 := NewAudioCache(dir, 64, nil)
+	for i := int64(1); i <= 20; i++ {
+		g, ok := cReload2.GetLoudness(3000 + i)
+		if !ok || math.Abs(g.GainDB-(-float64(i)*0.25)) > 1e-9 {
+			t.Fatalf("concurrent persisted key %d mismatch: (%+v, %v)", 3000+i, g, ok)
+		}
+	}
+
+	// Clear removes loudness.json and clears in-memory loudness map.
+	if err := cReload2.Clear(); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cReload2.GetLoudness(1001); ok {
+		t.Fatal("expected Clear to remove in-memory loudness")
+	}
+	if _, err := os.Stat(loudPath); !os.IsNotExist(err) {
+		t.Fatalf("expected Clear to remove loudness.json, err=%v", err)
 	}
 }

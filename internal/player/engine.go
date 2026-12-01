@@ -80,6 +80,7 @@ type Engine struct {
 
 	ctrl            *beep.Ctrl
 	vol             *effects.Volume
+	loud            *loudnessStreamer
 	pcmBuf          *asyncPCMBuffer
 	streamer        beep.StreamSeekCloser
 	format          beep.Format
@@ -87,6 +88,15 @@ type Engine struct {
 	streamFile      *progressiveFile
 	streamCachePath string
 	cancelDL        context.CancelFunc
+
+	loudnessEnabled atomic.Bool
+	loudGen         uint64
+	loudInfo        LoudnessInfo
+	loudValid       bool
+	closed          bool
+	analyzeCtx      context.Context
+	analyzeCancel   context.CancelFunc
+	analyzeWg       sync.WaitGroup
 
 	pending       bool
 	pendingPaused bool
@@ -139,12 +149,15 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 	}
 	tr.TLSHandshakeTimeout = 8 * time.Second
 	tr.ResponseHeaderTimeout = 20 * time.Second
+	analyzeCtx, analyzeCancel := context.WithCancel(context.Background())
 	e := &Engine{
 		audioDeviceID: "default",
 		volumeLevel:   initialVolume,
 		onEnded:       onEnded,
 		httpTrans:     tr,
 		cache:         NewAudioCache("", 0, nil),
+		analyzeCtx:    analyzeCtx,
+		analyzeCancel: analyzeCancel,
 	}
 	tr.Proxy = func(req *http.Request) (*url.URL, error) {
 		if e.systemProxy.Load() {
@@ -318,6 +331,108 @@ func (e *Engine) Volume() float64 {
 	return e.volumeLevel
 }
 
+// SetLoudnessNormalization toggles ITU-R BS.1770-4 loudness normalization on the live stream without reopening it.
+func (e *Engine) SetLoudnessNormalization(enabled bool) {
+	e.loudnessEnabled.Store(enabled)
+	e.mu.Lock()
+	loud := e.loud
+	e.mu.Unlock()
+	if loud != nil {
+		loud.SetEnabled(enabled)
+	}
+}
+
+// LoudnessNormalization reports whether loudness normalization is enabled.
+func (e *Engine) LoudnessNormalization() bool {
+	return e.loudnessEnabled.Load()
+}
+
+func (e *Engine) applyAnalyzedLoudness(myGen uint64, gainDB, peak float64) {
+	if myGen == 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.gen.Load() == myGen {
+		e.loudGen = myGen
+		e.loudInfo = LoudnessInfo{GainDB: gainDB, Peak: peak}
+		e.loudValid = true
+		if e.loud != nil {
+			e.loud.SetGain(gainDB, peak)
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) startAnalyzeCachedTrack(myGen uint64, trackID int64, cachedPath, formatKind string) {
+	if trackID <= 0 || cachedPath == "" || myGen == 0 {
+		return
+	}
+	e.mu.Lock()
+	if e.closed || e.gen.Load() != myGen {
+		e.mu.Unlock()
+		return
+	}
+	e.cache.AcquireActive(cachedPath)
+	e.analyzeWg.Add(1)
+	ctx := e.analyzeCtx
+	e.mu.Unlock()
+
+	go func() {
+		defer e.analyzeWg.Done()
+		defer e.cache.ReleaseActive(cachedPath)
+		gainDB, peak, ok := analyzeFileLoudnessCtx(ctx, cachedPath, formatKind)
+		if !ok {
+			return
+		}
+		e.cache.SaveLoudness(trackID, gainDB, peak)
+		e.applyAnalyzedLoudness(myGen, gainDB, peak)
+	}()
+}
+
+func (e *Engine) analyzeDownloadedPF(myGen uint64, trackID int64, pf *progressiveFile, formatKind string, fallbackDurationMs int64, saveToCache bool) {
+	if pf == nil || myGen == 0 {
+		return
+	}
+	if trackID > 0 {
+		if info, ok := e.cache.GetLoudness(trackID); ok {
+			e.applyAnalyzedLoudness(myGen, info.GainDB, info.Peak)
+			return
+		}
+	}
+
+	e.mu.Lock()
+	if e.closed || e.gen.Load() != myGen {
+		e.mu.Unlock()
+		return
+	}
+	pf.mu.Lock()
+	closed := pf.closed
+	dlErr := pf.dlErr
+	written := pf.written
+	cacheTarget := pf.cacheTarget
+	hasCommit := pf.onCommit != nil
+	pf.mu.Unlock()
+	if closed || dlErr != nil || written <= 4096 {
+		e.mu.Unlock()
+		return
+	}
+	e.analyzeWg.Add(1)
+	ctx := e.analyzeCtx
+	e.mu.Unlock()
+
+	defer e.analyzeWg.Done()
+
+	gainDB, peak, durMs, ok := analyzeReaderLoudnessCtx(ctx, &boundedPFReader{pf: pf, size: written}, formatKind)
+	if !ok {
+		return
+	}
+	truncated := fallbackDurationMs >= 60_000 && durMs > 0 && durMs < fallbackDurationMs-15_000
+	if saveToCache && !truncated && hasCommit && cacheTarget != "" && trackID > 0 {
+		e.cache.SaveLoudness(trackID, gainDB, peak)
+	}
+	e.applyAnalyzedLoudness(myGen, gainDB, peak)
+}
+
 func (e *Engine) IsPlaying() bool {
 	return e.playing.Load()
 }
@@ -419,7 +534,14 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 		decoded, format, decErr := decodeAudioReader(formatKind, f)
 		if decErr == nil {
 			cancel()
-			return true, e.startDecodedWithMeta(nil, myGen, f, nil, cachedPath, decoded, format, volLevel, fallbackDurationMs)
+			initLoud, hasInitLoud := e.cache.GetLoudness(trackID)
+			if startErr := e.startDecodedWithLoudness(nil, myGen, f, nil, cachedPath, decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); startErr != nil {
+				return true, startErr
+			}
+			if !hasInitLoud && trackID > 0 {
+				e.startAnalyzeCachedTrack(myGen, trackID, cachedPath, formatKind)
+			}
+			return true, nil
 		}
 		_ = f.Close()
 		e.cache.ReleaseActive(cachedPath)
@@ -468,6 +590,18 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	cacheQuality := strings.TrimSpace(stream.ActualQuality)
 	if cacheQuality == "" {
 		cacheQuality = quality
+	}
+	var initLoud LoudnessInfo
+	var hasInitLoud bool
+	if stream.HasLoudness {
+		initLoud = LoudnessInfo{GainDB: stream.GainDB, Peak: stream.Peak}
+		hasInitLoud = true
+		e.cache.SaveLoudness(trackID, stream.GainDB, stream.Peak)
+	} else if trackID > 0 {
+		if info, ok := e.cache.GetLoudness(trackID); ok {
+			initLoud = info
+			hasInitLoud = true
+		}
 	}
 	if !stream.IsTrial {
 		e.cache.RememberTier(trackID, quality, cacheQuality)
@@ -520,6 +654,11 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	}
 	pf.onComplete = func() {
 		e.notifyDownloadComplete(myGen)
+		if hasInitLoud {
+			return
+		}
+		fmtKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
+		e.analyzeDownloadedPF(myGen, trackID, pf, fmtKind, fallbackDurationMs, !stream.IsTrial)
 	}
 
 	e.mu.Lock()
@@ -655,7 +794,7 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 		format = fmtInfo
 	}
 
-	return e.startDecodedWithMeta(cancel, myGen, pf, pf, "", decoded, format, volLevel, fallbackDurationMs)
+	return e.startDecodedWithLoudness(cancel, myGen, pf, pf, "", decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud)
 }
 
 func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
@@ -686,6 +825,10 @@ func isHighBitrateQuality(q string) bool {
 }
 
 func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, closer io.Closer, pf *progressiveFile, cachePath string, decoded beep.StreamSeekCloser, format beep.Format, volLevel float64, fallbackDurationMs int64) error {
+	return e.startDecodedWithLoudness(cancel, myGen, closer, pf, cachePath, decoded, format, volLevel, fallbackDurationMs, 0, LoudnessInfo{}, false)
+}
+
+func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint64, closer io.Closer, pf *progressiveFile, cachePath string, decoded beep.StreamSeekCloser, format beep.Format, volLevel float64, fallbackDurationMs, trackID int64, initLoud LoudnessInfo, hasInitLoud bool) error {
 	if pf != nil && fallbackDurationMs >= 60_000 && format.SampleRate > 0 && decoded.Len() > 0 {
 		if w, isWrapper := decoded.(*progressiveStreamWrapper); !isWrapper || w.isUpgraded() {
 			knownDurMs := format.SampleRate.D(decoded.Len()).Milliseconds()
@@ -718,9 +861,13 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	}
 
 	pcmBuf := newAsyncPCMBuffer(decoded, format, pf)
+	loud := newLoudnessStreamer(pcmBuf, e.loudnessEnabled.Load())
+	if hasInitLoud {
+		loud.SetGain(initLoud.GainDB, initLoud.Peak)
+	}
 	gain, silent := volumeToGain(volLevel)
 	vol := &effects.Volume{
-		Streamer: pcmBuf,
+		Streamer: loud,
 		Base:     2,
 		Volume:   gain,
 		Silent:   silent,
@@ -766,6 +913,22 @@ func (e *Engine) startDecodedWithMeta(cancel context.CancelFunc, myGen uint64, c
 	e.streamFile = pf
 	e.streamCachePath = cachePath
 	e.pcmBuf = pcmBuf
+	e.loud = loud
+	loud.SetEnabled(e.loudnessEnabled.Load())
+	if hasInitLoud {
+		e.loudGen = myGen
+		e.loudInfo = initLoud
+		e.loudValid = true
+	} else if e.loudValid && e.loudGen == myGen {
+		loud.SetGain(e.loudInfo.GainDB, e.loudInfo.Peak)
+	} else if trackID > 0 {
+		if info, ok := e.cache.GetLoudness(trackID); ok {
+			loud.SetGain(info.GainDB, info.Peak)
+			e.loudGen = myGen
+			e.loudInfo = info
+			e.loudValid = true
+		}
+	}
 	e.streamer = decoded
 	e.format = format
 	e.vol = vol
@@ -971,6 +1134,7 @@ func (e *Engine) SeekMs(ms int64) error {
 	pf = e.streamFile
 	vol := e.vol
 	oldBuf := e.pcmBuf
+	oldLoud := e.loud
 	e.mu.Unlock()
 	if st == nil || sink == nil || fmtInfo.SampleRate <= 0 {
 		return nil
@@ -1007,9 +1171,14 @@ func (e *Engine) SeekMs(ms int64) error {
 		pf.nonBlocking.Store(false)
 	}
 	var newBuf *asyncPCMBuffer
+	var newLoud *loudnessStreamer
 	if vol != nil {
 		newBuf = newAsyncPCMBuffer(st, fmtInfo, pf)
-		vol.Streamer = newBuf
+		newLoud = newLoudnessStreamer(newBuf, e.loudnessEnabled.Load())
+		if oldLoud != nil {
+			newLoud.linearGainBits.Store(oldLoud.linearGainBits.Load())
+		}
+		vol.Streamer = newLoud
 	}
 	sink.Unlock()
 
@@ -1017,6 +1186,13 @@ func (e *Engine) SeekMs(ms int64) error {
 		e.mu.Lock()
 		if e.gen.Load() == curGen {
 			e.pcmBuf = newBuf
+			e.loud = newLoud
+			newLoud.SetEnabled(e.loudnessEnabled.Load())
+			if e.loudValid && e.loudGen == curGen {
+				newLoud.SetGain(e.loudInfo.GainDB, e.loudInfo.Peak)
+			} else if oldLoud != nil {
+				newLoud.linearGainBits.Store(oldLoud.linearGainBits.Load())
+			}
 			if fmtInfo.SampleRate > 0 && st.Len() > 0 {
 				e.durationMs = fmtInfo.SampleRate.D(st.Len()).Milliseconds()
 			}
@@ -1077,6 +1253,14 @@ func (e *Engine) Stop() {
 func (e *Engine) Close() {
 	e.Stop()
 	e.cancelPrefetch(true)
+	e.mu.Lock()
+	e.closed = true
+	cancelAnalyze := e.analyzeCancel
+	e.mu.Unlock()
+	if cancelAnalyze != nil {
+		cancelAnalyze()
+	}
+	e.analyzeWg.Wait()
 	e.speakerOpMu.Lock()
 	e.mu.Lock()
 	sink := e.sink
@@ -1110,6 +1294,10 @@ func (e *Engine) detachLocked() detachedState {
 	e.streamCachePath = ""
 	e.pendingFile = nil
 	e.pcmBuf = nil
+	e.loud = nil
+	e.loudGen = 0
+	e.loudInfo = LoudnessInfo{}
+	e.loudValid = false
 	e.streamer = nil
 	e.ctrl = nil
 	e.vol = nil
@@ -2372,6 +2560,9 @@ func (e *Engine) runPrefetch(
 	if err != nil || ctx.Err() != nil || stream.IsTrial || strings.TrimSpace(stream.URL) == "" {
 		return
 	}
+	if stream.HasLoudness {
+		e.cache.SaveLoudness(trackID, stream.GainDB, stream.Peak)
+	}
 
 	cacheQuality := strings.TrimSpace(stream.ActualQuality)
 	if cacheQuality == "" {
@@ -2437,11 +2628,11 @@ func (e *Engine) runPrefetch(
 
 	<-consumeDone
 
-	if pf.isEOF() && pf.streamErr() == nil && ctx.Err() == nil && fallbackDurationMs >= 60_000 {
+	if pf.isEOF() && pf.streamErr() == nil && ctx.Err() == nil {
 		pf.mu.Lock()
 		written := pf.written
 		pf.mu.Unlock()
-		if written > 4096 {
+		if written > 4096 && fallbackDurationMs >= 60_000 {
 			dec, fmtInfo, decErr := decodeAudioReader(formatKind, &boundedPFReader{pf: pf, size: written})
 			if decErr != nil {
 				pf.disableCommit()
@@ -2453,6 +2644,18 @@ func (e *Engine) runPrefetch(
 					}
 				}
 				_ = dec.Close()
+			}
+		}
+		pf.mu.Lock()
+		canCommit := pf.onCommit != nil
+		pf.mu.Unlock()
+		if canCommit && !stream.HasLoudness && written > 4096 {
+			if _, has := e.cache.GetLoudness(trackID); !has {
+				if gainDB, peak, durMs, ok := analyzeReaderLoudnessCtx(ctx, &boundedPFReader{pf: pf, size: written}, formatKind); ok {
+					if fallbackDurationMs < 60_000 || durMs <= 0 || durMs >= fallbackDurationMs-15_000 {
+						e.cache.SaveLoudness(trackID, gainDB, peak)
+					}
+				}
 			}
 		}
 	}

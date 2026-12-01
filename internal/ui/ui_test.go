@@ -31,6 +31,7 @@ import (
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 func newHeadlessTestApp() *App {
@@ -1287,17 +1288,28 @@ func TestVolumePopoverPercentCentered(t *testing.T) {
 		now = now.Add(16 * time.Millisecond)
 		renderTestFrame(a, &r, now)
 
-		if a.lastVolPopWidth < 46 {
-			t.Fatalf("expected volume popover width >= 46, got %d", a.lastVolPopWidth)
+		if a.lastVolPopWidth != 172 || a.lastVolPopHeight != 38 {
+			t.Fatalf("expected horizontal volume capsule 172x38, got %dx%d", a.lastVolPopWidth, a.lastVolPopHeight)
 		}
-		expectedCenter := float32(a.lastVolPopWidth) * 0.5
-		if math.Abs(float64(a.lastVolPopLabelCenterX-expectedCenter)) > 0.5 {
-			t.Fatalf("vol=%.2f: expected label center X %.2f == popover center %.2f", vol, a.lastVolPopLabelCenterX, expectedCenter)
+		if !a.lastVolPopDown || a.lastVolPopY <= 0 {
+			t.Fatalf("expected normal 1120x740 window (bottomSpace=%d) to open downward (down=%v popY=%d)", a.npBottomSpacePx, a.lastVolPopDown, a.lastVolPopY)
 		}
-		innerW := a.lastVolPopWidth - 12
-		if a.lastVolPopLabelW > innerW {
-			t.Fatalf("vol=%.2f: label width %d exceeds inner width %d (would clip/truncate)", vol, a.lastVolPopLabelW, innerW)
+		if a.lastVolPopLabelBoxW <= 0 || a.lastVolPopLabelW > a.lastVolPopLabelBoxW {
+			t.Fatalf("vol=%.2f: label width %d exceeds allocated right label box %d (would clip/truncate)", vol, a.lastVolPopLabelW, a.lastVolPopLabelBoxW)
 		}
+		if a.lastVolPopLabelCenterX <= float32(a.lastVolPopWidth)*0.65 || a.lastVolPopLabelCenterX >= float32(a.lastVolPopWidth) {
+			t.Fatalf("vol=%.2f: expected right-aligned label center X within capsule right side, got %.2f (popW=%d)", vol, a.lastVolPopLabelCenterX, a.lastVolPopWidth)
+		}
+	}
+
+	// Short window (860x580 -> bottom space < 46dp): capsule must flip upward.
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 860, 580)
+	if a.npBottomSpacePx >= 46 {
+		t.Fatalf("expected 860x580 NowPlaying bottom space < 46px, got %d", a.npBottomSpacePx)
+	}
+	if a.lastVolPopDown || a.lastVolPopY >= 0 {
+		t.Fatalf("expected short window (<46dp below) to flip volume capsule upward, got down=%v popY=%d", a.lastVolPopDown, a.lastVolPopY)
 	}
 }
 
@@ -2631,5 +2643,457 @@ func TestFullscreenPreservesDesktopLyricEnabledAndLocked(t *testing.T) {
 	mu.Unlock()
 	if n3 != 0 || a3.snap.LyricEnabled || !a3.snap.LyricLocked {
 		t.Fatalf("case 3 should send 0 requests and keep Enabled=false/Locked=true, got reqs=%d en=%v lock=%v", n3, a3.snap.LyricEnabled, a3.snap.LyricLocked)
+	}
+}
+
+func TestHiDPIConfigEventAndFullscreenExitOption(t *testing.T) {
+	if dpi := win32.DPIAtRect(0, 0, 1120, 740); dpi <= 0 {
+		t.Fatalf("expected positive DPIAtRect for default rect, got %v", dpi)
+	}
+
+	// 1. Initial ConfigEvent arriving before FrameEvent at 1.5x DPI must use initialized lastPxPerDp (1.5), not 1.0.
+	a := newHeadlessTestApp()
+	a.lastPxPerDp = 1.5
+	a.restoreW = unit.Dp(1120)
+	a.restoreH = unit.Dp(740)
+	a.winMode = app.Windowed
+	a.handleConfigEvent(app.ConfigEvent{Config: app.Config{Mode: app.Windowed, Size: image.Pt(1680, 1110)}})
+	if math.Abs(float64(a.restoreW-1120)) > 0.5 || math.Abs(float64(a.restoreH-740)) > 0.5 {
+		t.Fatalf("expected 1680x1110 at 1.5x DPI to preserve 1120x740dp, got %vx%v", a.restoreW, a.restoreH)
+	}
+
+	// 2. When lastPxPerDp <= 0 and hwnd == 0, ConfigEvent must NOT default to 1.0 and overwrite restoreW/restoreH.
+	a.lastPxPerDp = 0
+	a.hwnd = 0
+	a.handleConfigEvent(app.ConfigEvent{Config: app.Config{Mode: app.Windowed, Size: image.Pt(1920, 1200)}})
+	if math.Abs(float64(a.restoreW-1120)) > 0.5 || math.Abs(float64(a.restoreH-740)) > 0.5 {
+		t.Fatalf("expected ConfigEvent with pxPerDp<=0 & hwnd==0 not to overwrite restoreW/H, got %vx%v", a.restoreW, a.restoreH)
+	}
+
+	// 3. ConfigEvent while in Fullscreen (including spurious Windowed ConfigEvent while prevMode==Fullscreen) must NOT overwrite restoreW/H.
+	a.lastPxPerDp = 1.5
+	a.winMode = app.Fullscreen
+	a.handleConfigEvent(app.ConfigEvent{Config: app.Config{Mode: app.Windowed, Size: image.Pt(3840, 2160)}})
+	if math.Abs(float64(a.restoreW-1120)) > 0.5 || math.Abs(float64(a.restoreH-740)) > 0.5 {
+		t.Fatalf("expected transition out of Fullscreen not to overwrite restoreW/H, got %vx%v", a.restoreW, a.restoreH)
+	}
+
+	// 4. toggleFullscreen exiting to Windowed calls Windowed.Option() WITHOUT app.Size(...) so os_windows.go restores savedRect directly.
+	var calls []app.Config
+	a2 := newHeadlessTestApp()
+	a2.restoreW = unit.Dp(1200)
+	a2.restoreH = unit.Dp(800)
+	a2.winMode = app.Windowed
+	a2.winOptionHook = func(opts ...app.Option) {
+		var cnf app.Config
+		for _, o := range opts {
+			o(unit.Metric{PxPerDp: 1.5, PxPerSp: 1.5}, &cnf)
+		}
+		calls = append(calls, cnf)
+	}
+
+	a2.toggleFullscreen() // Windowed -> Fullscreen
+	a2.toggleFullscreen() // Fullscreen -> Windowed
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 winOptionHook calls, got %d", len(calls))
+	}
+	if calls[0].Mode != app.Fullscreen {
+		t.Fatalf("expected enter fullscreen Mode=Fullscreen, got %v", calls[0].Mode)
+	}
+	if calls[1].Mode != app.Windowed || calls[1].Size != (image.Point{}) {
+		t.Fatalf("expected exit fullscreen to pass Windowed.Option() without Size, got mode=%v size=%v", calls[1].Mode, calls[1].Size)
+	}
+
+	// Maximized -> Fullscreen -> Maximized
+	calls = nil
+	a2.winMode = app.Maximized
+	a2.toggleFullscreen()
+	a2.toggleFullscreen()
+	if len(calls) != 2 || calls[1].Mode != app.Maximized {
+		t.Fatalf("expected Maximized->Fullscreen->Maximized option, got %+v", calls)
+	}
+}
+
+func TestNowPlayingLyricScrollResetOnTrackSwitch(t *testing.T) {
+	a := newHeadlessTestApp()
+	a.showNowPlaying = true
+	a.npAnim = 1
+
+	longLyrics := make([]protocol.LyricLine, 50)
+	for i := range longLyrics {
+		longLyrics[i] = protocol.LyricLine{StartMs: int64(i * 3000), Text: fmt.Sprintf("Long song line %d", i)}
+	}
+	a.snap.Current = &protocol.Track{ID: 101, Name: "Long Song", Artist: "A", DurationMs: 240000}
+	a.snap.Lyrics = longLyrics
+	a.snap.LyricsVer = 1
+	a.snap.ActiveLine = 42
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if a.lyricList.List.Position.First < 30 {
+		t.Fatalf("expected long track at ActiveLine=42 to be scrolled down, got First=%d", a.lyricList.List.Position.First)
+	}
+
+	// Simulate manual scroll and active spring right before track switches.
+	a.manualScrollAt = now
+	a.lyricScrollOffsetPx = 28
+
+	// Switch to a short track in instrumental intro (ActiveLine == -1).
+	shortLyrics := make([]protocol.LyricLine, 8)
+	for i := range shortLyrics {
+		shortLyrics[i] = protocol.LyricLine{StartMs: int64((i + 1) * 4000), Text: fmt.Sprintf("Short song line %d", i)}
+	}
+	a.snap.Current = &protocol.Track{ID: 102, Name: "Short Intro Song", Artist: "B", DurationMs: 160000}
+	a.snap.Lyrics = shortLyrics
+	a.snap.LyricsVer = 2
+	a.snap.ActiveLine = -1
+
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.lyricList.List.Position.First != 0 || a.lyricList.List.Position.Offset != 0 {
+		t.Fatalf("expected intro track switch to reset lyric scroll to First=0 Offset=0, got %+v", a.lyricList.List.Position)
+	}
+	if !a.manualScrollAt.IsZero() || a.lyricScrollOffsetPx != 0 {
+		t.Fatalf("expected track switch to clear manualScrollAt and lyricScrollOffsetPx, got manual=%v off=%v", a.manualScrollAt, a.lyricScrollOffsetPx)
+	}
+	if a.lastLyricTrackID != 102 || a.lastLyricVer != 2 || a.lastLyricLine != -1 {
+		t.Fatalf("unexpected lyric tracking state: id=%d ver=%d line=%d", a.lastLyricTrackID, a.lastLyricVer, a.lastLyricLine)
+	}
+
+	// Next idle frame must stay at First=0 without mistaking reset for manual scroll.
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.lyricList.List.Position.First != 0 || !a.manualScrollAt.IsZero() {
+		t.Fatalf("expected second frame on intro track to stay at First=0 with zero manualScrollAt, got pos=%+v manual=%v", a.lyricList.List.Position, a.manualScrollAt)
+	}
+
+	// Switch to a track mid-playback (ActiveLine == 12) -> jumps directly to First=11.
+	midLyrics := make([]protocol.LyricLine, 30)
+	for i := range midLyrics {
+		midLyrics[i] = protocol.LyricLine{StartMs: int64(i * 3000), Text: fmt.Sprintf("Mid song line %d", i)}
+	}
+	a.snap.Current = &protocol.Track{ID: 103, Name: "Mid Song", Artist: "C", DurationMs: 200000}
+	a.snap.Lyrics = midLyrics
+	a.snap.LyricsVer = 3
+	a.snap.ActiveLine = 12
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.lyricList.List.Position.First != 11 || a.lyricList.List.Position.Offset != 0 {
+		t.Fatalf("expected mid-song switch (ActiveLine=12) to jump to First=11 Offset=0, got %+v", a.lyricList.List.Position)
+	}
+}
+
+func TestHorizontalVolumePopoverInteractionAndBounds(t *testing.T) {
+	volCh := make(chan float64, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil && cr.Action == "volume" {
+			volCh <- cr.Volume
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.snap.Volume = 0.50
+	a.volFloat.Value = 0.50
+
+	var r input.Router
+	now := time.Now()
+	drawTransport := func(t time.Time, bottomSpacePx int) {
+		a.npBottomSpacePx = bottomSpacePx
+		var ops op.Ops
+		v := a.snapshotView()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         t,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(360, 200)),
+		}
+		tOff := op.Offset(image.Pt(0, 60)).Push(gtx.Ops)
+		cGtx := gtx
+		cGtx.Constraints = layout.Exact(image.Pt(360, 46))
+		a.layoutNpTransport(cGtx, v, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, color.NRGBA{R: 200, G: 200, B: 200, A: 200}, color.NRGBA{R: 255, G: 255, B: 255, A: 30}, 360)
+		tOff.Pop()
+		r.Frame(&ops)
+	}
+
+	// Open downward when npBottomSpacePx >= 46dp.
+	a.npVolHovered = true
+	a.npVolPopoverAnim = 1
+	drawTransport(now, 64)
+	if !a.lastVolPopDown || a.lastVolPopY <= 0 {
+		t.Fatalf("expected downward capsule when npBottomSpacePx=64 >= 46, got down=%v y=%d", a.lastVolPopDown, a.lastVolPopY)
+	}
+
+	// Locate btnNpMute X bounds via pointer scan on y=75.
+	minX, maxX := -1, -1
+	for x := 0; x < 360; x++ {
+		now = now.Add(time.Millisecond)
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(float32(x)+0.5, 75), PointerID: 1})
+		drawTransport(now, 64)
+		if a.btnNpMute.Hovered() {
+			if minX < 0 {
+				minX = x
+			}
+			maxX = x + 1
+		}
+	}
+	if minX < 0 {
+		t.Fatalf("failed to locate btnNpMute hit box")
+	}
+
+	// Capsule is right-aligned to btnNpMute: X in [minX+lastVolPopX .. minX+lastVolPopX+172], Y in [60+lastVolPopY .. 60+lastVolPopY+38].
+	popLeft := float32(minX + a.lastVolPopX)
+	popMidY := float32(60 + a.lastVolPopY + a.lastVolPopHeight/2)
+	if popLeft < 0 {
+		t.Fatalf("expected capsule left edge >= 0 inside left bounds, got %.1f", popLeft)
+	}
+	if int(popLeft)+a.lastVolPopWidth != maxX {
+		t.Fatalf("expected capsule right edge %d == btnNpMute maxX %d", int(popLeft)+a.lastVolPopWidth, maxX)
+	}
+
+	// Move pointer over the slider on the left side of the capsule -> keeps npVolPopupHovered=true and drag updates volume.
+	sliderStartX := popLeft + 17 // padLeft(12) + pad(5)
+	sliderEndX := sliderStartX + 98 // 172 - 12 - 10 - 8 - 34 - 10 = 98
+	midSliderX := (sliderStartX + sliderEndX) * 0.5
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(midSliderX, popMidY), PointerID: 1})
+	drawTransport(now, 64)
+	if !a.npVolPopupHovered {
+		t.Fatalf("expected hovering over horizontal volume slider to keep npVolPopupHovered=true")
+	}
+
+	// Press at ~75% along slider, then wheel up -> updates volFloat.Value and dispatches volume control.
+	pressX := sliderStartX + (sliderEndX-sliderStartX)*0.75
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(
+		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(pressX, popMidY), PointerID: 1},
+		pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(pressX, popMidY), PointerID: 1},
+	)
+	drawTransport(now, 64)
+	if math.Abs(float64(a.volFloat.Value)-0.75) > 0.06 {
+		t.Fatalf("expected horizontal slider click at 75%% to set volume ~0.75, got %.3f", a.volFloat.Value)
+	}
+	select {
+	case vGot := <-volCh:
+		if math.Abs(vGot-0.75) > 0.06 {
+			t.Fatalf("expected sent volume ~0.75, got %.3f", vGot)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for horizontal slider volume IPC")
+	}
+
+	beforeWheel := float64(a.volFloat.Value)
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Scroll, Source: pointer.Mouse, Position: f32.Pt(midSliderX, popMidY), Scroll: f32.Pt(0, -120), PointerID: 1})
+	drawTransport(now, 64)
+	if float64(a.volFloat.Value) <= beforeWheel+0.02 {
+		t.Fatalf("expected wheel up on horizontal volume capsule to increase volume from %.3f, got %.3f", beforeWheel, a.volFloat.Value)
+	}
+
+	// Verify flip upward when npBottomSpacePx == 45 (< 46dp).
+	now = now.Add(16 * time.Millisecond)
+	drawTransport(now, 45)
+	if a.lastVolPopDown || a.lastVolPopY >= 0 {
+		t.Fatalf("expected npBottomSpacePx=45 (<46) to flip upward, got down=%v y=%d", a.lastVolPopDown, a.lastVolPopY)
+	}
+}
+
+func TestLoudnessNormAndToggleLyricHotkeySettings(t *testing.T) {
+	// 1. shouldInvalidateSnapshot must detect LoudnessNorm toggles.
+	base := protocol.PlayerSnapshot{Playing: true, LoudnessNorm: false}
+	next := base
+	next.LoudnessNorm = true
+	if !shouldInvalidateSnapshot(base, next, app.Windowed, false, 0, 0) {
+		t.Fatalf("expected LoudnessNorm change to trigger snapshot invalidation")
+	}
+
+	reqCh := make(chan protocol.ControlRequest, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil {
+			reqCh <- cr
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	waitCtrl := func(wantAction string) protocol.ControlRequest {
+		t.Helper()
+		deadline := time.After(time.Second)
+		for {
+			select {
+			case cr := <-reqCh:
+				if cr.Action == wantAction {
+					return cr
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for control action %q", wantAction)
+			}
+		}
+	}
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.navHistory = []navEntry{{kind: routeSettings}}
+	a.navIdx = 0
+	a.snap.Hotkeys.ToggleLyric = config.HotkeyBinding{Modifiers: config.ModControl | config.ModAlt, VK: 'D', Label: "Ctrl+Alt+D"}
+
+	var r input.Router
+	now := time.Now()
+	// Scroll to Audio card (index 4) and click 响度均衡 开启 / 关闭.
+	a.settingsList.List.Position = layout.Position{First: 4, Offset: 0}
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.btnLoudnessNormOn] == nil || a.widgetAnims[&a.btnLoudnessNormOff] == nil {
+		t.Fatalf("expected 响度均衡 segmented buttons to be laid out in audio settings card")
+	}
+	a.btnLoudnessNormOn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	crOn := waitCtrl("set_loudness_norm")
+	if crOn.LoudnessNorm == nil || !*crOn.LoudnessNorm {
+		t.Fatalf("expected set_loudness_norm LoudnessNorm=true, got %+v", crOn)
+	}
+
+	a.snap.LoudnessNorm = true
+	a.btnLoudnessNormOff.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	crOff := waitCtrl("set_loudness_norm")
+	if crOff.LoudnessNorm == nil || *crOff.LoudnessNorm {
+		t.Fatalf("expected set_loudness_norm LoudnessNorm=false, got %+v", crOff)
+	}
+
+	// Scroll to Hotkeys card (index 7) and verify 6th hotkey slot (toggle_lyric) records & sends set_hotkey.
+	a.settingsList.List.Position = layout.Position{First: 7, Offset: 0}
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.hotkeyClicks[5]] == nil {
+		t.Fatalf("expected 6th hotkey slot (toggle_lyric) to be rendered in Hotkeys settings card")
+	}
+	a.hotkeyClicks[5].Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.recordingAction != "toggle_lyric" {
+		t.Fatalf("expected clicking 6th hotkey button to start recordingAction=toggle_lyric, got %q", a.recordingAction)
+	}
+	_ = waitCtrl("suspend_hotkeys")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+
+	r.Queue(key.Event{Name: "D", Modifiers: key.ModCtrl | key.ModAlt, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	hkReq := waitCtrl("set_hotkey")
+	if hkReq.HotkeyAction != "toggle_lyric" || hkReq.Hotkey == nil || hkReq.Hotkey.VK != 'D' || hkReq.Hotkey.Modifiers != (config.ModControl|config.ModAlt) {
+		t.Fatalf("unexpected toggle_lyric set_hotkey payload: %+v", hkReq)
+	}
+}
+
+func TestEnterMiniModeAndOpenRouteSettings(t *testing.T) {
+	// 1. CLI --route=settings parsing without touching test flags.
+	if got := parseInitialRoute([]string{"-test.v=true", "-test.run=TestFoo"}); got != routeHome {
+		t.Fatalf("expected default test args to resolve routeHome, got %v", got)
+	}
+	if got := parseInitialRoute([]string{"--route=settings"}); got != routeSettings {
+		t.Fatalf("expected --route=settings to resolve routeSettings, got %v", got)
+	}
+	if got := parseInitialRoute([]string{"--route", "settings"}); got != routeSettings {
+		t.Fatalf("expected --route settings to resolve routeSettings, got %v", got)
+	}
+
+	// 2. enterMiniMode(): restores fullscreen lyric if needed, sends enter_mini_mode synchronously, and closes UI.
+	var mu sync.Mutex
+	var reqs []protocol.ControlRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/control" && r.Method == http.MethodPost {
+			var req protocol.ControlRequest
+			if json.NewDecoder(r.Body).Decode(&req) == nil {
+				mu.Lock()
+				reqs = append(reqs, req)
+				mu.Unlock()
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.preFullscreenLyricSaved = true
+	a.preFullscreenLyricEnabled = true
+	a.preFullscreenLyricLocked = true
+
+	var closed atomic.Bool
+	a.winPerformHook = func(act system.Action) {
+		if act == system.ActionClose {
+			closed.Store(true)
+		}
+	}
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if a.widgetAnims[&a.btnTopMiniMode] == nil {
+		t.Fatalf("expected btnTopMiniMode to render in top bar")
+	}
+
+	a.btnTopMiniMode.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+
+	if !closed.Load() {
+		t.Fatalf("expected clicking btnTopMiniMode to trigger system.ActionClose")
+	}
+	mu.Lock()
+	gotReqs := append([]protocol.ControlRequest(nil), reqs...)
+	mu.Unlock()
+	if len(gotReqs) < 2 || gotReqs[0].Action != "lyric_enabled" || gotReqs[len(gotReqs)-1].Action != "enter_mini_mode" {
+		t.Fatalf("expected lyric_enabled restore followed by enter_mini_mode, got %+v", gotReqs)
+	}
+
+	// 3. OpenRouteSeq in applySnapshot navigates to settings and closes NowPlaying + QueueDrawer.
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.queueOpen = true
+	a.queueAnim = 1
+	a.applySnapshot(protocol.PlayerSnapshot{OpenRoute: "settings", OpenRouteSeq: 1})
+	if a.showNowPlaying {
+		t.Fatalf("expected OpenRoute=settings snapshot to clear showNowPlaying")
+	}
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.currentEntry().kind != routeSettings || a.showNowPlaying || a.queueOpen || a.lastOpenRouteSeq != 1 {
+		t.Fatalf("expected OpenRouteSeq=1 to navigate to routeSettings and close overlays, got route=%v np=%v queue=%v seq=%d",
+			a.currentEntry().kind, a.showNowPlaying, a.queueOpen, a.lastOpenRouteSeq)
+	}
+
+	// Re-delivering the same OpenRouteSeq=1 after navigating away must NOT re-jump to Settings.
+	a.navigateTo(navEntry{kind: routeHome})
+	a.applySnapshot(protocol.PlayerSnapshot{OpenRoute: "settings", OpenRouteSeq: 1})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.currentEntry().kind != routeHome {
+		t.Fatalf("expected unchanged OpenRouteSeq=1 not to re-navigate to settings, got %v", a.currentEntry().kind)
+	}
+
+	// Bumping OpenRouteSeq=2 even while Minimized queues navigation to Settings.
+	a.winMode = app.Minimized
+	a.showNowPlaying = true
+	a.applySnapshot(protocol.PlayerSnapshot{OpenRoute: "settings", OpenRouteSeq: 2})
+	a.winMode = app.Windowed
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.currentEntry().kind != routeSettings || a.lastOpenRouteSeq != 2 {
+		t.Fatalf("expected OpenRouteSeq=2 to navigate to settings, got route=%v seq=%d", a.currentEntry().kind, a.lastOpenRouteSeq)
 	}
 }

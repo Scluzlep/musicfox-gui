@@ -11,18 +11,25 @@ import (
 )
 
 type ActionCallbacks struct {
-	OnToggle        func()
-	OnNext          func()
-	OnPrev          func()
-	OnLike          func()
-	OnToggleEnabled func()
-	OnToggleLock    func()
-	OnToggleDouble  func()
-	OnToggleTriple  func()
-	OnResetTopEdge  func()
-	OnOpenUI        func()
-	OnQuit          func()
-	OnPositionSaved func(x, y, width int, fontSize float32)
+	OnToggle          func()
+	OnNext            func()
+	OnPrev            func()
+	OnLike            func()
+	OnToggleEnabled   func()
+	OnToggleLock      func()
+	OnToggleDouble    func()
+	OnToggleTriple    func()
+	OnResetTopEdge    func()
+	OnOpenUI          func()
+	OnOpenSettings    func()
+	OnQuit            func()
+	OnPositionSaved   func(x, y, width int, fontSize float32)
+	OnSetVolume       func(float64)
+	OnSetPlayMode     func(string)
+	OnSetMiniMode     func(bool)
+	OnCloseMiniToTray func()
+	OnPlayQueueIndex  func(int)
+	OnMiniPosSaved    func(x, y int)
 }
 
 type OverlayState struct {
@@ -32,6 +39,26 @@ type OverlayState struct {
 	Locked     bool
 	DoubleLine bool
 	Playing    bool
+}
+
+type MiniTrackItem struct {
+	ID     int64
+	Name   string
+	Artist string
+}
+
+type ShellState struct {
+	TrackID    int64
+	TrackName  string
+	Artist     string
+	PicURL     string
+	Liked      bool
+	Playing    bool
+	Volume     float64
+	PlayMode   string
+	MiniMode   bool
+	Queue      []MiniTrackItem
+	QueueIndex int
 }
 
 type Manager struct{}
@@ -73,6 +100,8 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 }
 
 func (m *Manager) UpdateLyric(st OverlayState) {}
+
+func (m *Manager) UpdateShellState(st ShellState) {}
 
 func (m *Manager) ApplyConfig(cfg config.Config) {}
 

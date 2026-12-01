@@ -16,6 +16,7 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/netease"
 	"github.com/Scluzlep/musicfox-gui/internal/player"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
+	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 func newTestCoreService(t *testing.T) *coreService {
@@ -44,8 +45,11 @@ func newTestCoreService(t *testing.T) *coreService {
 		qm:          playbackQueue{activeIdx: -1},
 		queueVer:    1,
 		sysVolPct:   -1,
+		onOpenUI:    func(string) {},
+		onCloseUI:   func() {},
 	}
 	svc.player = player.NewEngine(cfg.Volume, nil)
+	svc.player.SetLoudnessNormalization(cfg.LoudnessNorm)
 	svc.player.SetOnStreamError(svc.onStreamError)
 	t.Cleanup(func() {
 		svc.shutdown()
@@ -950,5 +954,403 @@ func TestPlaybackProgressPersistenceAndResume(t *testing.T) {
 	}
 	if pos, _, _ := svc3.effectivePositionMs(); pos != 120000 {
 		t.Fatalf("resumed effectivePositionMs = %d, want 120000", pos)
+	}
+}
+
+func TestSetLoudnessNormControlAndPersistence(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	initSnap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if initSnap.LoudnessNorm || svc.player.LoudnessNormalization() {
+		t.Fatalf("expected LoudnessNorm default false, got snap=%v engine=%v", initSnap.LoudnessNorm, svc.player.LoudnessNormalization())
+	}
+
+	// Missing loudness_norm pointer must fail validation.
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "set_loudness_norm"}); err == nil {
+		t.Fatal("expected error when loudness_norm is omitted")
+	}
+
+	tr := true
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "set_loudness_norm", LoudnessNorm: &tr}); err != nil {
+		t.Fatalf("set_loudness_norm(true): %v", err)
+	}
+	snapOn, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snapOn.LoudnessNorm || !svc.player.LoudnessNormalization() || !config.LoadConfig().LoudnessNorm {
+		t.Fatalf("loudness norm not enabled across snap/engine/disk: snap=%v eng=%v disk=%v",
+			snapOn.LoudnessNorm, svc.player.LoudnessNormalization(), config.LoadConfig().LoudnessNorm)
+	}
+
+	fa := false
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "set_loudness_norm", LoudnessNorm: &fa}); err != nil {
+		t.Fatalf("set_loudness_norm(false): %v", err)
+	}
+	snapOff, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snapOff.LoudnessNorm || svc.player.LoudnessNormalization() || config.LoadConfig().LoudnessNorm {
+		t.Fatalf("loudness norm not disabled across snap/engine/disk: snap=%v eng=%v disk=%v",
+			snapOff.LoudnessNorm, svc.player.LoudnessNormalization(), config.LoadConfig().LoudnessNorm)
+	}
+}
+
+func TestToggleLyricHotkeyAndConflictClearing(t *testing.T) {
+	svc := newTestCoreService(t)
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	// Assigning toggle_lyric to Ctrl+Alt+P must clear default toggle_play.
+	bindP := config.HotkeyBinding{
+		Modifiers: config.ModControl | config.ModAlt,
+		VK:        'P',
+		Label:     "Ctrl+Alt+P",
+	}
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_hotkey",
+		HotkeyAction: "toggle_lyric",
+		Hotkey:       &bindP,
+	}); err != nil {
+		t.Fatalf("set_hotkey(toggle_lyric): %v", err)
+	}
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Hotkeys.ToggleLyric != bindP || snap.Hotkeys.TogglePlay != (config.HotkeyBinding{}) {
+		t.Fatalf("toggle_lyric conflict clearing failed: %+v", snap.Hotkeys)
+	}
+	if disk := config.LoadConfig().Hotkeys; disk.ToggleLyric != bindP || disk.TogglePlay != (config.HotkeyBinding{}) {
+		t.Fatalf("persisted toggle_lyric mismatch: %+v", disk)
+	}
+
+	// Reassigning toggle_play to Ctrl+Alt+P must clear toggle_lyric.
+	if err := client.Control(ctx, protocol.ControlRequest{
+		Action:       "set_hotkey",
+		HotkeyAction: "toggle_play",
+		Hotkey:       &bindP,
+	}); err != nil {
+		t.Fatalf("set_hotkey(toggle_play): %v", err)
+	}
+	snap2, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.Hotkeys.TogglePlay != bindP || snap2.Hotkeys.ToggleLyric != (config.HotkeyBinding{}) {
+		t.Fatalf("toggle_play -> toggle_lyric clearing failed: %+v", snap2.Hotkeys)
+	}
+
+	// Direct check across all 6 hotkey slots when keeping toggle_lyric.
+	shared := config.HotkeyBinding{Modifiers: config.ModControl | config.ModShift, VK: 'D', Label: "Ctrl+Shift+D"}
+	hk := config.HotkeysConfig{
+		TogglePlay:      shared,
+		NextTrack:       shared,
+		PrevTrack:       shared,
+		LikeTrack:       shared,
+		ToggleLyricLock: shared,
+		ToggleLyric:     shared,
+	}
+	clearConflictingHotkey(&hk, "toggle_lyric", shared)
+	empty := config.HotkeyBinding{}
+	if hk.ToggleLyric != shared {
+		t.Fatalf("keepAction toggle_lyric cleared: %+v", hk.ToggleLyric)
+	}
+	if hk.TogglePlay != empty || hk.NextTrack != empty || hk.PrevTrack != empty || hk.LikeTrack != empty || hk.ToggleLyricLock != empty {
+		t.Fatalf("expected all other 5 slots cleared, got %+v", hk)
+	}
+}
+
+func TestMiniModeControlsAndWin32Callbacks(t *testing.T) {
+	svc := newTestCoreService(t)
+	var openRoutes []string
+	closeCount := 0
+	var pushedShells []win32.ShellState
+	svc.onOpenUI = func(route string) { openRoutes = append(openRoutes, route) }
+	svc.onCloseUI = func() { closeCount++ }
+	svc.onShellPush = func(st win32.ShellState) { pushedShells = append(pushedShells, st) }
+
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	// Seed queue with 2 tracks.
+	tracks := []protocol.Track{
+		{ID: 501, Name: "Alpha", Artist: "Singer A", PicURL: "https://example.com/a.jpg"},
+		{ID: 502, Name: "Beta", Artist: "Singer B", PicURL: "https://example.com/b.jpg"},
+	}
+	svc.mu.Lock()
+	svc.qm.Set(tracks, 0, false, svc.cfg.PlayMode)
+	cur0 := tracks[0]
+	svc.current = &cur0
+	svc.queueVer++
+	svc.mu.Unlock()
+
+	// HTTP enter_mini_mode -> MiniMode=true, ShellState pushed.
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "enter_mini_mode"}); err != nil {
+		t.Fatalf("enter_mini_mode: %v", err)
+	}
+	snap, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.MiniMode {
+		t.Fatal("expected MiniMode=true after enter_mini_mode")
+	}
+	if len(pushedShells) == 0 || !pushedShells[len(pushedShells)-1].MiniMode {
+		t.Fatalf("expected ShellState with MiniMode=true pushed, got %+v", pushedShells)
+	}
+
+	// HTTP exit_mini_mode -> MiniMode=false and opens UI cleanly (route "").
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "exit_mini_mode"}); err != nil {
+		t.Fatalf("exit_mini_mode: %v", err)
+	}
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.MiniMode || len(openRoutes) != 1 || openRoutes[0] != "" {
+		t.Fatalf("unexpected exit_mini_mode state: mini=%v routes=%v", snap.MiniMode, openRoutes)
+	}
+
+	cb := svc.win32Callbacks()
+
+	// OnSetMiniMode(true) -> MiniMode=true, closes UI window.
+	cb.OnSetMiniMode(true)
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !snap.MiniMode || closeCount != 1 {
+		t.Fatalf("OnSetMiniMode(true) failed: mini=%v closeCount=%d", snap.MiniMode, closeCount)
+	}
+
+	// OnMiniPosSaved -> saves MiniX / MiniY in config + disk.
+	cb.OnMiniPosSaved(420, 160)
+	svc.mu.RLock()
+	mx, my := svc.cfg.MiniX, svc.cfg.MiniY
+	svc.mu.RUnlock()
+	diskCfg := config.LoadConfig()
+	if mx != 420 || my != 160 || diskCfg.MiniX != 420 || diskCfg.MiniY != 160 {
+		t.Fatalf("OnMiniPosSaved mismatch: mem=(%d,%d) disk=(%d,%d)", mx, my, diskCfg.MiniX, diskCfg.MiniY)
+	}
+
+	// OnCloseMiniToTray -> hides MiniMode WITHOUT opening UI.
+	openCountBefore := len(openRoutes)
+	cb.OnCloseMiniToTray()
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.MiniMode || len(openRoutes) != openCountBefore {
+		t.Fatalf("OnCloseMiniToTray failed: mini=%v openRoutes=%v", snap.MiniMode, openRoutes)
+	}
+	if pushedShells[len(pushedShells)-1].MiniMode {
+		t.Fatalf("expected last pushed ShellState MiniMode=false after OnCloseMiniToTray")
+	}
+
+	// OnSetMiniMode(false) -> exits mini mode and opens UI.
+	cb.OnSetMiniMode(true)
+	cb.OnSetMiniMode(false)
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.MiniMode || len(openRoutes) != openCountBefore+1 || openRoutes[len(openRoutes)-1] != "" {
+		t.Fatalf("OnSetMiniMode(false) failed: mini=%v openRoutes=%v", snap.MiniMode, openRoutes)
+	}
+
+	// OnSetVolume clamps [0,1], updates player + config + ShellState.
+	cb.OnSetVolume(-0.4)
+	if v := svc.player.Volume(); v != 0 || config.LoadConfig().Volume != 0 || pushedShells[len(pushedShells)-1].Volume != 0 {
+		t.Fatalf("OnSetVolume(-0.4) failed: player=%v disk=%v shell=%v", v, config.LoadConfig().Volume, pushedShells[len(pushedShells)-1].Volume)
+	}
+	cb.OnSetVolume(1.8)
+	if v := svc.player.Volume(); v != 1 || config.LoadConfig().Volume != 1 || pushedShells[len(pushedShells)-1].Volume != 1 {
+		t.Fatalf("OnSetVolume(1.8) failed: player=%v disk=%v shell=%v", v, config.LoadConfig().Volume, pushedShells[len(pushedShells)-1].Volume)
+	}
+	cb.OnSetVolume(0.45)
+	if v := svc.player.Volume(); v != 0.45 || config.LoadConfig().Volume != 0.45 || pushedShells[len(pushedShells)-1].Volume != 0.45 {
+		t.Fatalf("OnSetVolume(0.45) failed: player=%v disk=%v shell=%v", v, config.LoadConfig().Volume, pushedShells[len(pushedShells)-1].Volume)
+	}
+
+	// OnSetPlayMode normalizes mode, updates qm + QueueVer + ShellState + disk.
+	cb.OnSetPlayMode("ORDER")
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PlayMode != "list" || config.LoadConfig().PlayMode != "list" || pushedShells[len(pushedShells)-1].PlayMode != "list" {
+		t.Fatalf("OnSetPlayMode(ORDER) failed: snap=%q disk=%q shell=%q", snap.PlayMode, config.LoadConfig().PlayMode, pushedShells[len(pushedShells)-1].PlayMode)
+	}
+	verBeforeShuffle := snap.QueueVer
+	cb.OnSetPlayMode("shuffle")
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.PlayMode != "shuffle" || snap.QueueVer <= verBeforeShuffle || pushedShells[len(pushedShells)-1].PlayMode != "shuffle" {
+		t.Fatalf("OnSetPlayMode(shuffle) failed: mode=%q ver=%d->%d", snap.PlayMode, verBeforeShuffle, snap.QueueVer)
+	}
+	cb.OnSetPlayMode("list")
+
+	// OnPlayQueueIndex switches current track and updates ShellState.
+	cb.OnPlayQueueIndex(1)
+	snap, err = client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Current == nil || snap.Current.ID != 502 || snap.QueueIndex != 1 {
+		t.Fatalf("OnPlayQueueIndex(1) failed: cur=%+v idx=%d", snap.Current, snap.QueueIndex)
+	}
+	lastShell := pushedShells[len(pushedShells)-1]
+	if lastShell.TrackID != 502 || lastShell.QueueIndex != 1 || len(lastShell.Queue) != 2 {
+		t.Fatalf("ShellState after OnPlayQueueIndex(1) mismatch: %+v", lastShell)
+	}
+}
+
+func TestOpenRouteTransitionsAndLaunchArgs(t *testing.T) {
+	if args := uiLaunchArgs(""); len(args) != 0 {
+		t.Fatalf("uiLaunchArgs(\"\") = %v, want nil", args)
+	}
+	if args := uiLaunchArgs("settings"); len(args) != 1 || args[0] != "--route=settings" {
+		t.Fatalf("uiLaunchArgs(\"settings\") = %v, want [--route=settings]", args)
+	}
+
+	svc := newTestCoreService(t)
+	var opened []string
+	svc.onOpenUI = func(route string) { opened = append(opened, route) }
+
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	cb := svc.win32Callbacks()
+
+	// Enter mini mode first, then open settings via tray -> exits mini mode, sets route="settings", seq=1.
+	cb.OnSetMiniMode(true)
+	cb.OnOpenSettings()
+	snap1, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1.MiniMode || snap1.OpenRoute != "settings" || snap1.OpenRouteSeq != 1 {
+		t.Fatalf("after 1st OnOpenSettings: mini=%v route=%q seq=%d", snap1.MiniMode, snap1.OpenRoute, snap1.OpenRouteSeq)
+	}
+
+	// Second OnOpenSettings increments OpenRouteSeq again.
+	cb.OnOpenSettings()
+	snap2, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap2.OpenRoute != "settings" || snap2.OpenRouteSeq != 2 {
+		t.Fatalf("after 2nd OnOpenSettings: route=%q seq=%d", snap2.OpenRoute, snap2.OpenRouteSeq)
+	}
+
+	// Subsequent normal OnOpenUI clears OpenRoute="" so fresh UI launches stay on Home.
+	cb.OnOpenUI()
+	snap3, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap3.OpenRoute != "" || snap3.OpenRouteSeq != 2 {
+		t.Fatalf("after OnOpenUI: expected OpenRoute cleared to \"\" with seq=2, got route=%q seq=%d", snap3.OpenRoute, snap3.OpenRouteSeq)
+	}
+
+	// Control "open_ui" also exits mini mode and clears OpenRoute.
+	cb.OnOpenSettings()
+	cb.OnSetMiniMode(true)
+	if err := client.Control(ctx, protocol.ControlRequest{Action: "open_ui"}); err != nil {
+		t.Fatalf("control open_ui: %v", err)
+	}
+	snap4, err := client.State(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap4.MiniMode || snap4.OpenRoute != "" {
+		t.Fatalf("after control open_ui: mini=%v route=%q", snap4.MiniMode, snap4.OpenRoute)
+	}
+
+	wantOpened := []string{"settings", "settings", "", "settings", ""}
+	if len(opened) != len(wantOpened) {
+		t.Fatalf("opened routes = %v, want %v", opened, wantOpened)
+	}
+	for i := range wantOpened {
+		if opened[i] != wantOpened[i] {
+			t.Fatalf("opened[%d] = %q, want %q (all=%v)", i, opened[i], wantOpened[i], opened)
+		}
+	}
+}
+
+func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
+	svc := newTestCoreService(t)
+	svc.mu.Lock()
+	svc.qm.Set([]protocol.Track{
+		{ID: 11, Name: "Track 11", Artist: "Art 11"},
+		{ID: 12, Name: "Track 12", Artist: "Art 12"},
+	}, 0, false, "list")
+	cur := protocol.Track{ID: 11, Name: "Track 11", Artist: "Art 11"}
+	svc.current = &cur
+	svc.lyrics = []protocol.LyricLine{
+		{StartMs: 0, EndMs: 4000, Text: "Line One"},
+		{StartMs: 4000, EndMs: 9000, Text: "Line Two"},
+	}
+	svc.resumePosMs = 6000
+	svc.cfg.Lyric.Enabled = false
+	svc.miniMode = false
+	svc.mu.Unlock()
+
+	// buildShellState caches converted queue slice across calls with unchanged queueVer.
+	st1 := svc.buildShellState()
+	st2 := svc.buildShellState()
+	if len(st1.Queue) != 2 || len(st2.Queue) != 2 || &st1.Queue[0] != &st2.Queue[0] {
+		t.Fatalf("expected cachedMiniQueue slice reuse when queueVer is unchanged")
+	}
+	svc.mu.Lock()
+	svc.queueVer++
+	svc.mu.Unlock()
+	st3 := svc.buildShellState()
+	if len(st3.Queue) != 2 || &st3.Queue[0] == &st1.Queue[0] {
+		t.Fatalf("expected cachedMiniQueue slice rebuild after queueVer increment")
+	}
+
+	// tickPlaying with !hasSubs and !lyricOn skips overlay when miniMode=false.
+	var pushed []win32.OverlayState
+	svc.onOverlayPush = func(ov win32.OverlayState) { pushed = append(pushed, ov) }
+	if line := svc.tickPlaying(0, -2); line != -1 || len(pushed) != 0 {
+		t.Fatalf("expected no overlay push when lyricOn=false && miniMode=false, got line=%d pushed=%d", line, len(pushed))
+	}
+
+	// Enabling miniMode with lyricOn=false must advance tickPlaying and push OverlayState.Line1.
+	svc.mu.Lock()
+	svc.miniMode = true
+	svc.mu.Unlock()
+	if line := svc.tickPlaying(0, -2); line != 1 || len(pushed) != 1 || pushed[0].Line1 != "Line Two" {
+		t.Fatalf("expected active line 1 ('Line Two') pushed in miniMode, got line=%d pushed=%+v", line, pushed)
+	}
+
+	// Also verify hasSubs=true non-broadcast tick pushes OverlayState when lyricOn=false && miniMode=true.
+	sub := make(chan protocol.PlayerSnapshot, 4)
+	svc.subMu.Lock()
+	svc.subscribers[sub] = struct{}{}
+	svc.subMu.Unlock()
+	pushed = nil
+	if line := svc.tickPlaying(1, 1); line != 1 || len(pushed) != 1 || pushed[0].Line1 != "Line Two" {
+		t.Fatalf("expected overlay push on hasSubs non-broadcast tick in miniMode, got line=%d pushed=%+v", line, pushed)
 	}
 }

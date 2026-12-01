@@ -57,10 +57,13 @@ type Track struct {
 }
 
 type ResolvedStream struct {
-	URL           string `json:"url"`
-	Ext           string `json:"ext"`
-	ActualQuality string `json:"actual_quality,omitempty"`
-	IsTrial       bool   `json:"is_trial,omitempty"`
+	URL           string  `json:"url"`
+	Ext           string  `json:"ext"`
+	ActualQuality string  `json:"actual_quality,omitempty"`
+	IsTrial       bool    `json:"is_trial,omitempty"`
+	GainDB        float64 `json:"gain_db,omitempty"`
+	Peak          float64 `json:"peak,omitempty"`
+	HasLoudness   bool    `json:"has_loudness,omitempty"`
 }
 
 // TrackEqual compares two Tracks by value including their Artists slice.
@@ -214,6 +217,7 @@ type PlayerSnapshot struct {
 	ShowClock           bool                 `json:"show_clock"`
 	AudioDeviceID       string               `json:"audio_device_id"`
 	AudioEnhancements   bool                 `json:"audio_enhancements"`
+	LoudnessNorm        bool                 `json:"loudness_norm"`
 	SystemVolumePercent int                  `json:"system_volume_percent"`
 	SystemMuted         bool                 `json:"system_muted"`
 	SpatialAudioActive  bool                 `json:"spatial_audio_active"`
@@ -226,6 +230,9 @@ type PlayerSnapshot struct {
 	SilentAdmin         bool                 `json:"silent_admin"`
 	AutoStart           bool                 `json:"auto_start"`
 	AutoStartOpenUI     bool                 `json:"auto_start_open_ui"`
+	MiniMode            bool                 `json:"mini_mode,omitempty"`
+	OpenRoute           string               `json:"open_route,omitempty"`
+	OpenRouteSeq        uint64               `json:"open_route_seq,omitempty"`
 	StatusNote          string               `json:"status_note,omitempty"`
 	User                *UserProfile         `json:"user,omitempty"`
 	LikeVer             uint64               `json:"like_ver,omitempty"`
@@ -273,6 +280,7 @@ type ControlRequest struct {
 	ShowClock           *bool                 `json:"show_clock,omitempty"`
 	AudioDeviceID       string                `json:"audio_device_id,omitempty"`
 	AudioEnhancements   *bool                 `json:"audio_enhancements,omitempty"`
+	LoudnessNorm        *bool                 `json:"loudness_norm,omitempty"`
 	CacheDir            string                `json:"cache_dir,omitempty"`
 	CacheMaxMB          *int64                `json:"cache_max_mb,omitempty"`
 	HotkeyAction        string                `json:"hotkey_action,omitempty"`
