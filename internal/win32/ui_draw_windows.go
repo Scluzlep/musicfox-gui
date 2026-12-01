@@ -373,9 +373,9 @@ func (f *uiFontSet) release() {
 type dibSurface struct {
 	w, h int
 
-	rgba     *image.RGBA
-	ras      vector.Rasterizer
-	iconMask *image.Alpha
+	rgba        *image.RGBA
+	ras         vector.Rasterizer
+	iconMaskPix []uint8
 
 	outDC   uintptr
 	outBmp  uintptr
@@ -437,7 +437,7 @@ func (s *dibSurface) release() {
 		s.outDC, s.outBmp, s.outOld, s.outBits = 0, 0, 0, nil
 	}
 	s.rgba = nil
-	s.iconMask = nil
+	s.iconMaskPix = nil
 	s.w = 0
 	s.h = 0
 }
@@ -847,22 +847,21 @@ func clampByteU32(v uint32) uint8 {
 }
 
 func (s *dibSurface) ensureIconMask(w, h int) *image.Alpha {
-	if s.iconMask == nil || s.iconMask.Bounds().Dx() < w || s.iconMask.Bounds().Dy() < h {
-		mw, mh := w, h
-		if mw < 64 {
-			mw = 64
+	need := w * h
+	if cap(s.iconMaskPix) < need {
+		alloc := need
+		if alloc < 64*64 {
+			alloc = 64 * 64
 		}
-		if mh < 64 {
-			mh = 64
-		}
-		s.iconMask = image.NewAlpha(image.Rect(0, 0, mw, mh))
+		s.iconMaskPix = make([]uint8, alloc)
 	}
-	sub := s.iconMask.SubImage(image.Rect(0, 0, w, h)).(*image.Alpha)
-	for y := 0; y < h; y++ {
-		off := y * sub.Stride
-		clear(sub.Pix[off : off+w])
+	pix := s.iconMaskPix[:need]
+	clear(pix)
+	return &image.Alpha{
+		Pix:    pix,
+		Stride: w,
+		Rect:   image.Rect(0, 0, w, h),
 	}
-	return sub
 }
 
 func (s *dibSurface) compositeAlphaMask(dstRect image.Rectangle, mask *image.Alpha, col color.NRGBA) {

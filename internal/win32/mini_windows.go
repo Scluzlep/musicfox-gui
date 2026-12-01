@@ -30,9 +30,6 @@ const (
 
 	miniTopBarWDP   = 336
 	miniTopBarHDP   = 54
-	miniStripGapDP  = 2
-	miniStripHDP    = 26
-	miniStripInset  = 6
 	miniVolCapWDP   = 168
 	miniVolCapHDP   = 34
 	miniQueueRowHDP = 34
@@ -52,7 +49,6 @@ const (
 	miniHitQueue
 	miniHitCloseToTray
 	miniHitRestoreFull
-	miniHitStrip
 )
 
 type miniLayout struct {
@@ -60,7 +56,6 @@ type miniLayout struct {
 	winW       int
 	winH       int
 	topRect    image.Rectangle
-	stripRect  image.Rectangle
 	coverRect  image.Rectangle
 	titleRect  image.Rectangle
 	artistRect image.Rectangle
@@ -93,9 +88,6 @@ func computeMiniLayout(dpi float32) miniLayout {
 	}
 	topW := dpPx(miniTopBarWDP, dpi)
 	topH := dpPx(miniTopBarHDP, dpi)
-	gap := dpPx(miniStripGapDP, dpi)
-	stripH := dpPx(miniStripHDP, dpi)
-	inset := dpPx(miniStripInset, dpi)
 
 	colW := dpPx(20, dpi)
 	colX := topW - colW
@@ -131,9 +123,8 @@ func computeMiniLayout(dpi float32) miniLayout {
 	return miniLayout{
 		dpi:        dpi,
 		winW:       topW,
-		winH:       topH + gap + stripH,
+		winH:       topH,
 		topRect:    image.Rect(0, 0, topW, topH),
-		stripRect:  image.Rect(inset, topH+gap, topW-inset, topH+gap+stripH),
 		coverRect:  coverRect,
 		titleRect:  titleRect,
 		artistRect: artistRect,
@@ -154,7 +145,7 @@ func computeMiniQueueLayout(totalItems int, dpi float32) miniQueueLayout {
 	if dpi <= 0 {
 		dpi = 1.0
 	}
-	w := dpPx(miniTopBarWDP-4, dpi) // 2dp inset on each side
+	w := dpPx(miniTopBarWDP, dpi)
 	padX := dpPx(6, dpi)
 	padY := dpPx(4, dpi)
 	rowH := dpPx(miniQueueRowHDP, dpi)
@@ -208,9 +199,8 @@ func computeMiniVolumePlacement(topBarRect image.Rectangle, capW, capH, volBtnCe
 }
 
 func computeMiniQueuePlacement(topBarRect image.Rectangle, drawerW, drawerH int, dpi float32, work image.Rectangle) (x, y int, flippedUp bool) {
-	inset := dpPx(2, dpi)
 	gap := dpPx(4, dpi)
-	x = topBarRect.Min.X + inset
+	x = topBarRect.Min.X
 	y = topBarRect.Max.Y + gap
 	if y+drawerH > work.Max.Y && topBarRect.Min.Y-gap-drawerH >= work.Min.Y {
 		y = topBarRect.Min.Y - gap - drawerH
@@ -220,41 +210,38 @@ func computeMiniQueuePlacement(topBarRect image.Rectangle, drawerW, drawerH int,
 	return cx, cy, flippedUp
 }
 
-func hitTestMiniTopBar(l miniLayout, hovered, stripVisible bool, px, py int) miniHitKind {
+func hitTestMiniTopBar(l miniLayout, hovered bool, px, py int) miniHitKind {
 	pt := image.Pt(px, py)
-	if pt.In(l.topRect) {
-		if pt.In(l.closeBtn) {
-			return miniHitCloseToTray
-		}
-		if pt.In(l.restoreBtn) {
-			return miniHitRestoreFull
-		}
-		if pt.In(l.likeBtn) {
-			return miniHitLike
-		}
-		if pt.In(l.volBtn) {
-			return miniHitVolume
-		}
-		if pt.In(l.queueBtn) {
-			return miniHitQueue
-		}
-		if hovered {
-			if pt.In(l.prevBtn) {
-				return miniHitPrev
-			}
-			if pt.In(l.playBtn) {
-				return miniHitPlayPause
-			}
-			if pt.In(l.nextBtn) {
-				return miniHitNext
-			}
-		}
-		return miniHitDrag
+	if !pt.In(l.topRect) {
+		return miniHitNone
 	}
-	if stripVisible && pt.In(l.stripRect) {
-		return miniHitStrip
+	if pt.In(l.closeBtn) {
+		return miniHitCloseToTray
 	}
-	return miniHitNone
+	if pt.In(l.restoreBtn) {
+		return miniHitRestoreFull
+	}
+	if pt.In(l.likeBtn) {
+		return miniHitLike
+	}
+	if pt.In(l.volBtn) {
+		return miniHitVolume
+	}
+	if pt.In(l.queueBtn) {
+		return miniHitQueue
+	}
+	if hovered {
+		if pt.In(l.prevBtn) {
+			return miniHitPrev
+		}
+		if pt.In(l.playBtn) {
+			return miniHitPlayPause
+		}
+		if pt.In(l.nextBtn) {
+			return miniHitNext
+		}
+	}
+	return miniHitDrag
 }
 
 func hitTestMiniQueueRow(ql miniQueueLayout, scrollOffset, totalItems, px, py int) int {
@@ -782,19 +769,16 @@ func (m *miniWindow) getScaledCover(targetPx int) *image.RGBA {
 	return dst
 }
 
-func (m *miniWindow) stripDisplayText() (string, bool) {
-	overlaps := (m.queueOpen && !m.queueFlippedUp) || (m.volOpen && !m.volFlippedUp)
-	if overlaps {
-		return "", false
+func miniUnhoveredTexts(st ShellState, ov OverlayState) (title, sub string) {
+	title = strings.TrimSpace(st.TrackName)
+	if title == "" {
+		return "MusicFox", "暂无播放"
 	}
-	if m.hovered {
-		return formatTrayTitle(m.shell), true
+	sub = strings.TrimSpace(ov.Line1)
+	if sub == "" || sub == title {
+		sub = strings.TrimSpace(st.Artist)
 	}
-	line := strings.TrimSpace(m.overlay.Line1)
-	if line != "" {
-		return line, true
-	}
-	return "", false
+	return title, sub
 }
 
 func (m *miniWindow) renderAll() {
@@ -824,7 +808,6 @@ func (m *miniWindow) renderMain() {
 	textCol := color.NRGBA{R: 0xF3, G: 0xF4, B: 0xF6, A: 255}
 	mutedCol := color.NRGBA{R: 0x9C, G: 0xA3, B: 0xAF, A: 255}
 	accentRed := color.NRGBA{R: 0xEC, G: 0x41, B: 0x41, A: 255}
-	accentRedHover := color.NRGBA{R: 0xF5, G: 0x55, B: 0x55, A: 255}
 
 	radius := dpF(8, m.dpi)
 	m.surf.fillRoundedRect(l.topRect, radius, bgCol)
@@ -862,17 +845,12 @@ func (m *miniWindow) renderMain() {
 		m.surf.rgba.Pix[off+3] = borderCol.A
 	}
 
-	// Center: track info when unhovered, transport controls when hovered
+	// Center: track info + live lyric (or artist) when unhovered, transport controls when hovered
 	if !m.hovered {
-		title := strings.TrimSpace(m.shell.TrackName)
-		artist := strings.TrimSpace(m.shell.Artist)
-		if title == "" {
-			title = "MusicFox"
-			artist = "暂无播放"
-		}
+		title, sub := miniUnhoveredTexts(m.shell, m.overlay)
 		m.surf.drawText(m.fonts.title, title, l.titleRect, textCol, alignLeft)
-		if artist != "" {
-			m.surf.drawText(m.fonts.small, artist, l.artistRect, mutedCol, alignLeft)
+		if sub != "" {
+			m.surf.drawText(m.fonts.small, sub, l.artistRect, mutedCol, alignLeft)
 		}
 	} else {
 		iconSz := dpPx(15, m.dpi)
@@ -886,14 +864,18 @@ func (m *miniWindow) renderMain() {
 		}
 		drawRoundBtn(l.prevBtn, miniHitPrev, iconPrev, textCol)
 
-		// Circled Play / Pause
+		// Outlined Play / Pause ring
 		pcx := float32(l.playBtn.Min.X+l.playBtn.Max.X) * 0.5
 		pcy := float32(l.playBtn.Min.Y+l.playBtn.Max.Y) * 0.5
-		circleCol := accentRed
+		playRad := float32(l.playBtn.Dx()) * 0.46
+		playFill := color.NRGBA{R: 255, G: 255, B: 255, A: 10}
+		playRing := color.NRGBA{R: 0xB8, G: 0xBE, B: 0xCA, A: 215}
 		if m.hoverHit == miniHitPlayPause {
-			circleCol = accentRedHover
+			playFill = color.NRGBA{R: 255, G: 255, B: 255, A: 28}
+			playRing = color.NRGBA{R: 0xF3, G: 0xF4, B: 0xF6, A: 255}
 		}
-		m.surf.fillCircle(pcx, pcy, float32(l.playBtn.Dx())*0.47, circleCol)
+		m.surf.fillCircle(pcx, pcy, playRad, playFill)
+		m.surf.strokeCircle(pcx, pcy, playRad, dpF(1.4, m.dpi), playRing)
 		pIconSz := dpPx(16, m.dpi)
 		pKind := iconPlay
 		if m.shell.Playing {
@@ -979,15 +961,6 @@ func (m *miniWindow) renderMain() {
 	// Top bar outer 1px border (#383B42)
 	m.surf.strokeRoundedRect(l.topRect, radius, 1, borderCol)
 
-	// Bottom narrow translucent strip (6dp left/right inset with alpha=0 margins)
-	if stripText, showStrip := m.stripDisplayText(); showStrip {
-		stripRad := dpF(6, m.dpi)
-		m.surf.fillRoundedRect(l.stripRect, stripRad, color.NRGBA{R: 0x1E, G: 0x20, B: 0x25, A: 194})
-		m.surf.strokeRoundedRect(l.stripRect, stripRad, 1, color.NRGBA{R: 0x38, G: 0x3B, B: 0x42, A: 140})
-		txtBox := image.Rect(l.stripRect.Min.X+dpPx(10, m.dpi), l.stripRect.Min.Y, l.stripRect.Max.X-dpPx(10, m.dpi), l.stripRect.Max.Y)
-		m.surf.drawText(m.fonts.small, stripText, txtBox, color.NRGBA{R: 0xE5, G: 0xE7, B: 0xEB, A: 255}, alignCenter)
-	}
-
 	m.surf.commit(m.hwnd, m.winX, m.winY)
 }
 
@@ -999,7 +972,7 @@ func (m *miniWindow) openVolCapsule(fromWheel bool) {
 	if !m.volOpen {
 		m.volOpen = true
 		m.repositionVolCapsule()
-		m.renderMain() // hide bottom strip if capsule overlaps it
+		m.renderMain()
 	}
 	m.renderVolCapsule()
 	_, _, _ = procShowWindow.Call(m.volHwnd, swShowNA)
@@ -1323,7 +1296,7 @@ func (m *miniWindow) handleMainMessage(hwnd uintptr, uMsg uint32, wParam, lParam
 			switch {
 			case m.dragging:
 				cur = m.cursorMove
-			case m.hoverHit != miniHitNone && m.hoverHit != miniHitDrag && m.hoverHit != miniHitStrip:
+			case m.hoverHit != miniHitNone && m.hoverHit != miniHitDrag:
 				cur = m.cursorHand
 			}
 			if cur != 0 {
@@ -1366,10 +1339,9 @@ func (m *miniWindow) handleMainMessage(hwnd uintptr, uMsg uint32, wParam, lParam
 		}
 
 		px, py := lParamClientXY(lParam)
-		_, stripVis := m.stripDisplayText()
 		wasHovered := m.hovered
 		m.hovered = true
-		hit := hitTestMiniTopBar(m.layout, true, stripVis, px, py)
+		hit := hitTestMiniTopBar(m.layout, true, px, py)
 		needRender := !wasHovered || hit != m.hoverHit
 		m.hoverHit = hit
 
@@ -1378,7 +1350,7 @@ func (m *miniWindow) handleMainMessage(hwnd uintptr, uMsg uint32, wParam, lParam
 			m.openVolCapsule(false)
 			needRender = false
 		} else if m.volOpen && !m.volFromWheel {
-			if hit != miniHitDrag && hit != miniHitStrip {
+			if hit != miniHitDrag {
 				_, _, _ = procKillTimer.Call(hwnd, timerMiniVolAuto)
 				m.closeVolCapsule()
 				needRender = false
@@ -1439,8 +1411,7 @@ func (m *miniWindow) handleMainMessage(hwnd uintptr, uMsg uint32, wParam, lParam
 
 	case wmLButtonDown:
 		px, py := lParamClientXY(lParam)
-		_, stripVis := m.stripDisplayText()
-		hit := hitTestMiniTopBar(m.layout, m.hovered, stripVis, px, py)
+		hit := hitTestMiniTopBar(m.layout, m.hovered, px, py)
 		if hit == miniHitDrag {
 			var pt point
 			_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
@@ -1480,8 +1451,7 @@ func (m *miniWindow) handleMainMessage(hwnd uintptr, uMsg uint32, wParam, lParam
 			return 0
 		}
 		px, py := lParamClientXY(lParam)
-		_, stripVis := m.stripDisplayText()
-		hit := hitTestMiniTopBar(m.layout, m.hovered, stripVis, px, py)
+		hit := hitTestMiniTopBar(m.layout, m.hovered, px, py)
 		m.executeTopBarClick(hit)
 		return 0
 

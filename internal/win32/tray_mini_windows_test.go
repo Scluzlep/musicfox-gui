@@ -230,6 +230,35 @@ func TestDibSurfaceVectorsAndTextPremultiplied(t *testing.T) {
 		iconCheck, iconWindowMode, iconLyricBadge, iconLock, iconUnlock,
 		iconSettingsGear, iconPowerQuit, iconPlaylistQueue, iconCloseCross, iconRestoreBox,
 	}
+	// Render each icon cleanly into an 18x18 cell and verify pixels span BOTH upper and lower halves
+	// (regression guard against ensureIconMask SubImage Stride!=w squashing icons into the top 4-5 rows).
+	var cellSurf dibSurface
+	defer cellSurf.release()
+	if !cellSurf.ensureSize(18, 18) {
+		t.Fatal("cellSurf ensureSize failed")
+	}
+	for _, ic := range allIcons {
+		cellSurf.clear()
+		cellSurf.drawIcon(&fonts, ic, image.Rect(0, 0, 18, 18), color.NRGBA{R: 255, G: 255, B: 255, A: 255})
+		hasUpper := false
+		hasLower := false
+		for y := 0; y < 18; y++ {
+			for x := 0; x < 18; x++ {
+				a := cellSurf.rgba.Pix[y*cellSurf.rgba.Stride+x*4+3]
+				if a > 32 {
+					if y >= 1 && y <= 7 {
+						hasUpper = true
+					}
+					if y >= 10 && y <= 16 {
+						hasLower = true
+					}
+				}
+			}
+		}
+		if !hasUpper || !hasLower {
+			t.Fatalf("icon %d squashed or clipped vertically: hasUpper=%v hasLower=%v", ic, hasUpper, hasLower)
+		}
+	}
 	for i, ic := range allIcons {
 		x := 8 + (i%13)*22
 		y := 70 + (i/13)*22
@@ -470,17 +499,14 @@ func TestTrayPopupWheelMuteAndHeadlessRender(t *testing.T) {
 
 func TestMiniGeometryClampingFlipsAndHitTesting(t *testing.T) {
 	l := computeMiniLayout(1.0)
-	if l.topRect.Dx() != 336 || l.topRect.Dy() != 54 {
-		t.Fatalf("mini top bar = %v, want 336x54", l.topRect)
+	if l.winW != 336 || l.winH != 54 || l.topRect.Dx() != 336 || l.topRect.Dy() != 54 {
+		t.Fatalf("mini card = %dx%d (%v), want pure single 336x54 bar", l.winW, l.winH, l.topRect)
 	}
 	if l.coverRect.Dx() != 54 || l.coverRect.Dy() != 54 {
 		t.Fatalf("mini cover = %v, want 54x54", l.coverRect)
 	}
 	if l.closeBtn.Dx() != 20 || l.restoreBtn.Dx() != 20 {
 		t.Fatalf("far-right column widths = %d/%d, want 20", l.closeBtn.Dx(), l.restoreBtn.Dx())
-	}
-	if l.stripRect.Min.X != 6 || l.winW-l.stripRect.Max.X != 6 || l.stripRect.Dy() != 26 {
-		t.Fatalf("bottom strip = %v in width %d, want 6dp inset and 26dp height", l.stripRect, l.winW)
 	}
 
 	// Default origin when MiniX/MiniY < 0 -> top-right of primary work area.
@@ -501,27 +527,21 @@ func TestMiniGeometryClampingFlipsAndHitTesting(t *testing.T) {
 		return (r.Min.X + r.Max.X) / 2, (r.Min.Y + r.Max.Y) / 2
 	}
 	px, py := center(l.playBtn)
-	if got := hitTestMiniTopBar(l, false, true, px, py); got != miniHitDrag {
+	if got := hitTestMiniTopBar(l, false, px, py); got != miniHitDrag {
 		t.Fatalf("unhovered play center hit = %v, want miniHitDrag", got)
 	}
-	if got := hitTestMiniTopBar(l, true, true, px, py); got != miniHitPlayPause {
+	if got := hitTestMiniTopBar(l, true, px, py); got != miniHitPlayPause {
 		t.Fatalf("hovered play center hit = %v, want miniHitPlayPause", got)
 	}
-	if got := hitTestMiniTopBar(l, false, true, 2, l.stripRect.Min.Y+5); got != miniHitNone {
-		t.Fatalf("left 6dp transparent strip margin hit = %v, want miniHitNone", got)
-	}
-	if got := hitTestMiniTopBar(l, false, false, (l.stripRect.Min.X+l.stripRect.Max.X)/2, l.stripRect.Min.Y+5); got != miniHitNone {
-		t.Fatalf("hidden bottom strip hit = %v, want miniHitNone", got)
-	}
-	if got := hitTestMiniTopBar(l, false, true, (l.stripRect.Min.X+l.stripRect.Max.X)/2, l.stripRect.Min.Y+5); got != miniHitStrip {
-		t.Fatalf("visible bottom strip hit = %v, want miniHitStrip", got)
+	if got := hitTestMiniTopBar(l, false, 10, 60); got != miniHitNone {
+		t.Fatalf("below bar hit = %v, want miniHitNone", got)
 	}
 	clx, cly := center(l.closeBtn)
-	if got := hitTestMiniTopBar(l, false, false, clx, cly); got != miniHitCloseToTray {
+	if got := hitTestMiniTopBar(l, false, clx, cly); got != miniHitCloseToTray {
 		t.Fatalf("close button hit = %v, want miniHitCloseToTray", got)
 	}
 	rx, ry := center(l.restoreBtn)
-	if got := hitTestMiniTopBar(l, false, false, rx, ry); got != miniHitRestoreFull {
+	if got := hitTestMiniTopBar(l, false, rx, ry); got != miniHitRestoreFull {
 		t.Fatalf("restore button hit = %v, want miniHitRestoreFull", got)
 	}
 
@@ -537,13 +557,13 @@ func TestMiniGeometryClampingFlipsAndHitTesting(t *testing.T) {
 		t.Fatalf("expected volume capsule to flip upward near bottom, got y=%d flip=%v", vyAbove, flipAbove)
 	}
 
-	// Queue drawer dimensions (2dp inset, max 9 rows x 34dp) & upward flip near bottom.
+	// Queue drawer matches 336dp full width & aligns flush horizontally with topBar, flipping upward near bottom.
 	ql := computeMiniQueueLayout(15, 1.0)
-	if ql.width != 332 || ql.visCount != 9 || ql.rowH != 34 {
+	if ql.width != 336 || ql.visCount != 9 || ql.rowH != 34 {
 		t.Fatalf("queue layout mismatch: %+v", ql)
 	}
 	qx, qyDown, qFlipDown := computeMiniQueuePlacement(topBar, ql.width, ql.height, 1.0, primary)
-	if qFlipDown || qx != 1202 || qyDown != 158 {
+	if qFlipDown || qx != 1200 || qyDown != 158 {
 		t.Fatalf("queue downward placement mismatch: x=%d y=%d flip=%v", qx, qyDown, qFlipDown)
 	}
 	_, qyUp, qFlipUp := computeMiniQueuePlacement(bottomBar, ql.width, ql.height, 1.0, primary)
@@ -561,6 +581,21 @@ func TestMiniGeometryClampingFlipsAndHitTesting(t *testing.T) {
 }
 
 func TestMiniCoverFetchMuteWheelAndHeadlessRender(t *testing.T) {
+	// Verify unhovered 2-line text selection helper.
+	if title, sub := miniUnhoveredTexts(ShellState{}, OverlayState{Line1: "歌词"}); title != "MusicFox" || sub != "暂无播放" {
+		t.Fatalf("idle miniUnhoveredTexts = (%q, %q)", title, sub)
+	}
+	stSample := ShellState{TrackName: "七里香", Artist: "周杰伦"}
+	if title, sub := miniUnhoveredTexts(stSample, OverlayState{Line1: "窗外的麻雀"}); title != "七里香" || sub != "窗外的麻雀" {
+		t.Fatalf("lyric miniUnhoveredTexts = (%q, %q)", title, sub)
+	}
+	if title, sub := miniUnhoveredTexts(stSample, OverlayState{}); title != "七里香" || sub != "周杰伦" {
+		t.Fatalf("artist fallback miniUnhoveredTexts = (%q, %q)", title, sub)
+	}
+	if title, sub := miniUnhoveredTexts(stSample, OverlayState{Line1: "七里香"}); title != "七里香" || sub != "周杰伦" {
+		t.Fatalf("duplicate title fallback miniUnhoveredTexts = (%q, %q)", title, sub)
+	}
+
 	// Serve a tiny valid PNG cover from httptest.
 	img := image.NewNRGBA(image.Rect(0, 0, 80, 60))
 	for y := 0; y < 60; y++ {
@@ -613,21 +648,6 @@ func TestMiniCoverFetchMuteWheelAndHeadlessRender(t *testing.T) {
 	}
 	mw.overlay = OverlayState{Line1: "窗外的麻雀 在电线杆上多嘴"}
 
-	// Strip shows Line1 when unhovered, TrackName - Artist when hovered, hidden when queue overlaps.
-	if txt, ok := mw.stripDisplayText(); !ok || txt != "窗外的麻雀 在电线杆上多嘴" {
-		t.Fatalf("unhovered strip text = (%q, %v)", txt, ok)
-	}
-	mw.hovered = true
-	if txt, ok := mw.stripDisplayText(); !ok || txt != "七里香 - 周杰伦" {
-		t.Fatalf("hovered strip text = (%q, %v)", txt, ok)
-	}
-	mw.queueOpen = true
-	mw.queueFlippedUp = false
-	if _, ok := mw.stripDisplayText(); ok {
-		t.Fatal("expected bottom strip to hide when downward queue drawer overlaps")
-	}
-	mw.queueOpen = false
-
 	// Async cover fetch & cache.
 	mw.requestCoverFetch(101, mw.shell.PicURL)
 	deadline := time.Now().Add(3 * time.Second)
@@ -646,7 +666,7 @@ func TestMiniCoverFetchMuteWheelAndHeadlessRender(t *testing.T) {
 		t.Fatalf("expected ?param=120y120 query on cover request, got %q", pathStr)
 	}
 
-	// Headless render of main bar, volume capsule, queue drawer (rendered twice to confirm DrawOp=Over never erases interior).
+	// Headless render of main bar (unhovered & hovered), volume capsule, and queue drawer (rendered twice to confirm DrawOp=Over).
 	mw.hovered = false
 	mw.volOpen = true
 	mw.queueOpen = true
@@ -654,30 +674,47 @@ func TestMiniCoverFetchMuteWheelAndHeadlessRender(t *testing.T) {
 	mw.winY = 960
 	mw.repositionVolCapsule()
 	mw.repositionQueueDrawer()
-	// Ensure flipped-up when near bottom so bottom strip stays non-overlapping & visible.
-	mw.volFlippedUp = true
-	mw.queueFlippedUp = true
 	mw.renderAll()
 	mw.renderAll()
-	if len(mw.surf.outBits) == 0 || len(mw.volSurf.outBits) == 0 || len(mw.queueSurf.outBits) == 0 {
-		t.Fatal("expected headless mini surfaces to contain rendered bits")
+	if len(mw.surf.outBits) != 336*54*4 || len(mw.volSurf.outBits) == 0 || len(mw.queueSurf.outBits) == 0 {
+		t.Fatalf("unexpected headless mini surface byte sizes: main=%d vol=%d queue=%d", len(mw.surf.outBits), len(mw.volSurf.outBits), len(mw.queueSurf.outBits))
 	}
-	// Assert top bar interior, bottom strip interior, and queue drawer interior stay non-zero alpha.
 	topMid := ((mw.layout.topRect.Dy()/2)*mw.layout.winW + mw.layout.winW/2) * 4
 	if a := mw.surf.outBits[topMid+3]; a < 240 {
 		t.Fatalf("expected mini top bar interior alpha >= 240, got %d", a)
 	}
-	stripMid := (((mw.layout.stripRect.Min.Y+mw.layout.stripRect.Max.Y)/2)*mw.layout.winW + mw.layout.winW/2) * 4
-	if a := mw.surf.outBits[stripMid+3]; a == 0 {
-		t.Fatal("expected mini bottom strip interior alpha > 0 when non-overlapping")
-	}
-	stripMargin := (((mw.layout.stripRect.Min.Y+mw.layout.stripRect.Max.Y)/2)*mw.layout.winW + 1) * 4
-	if a := mw.surf.outBits[stripMargin+3]; a != 0 {
-		t.Fatalf("expected 6dp bottom strip side margin alpha == 0 for passthrough, got %d", a)
-	}
 	qMid := ((mw.queueLayout.height/2)*mw.queueLayout.width + mw.queueLayout.width/2) * 4
 	if a := mw.queueSurf.outBits[qMid+3]; a < 200 {
 		t.Fatalf("expected mini queue drawer interior alpha >= 200, got %d", a)
+	}
+
+	// Hovered state renders outlined play ring (no solid bright-red fill inside playBtn, bright ring pixels along perimeter).
+	mw.hovered = true
+	mw.renderMain()
+	mw.renderMain()
+	pcx := float64(mw.layout.playBtn.Min.X+mw.layout.playBtn.Max.X) * 0.5
+	pcy := float64(mw.layout.playBtn.Min.Y+mw.layout.playBtn.Max.Y) * 0.5
+	ringRad := float64(mw.layout.playBtn.Dx()) * 0.46
+	hasRedFill := false
+	hasBrightRing := false
+	for y := mw.layout.playBtn.Min.Y; y < mw.layout.playBtn.Max.Y; y++ {
+		for x := mw.layout.playBtn.Min.X; x < mw.layout.playBtn.Max.X; x++ {
+			idx := (y*mw.layout.winW + x) * 4
+			b, g, r := mw.surf.outBits[idx], mw.surf.outBits[idx+1], mw.surf.outBits[idx+2]
+			if r > 180 && g < 90 && b < 90 {
+				hasRedFill = true
+			}
+			dist := math.Hypot(float64(x)+0.5-pcx, float64(y)+0.5-pcy)
+			if math.Abs(dist-ringRad) <= 1.2 && r > 130 && g > 130 && b > 130 {
+				hasBrightRing = true
+			}
+		}
+	}
+	if hasRedFill {
+		t.Fatal("expected outlined play button without solid red fill inside playBtn")
+	}
+	if !hasBrightRing {
+		t.Fatal("expected visible light border ring around hovered play button")
 	}
 
 	// Mute toggle & wheel volume logic.
