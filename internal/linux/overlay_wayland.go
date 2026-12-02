@@ -70,7 +70,7 @@ typedef struct {
 	int configured;
 	int w;
 	int h;
-	mf_wl_slot slots[2];
+	mf_wl_slot slots[4];
 } mf_wl_win;
 
 #define MF_WL_EV_CAP 128
@@ -93,6 +93,8 @@ typedef struct mf_wl_app {
 	int pointer_kind;
 	int pointer_x;
 	int pointer_y;
+	int drag_kind;
+	int suppress_motion;
 
 	mf_wl_event events[MF_WL_EV_CAP];
 	int ev_head;
@@ -242,7 +244,7 @@ static const struct zwlr_layer_surface_v1_listener mf_wl_layer_listener = {
 
 static void mf_wl_win_hide(mf_wl_win *w) {
 	if (!w) return;
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 4; i++) {
 		mf_wl_slot_free(&w->slots[i]);
 	}
 	if (w->layer_surface) {
@@ -272,10 +274,11 @@ static void mf_wl_set_input_region(mf_wl_app *app, struct wl_surface *surf, int 
 	}
 }
 
-static int mf_wl_win_ensure(mf_wl_app *app, int kind, const char *ns, int x, int y, int w, int h, int click_through) {
+static int mf_wl_win_ensure(mf_wl_app *app, int kind, const char *ns, int x, int y, int w, int h, int scale, int click_through) {
 	if (!app || !app->compositor || !app->layer_shell || kind < 0 || kind >= MF_WL_SURF_COUNT || w <= 0 || h <= 0) {
 		return 0;
 	}
+	if (scale < 1) scale = 1;
 	mf_wl_win *win = &app->wins[kind];
 	if (!win->surface) {
 		win->surface = wl_compositor_create_surface(app->compositor);
@@ -291,6 +294,9 @@ static int mf_wl_win_ensure(mf_wl_app *app, int kind, const char *ns, int x, int
 		win->configured = 0;
 		win->w = w;
 		win->h = h;
+		if (scale > 1) {
+			wl_surface_set_buffer_scale(win->surface, scale);
+		}
 		mf_zwlr_layer_surface_v1_add_listener(win->layer_surface, &mf_wl_layer_listener, win);
 		mf_zwlr_layer_surface_v1_set_anchor(win->layer_surface,
 			MF_ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | MF_ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT);
@@ -303,6 +309,9 @@ static int mf_wl_win_ensure(mf_wl_app *app, int kind, const char *ns, int x, int
 		wl_surface_commit(win->surface);
 		wl_display_roundtrip(app->display);
 		return 1;
+	}
+	if (scale > 1) {
+		wl_surface_set_buffer_scale(win->surface, scale);
 	}
 	if (win->w != w || win->h != h) {
 		win->w = w;
@@ -321,7 +330,9 @@ static void mf_wl_win_move(mf_wl_app *app, int kind, int x, int y) {
 	if (!win->surface || !win->layer_surface) return;
 	mf_zwlr_layer_surface_v1_set_margin(win->layer_surface, y, 0, 0, x);
 	wl_surface_commit(win->surface);
-	wl_display_flush(app->display);
+	app->suppress_motion = 1;
+	wl_display_roundtrip(app->display);
+	app->suppress_motion = 0;
 }
 
 static void mf_wl_win_set_click_through(mf_wl_app *app, int kind, int click_through) {
@@ -337,19 +348,22 @@ static void *mf_wl_win_begin_buffer(mf_wl_app *app, int kind, int w, int h, int 
 	if (!app || kind < 0 || kind >= MF_WL_SURF_COUNT) return NULL;
 	mf_wl_win *win = &app->wins[kind];
 	int idx = -1;
-	if (!win->slots[0].busy) {
-		idx = 0;
-	} else if (!win->slots[1].busy) {
-		idx = 1;
-	} else {
-		// Roundtrip once to let compositor release a stale frame buffer if queued tightly.
+	for (int i = 0; i < 4; i++) {
+		if (!win->slots[i].busy) {
+			idx = i;
+			break;
+		}
+	}
+	if (idx < 0) {
 		wl_display_roundtrip(app->display);
-		if (!win->slots[0].busy) {
-			idx = 0;
-		} else if (!win->slots[1].busy) {
-			idx = 1;
-		} else {
-			idx = 0;
+		for (int i = 0; i < 4; i++) {
+			if (!win->slots[i].busy) {
+				idx = i;
+				break;
+			}
+		}
+		if (idx < 0) {
+			return NULL;
 		}
 	}
 	if (!mf_wl_slot_ensure(app, &win->slots[idx], w, h)) {
@@ -360,7 +374,7 @@ static void *mf_wl_win_begin_buffer(mf_wl_app *app, int kind, int w, int h, int 
 }
 
 static void mf_wl_win_commit_buffer(mf_wl_app *app, int kind, int slot_idx, int w, int h) {
-	if (!app || kind < 0 || kind >= MF_WL_SURF_COUNT || slot_idx < 0 || slot_idx > 1) return;
+	if (!app || kind < 0 || kind >= MF_WL_SURF_COUNT || slot_idx < 0 || slot_idx >= 4) return;
 	mf_wl_win *win = &app->wins[kind];
 	mf_wl_slot *s = &win->slots[slot_idx];
 	if (!win->surface || !s->buf) return;
@@ -401,6 +415,7 @@ static void mf_wl_ptr_motion(void *data, struct wl_pointer *ptr, uint32_t time, 
 	(void)ptr;
 	(void)time;
 	mf_wl_app *app = (mf_wl_app *)data;
+	if (app->suppress_motion) return;
 	app->pointer_x = wl_fixed_to_int(sx);
 	app->pointer_y = wl_fixed_to_int(sy);
 	if (app->pointer_kind >= 0) {
@@ -413,7 +428,6 @@ static void mf_wl_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial
 	(void)serial;
 	(void)time;
 	mf_wl_app *app = (mf_wl_app *)data;
-	if (app->pointer_kind < 0) return;
 	int btn = 0;
 	if (button == BTN_LEFT) {
 		btn = 1;
@@ -421,15 +435,23 @@ static void mf_wl_ptr_button(void *data, struct wl_pointer *ptr, uint32_t serial
 		btn = 3;
 	}
 	if (btn == 0) return;
-	int typ = (state == WL_POINTER_BUTTON_STATE_PRESSED) ? MF_WL_EV_BTN_PRESS : MF_WL_EV_BTN_RELEASE;
-	mf_wl_push_ev(app, typ, app->pointer_kind, app->pointer_x, app->pointer_y, btn, 0);
+	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		if (app->pointer_kind < 0) return;
+		app->drag_kind = app->pointer_kind;
+		mf_wl_push_ev(app, MF_WL_EV_BTN_PRESS, app->pointer_kind, app->pointer_x, app->pointer_y, btn, 0);
+	} else {
+		int target = (app->pointer_kind >= 0) ? app->pointer_kind : app->drag_kind;
+		app->drag_kind = -1;
+		if (target < 0) return;
+		mf_wl_push_ev(app, MF_WL_EV_BTN_RELEASE, target, app->pointer_x, app->pointer_y, btn, 0);
+	}
 }
 
 static void mf_wl_ptr_axis(void *data, struct wl_pointer *ptr, uint32_t time, uint32_t axis, wl_fixed_t value) {
 	(void)ptr;
 	(void)time;
 	mf_wl_app *app = (mf_wl_app *)data;
-	if (app->pointer_kind < 0 || axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+	if (app->pointer_kind < 0 || axis != WL_POINTER_AXIS_VERTICAL_SCROLL || value == 0) return;
 	int dv = wl_fixed_to_int(value);
 	if (dv == 0) {
 		dv = (value < 0) ? -1 : 1;
@@ -543,11 +565,13 @@ static mf_wl_app *mf_wl_open(int *err_code) {
 	}
 	app->out_scale = 1;
 	app->pointer_kind = -1;
+	app->drag_kind = -1;
 	for (int i = 0; i < MF_WL_SURF_COUNT; i++) {
 		app->wins[i].app = app;
 		app->wins[i].kind = i;
-		app->wins[i].slots[0].fd = -1;
-		app->wins[i].slots[1].fd = -1;
+		for (int s = 0; s < 4; s++) {
+			app->wins[i].slots[s].fd = -1;
+		}
 	}
 	app->display = wl_display_connect(NULL);
 	if (!app->display) {
@@ -622,6 +646,14 @@ static int mf_wl_poll_dispatch(mf_wl_app *app, int wake_fd, int timeout_ms) {
 	fds[1].events = POLLIN;
 	fds[1].revents = 0;
 	int rc = poll(fds, 2, timeout_ms);
+	if (rc < 0) {
+		wl_display_cancel_read(app->display);
+		return (errno == EINTR) ? 0 : -1;
+	}
+	if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) || (fds[1].revents & (POLLERR | POLLNVAL))) {
+		wl_display_cancel_read(app->display);
+		return -1;
+	}
 	if (rc > 0 && (fds[0].revents & POLLIN)) {
 		if (wl_display_read_events(app->display) < 0) return -1;
 	} else {
@@ -858,7 +890,7 @@ func (w *waylandOverlay) runLoop(ready chan<- error) {
 	if w.scrH <= 0 {
 		w.scrH = 1080
 	}
-	w.dpi = 1.0
+	w.dpi = float32(scale)
 	ready <- nil
 
 	defer func() {
@@ -914,17 +946,27 @@ func (w *waylandOverlay) runLoop(ready chan<- error) {
 	}
 }
 
+func (w *waylandOverlay) toLogicalPx(px int) int {
+	s := max(1, int(w.dpi))
+	return (px + s - 1) / s
+}
+
 func (w *waylandOverlay) ensureWindow(b *wlSurfaceWrap, wx, wy, width, height int, clickThrough bool) bool {
 	if width <= 0 || height <= 0 {
 		return false
 	}
-	ok := C.mf_wl_win_ensure(w.app, b.kind, b.ns, C.int(wx), C.int(wy), C.int(width), C.int(height), boolToCInt(clickThrough))
+	scale := max(1, int(w.dpi))
+	logW := (width + scale - 1) / scale
+	logH := (height + scale - 1) / scale
+	bufW := logW * scale
+	bufH := logH * scale
+	ok := C.mf_wl_win_ensure(w.app, b.kind, b.ns, C.int(wx), C.int(wy), C.int(logW), C.int(logH), C.int(scale), boolToCInt(clickThrough))
 	if ok == 0 {
 		return false
 	}
-	b.w, b.h = width, height
+	b.w, b.h = bufW, bufH
 	b.mapped = true
-	b.surf.EnsureSize(width, height)
+	b.surf.EnsureSize(bufW, bufH)
 	return true
 }
 
@@ -988,13 +1030,15 @@ func (w *waylandOverlay) renderLyric(cfg config.Config, ov OverlayState, styleDi
 	if styleDirty || w.lyricLay.MainSlot == nil {
 		w.lyricLay.Close()
 		w.lyricStyle = buildLyricStyleFromConfig(cfg, w.dpi)
-		w.lyricLay = overlaydraw.ComputeLyricLayout(w.lyricStyle, w.scrW)
+		w.lyricLay = overlaydraw.ComputeLyricLayout(w.lyricStyle, w.scrW*max(1, int(w.dpi)))
 		lx := cfg.Lyric.X
+		logW := w.toLogicalPx(w.lyricLay.Width)
+		logH := w.toLogicalPx(w.lyricLay.Height)
 		if lx == -1 {
-			lx = (w.scrW - w.lyricLay.Width) / 2
+			lx = (w.scrW - logW) / 2
 		}
 		ly := cfg.Lyric.Y
-		lx, ly = overlaydraw.ClampRectToBounds(lx, ly, w.lyricLay.Width, w.lyricLay.Height, 0, -4, w.scrW, w.scrH)
+		lx, ly = overlaydraw.ClampRectToBounds(lx, ly, logW, logH, 0, -4, w.scrW, w.scrH)
 		w.lyricX, w.lyricY = lx, ly
 	}
 
@@ -1004,8 +1048,8 @@ func (w *waylandOverlay) renderLyric(cfg config.Config, ov OverlayState, styleDi
 			w.lyricLock = cfg.Lyric.Locked
 			C.mf_wl_win_set_click_through(w.app, C.MF_WL_SURF_LYRIC, boolToCInt(cfg.Lyric.Locked))
 		}
-		sig := fmt.Sprintf("%s|%s|%d|%v|%v|%dx%d", line1, line2, int(ov.SweepRatio*50), ov.Locked, ov.DoubleLine, w.lyricLay.Width, w.lyricLay.Height)
-		if sig != w.lastLyricSig || !wasMapped {
+		sig := fmt.Sprintf("%s|%s|%d|%v|%v|%dx%d", line1, line2, int(ov.SweepRatio*50), cfg.Lyric.Locked, ov.DoubleLine, w.lyricLay.Width, w.lyricLay.Height)
+		if styleDirty || sig != w.lastLyricSig || !wasMapped {
 			w.lastLyricSig = sig
 			if w.lyricMask == nil || w.lyricMask.Bounds().Dx() != w.lyricLay.Width || w.lyricMask.Bounds().Dy() != w.lyricLay.Height {
 				w.lyricMask = image.NewAlpha(image.Rect(0, 0, w.lyricLay.Width, w.lyricLay.Height))
@@ -1033,11 +1077,15 @@ func (w *waylandOverlay) updateMiniState(cfg config.Config, st ShellState, ov Ov
 		return
 	}
 	w.miniLay = overlaydraw.ComputeMiniLayout(w.dpi)
-	if cfg.MiniX < 0 || cfg.MiniY < 0 {
-		margin := overlaydraw.DpPx(20, w.dpi)
-		w.miniX, w.miniY = overlaydraw.ClampRectToBounds(w.scrW-w.miniLay.WinW-margin, margin, w.miniLay.WinW, w.miniLay.WinH, 0, 0, w.scrW, w.scrH)
-	} else {
-		w.miniX, w.miniY = overlaydraw.ClampRectToBounds(cfg.MiniX, cfg.MiniY, w.miniLay.WinW, w.miniLay.WinH, 0, 0, w.scrW, w.scrH)
+	miniLogW := w.toLogicalPx(w.miniLay.WinW)
+	miniLogH := w.toLogicalPx(w.miniLay.WinH)
+	if !w.miniDragging {
+		if cfg.MiniX < 0 || cfg.MiniY < 0 {
+			margin := w.toLogicalPx(overlaydraw.DpPx(20, w.dpi))
+			w.miniX, w.miniY = overlaydraw.ClampRectToBounds(w.scrW-miniLogW-margin, margin, miniLogW, miniLogH, 0, 0, w.scrW, w.scrH)
+		} else {
+			w.miniX, w.miniY = overlaydraw.ClampRectToBounds(cfg.MiniX, cfg.MiniY, miniLogW, miniLogH, 0, 0, w.scrW, w.scrH)
+		}
 	}
 	w.renderMini()
 	if w.volOpen {
@@ -1088,13 +1136,16 @@ func (w *waylandOverlay) renderMiniVol() {
 	w.mu.Unlock()
 	w.volW = overlaydraw.DpPx(overlaydraw.MiniVolCapWDP, w.dpi)
 	w.volH = overlaydraw.DpPx(overlaydraw.MiniVolCapHDP, w.dpi)
-	gap := overlaydraw.DpPx(6, w.dpi)
-	cx := w.miniX + (w.miniLay.VolBtn.Min.X+w.miniLay.VolBtn.Max.X)/2
-	vy := w.miniY + w.miniLay.WinH + gap
-	if vy+w.volH > w.scrH && w.miniY-gap-w.volH >= 0 {
-		vy = w.miniY - gap - w.volH
+	gap := w.toLogicalPx(overlaydraw.DpPx(6, w.dpi))
+	volLogW := w.toLogicalPx(w.volW)
+	volLogH := w.toLogicalPx(w.volH)
+	miniLogH := w.toLogicalPx(w.miniLay.WinH)
+	cx := w.miniX + w.toLogicalPx((w.miniLay.VolBtn.Min.X+w.miniLay.VolBtn.Max.X)/2)
+	vy := w.miniY + miniLogH + gap
+	if vy+volLogH > w.scrH && w.miniY-gap-volLogH >= 0 {
+		vy = w.miniY - gap - volLogH
 	}
-	w.volX, w.volY = overlaydraw.ClampRectToBounds(cx-w.volW/2, vy, w.volW, w.volH, 0, 0, w.scrW, w.scrH)
+	w.volX, w.volY = overlaydraw.ClampRectToBounds(cx-volLogW/2, vy, volLogW, volLogH, 0, 0, w.scrW, w.scrH)
 	if w.ensureWindow(&w.volWin, w.volX, w.volY, w.volW, w.volH, false) {
 		w.volTrack = overlaydraw.RenderMiniVolume(&w.volWin.surf, &w.miniFonts, w.dpi, st.Volume)
 		w.commitSurface(&w.volWin)
@@ -1107,12 +1158,15 @@ func (w *waylandOverlay) renderMiniQueue() {
 	w.mu.Unlock()
 	ql := overlaydraw.ComputeMiniQueueLayout(len(st.Queue), w.dpi)
 	w.queueLay = ql
-	gap := overlaydraw.DpPx(4, w.dpi)
-	qy := w.miniY + w.miniLay.WinH + gap
-	if qy+ql.Height > w.scrH && w.miniY-gap-ql.Height >= 0 {
-		qy = w.miniY - gap - ql.Height
+	gap := w.toLogicalPx(overlaydraw.DpPx(4, w.dpi))
+	qLogW := w.toLogicalPx(ql.Width)
+	qLogH := w.toLogicalPx(ql.Height)
+	miniLogH := w.toLogicalPx(w.miniLay.WinH)
+	qy := w.miniY + miniLogH + gap
+	if qy+qLogH > w.scrH && w.miniY-gap-qLogH >= 0 {
+		qy = w.miniY - gap - qLogH
 	}
-	w.queueX, w.queueY = overlaydraw.ClampRectToBounds(w.miniX, qy, ql.Width, ql.Height, 0, 0, w.scrW, w.scrH)
+	w.queueX, w.queueY = overlaydraw.ClampRectToBounds(w.miniX, qy, qLogW, qLogH, 0, 0, w.scrW, w.scrH)
 	w.queueScroll = overlaydraw.EnsureQueueIndexVisible(w.queueScroll, st.QueueIndex, len(st.Queue))
 	items := make([]overlaydraw.MiniTrackItem, len(st.Queue))
 	for i, it := range st.Queue {
@@ -1166,6 +1220,8 @@ func (w *waylandOverlay) handleLyricEvent(ev *C.mf_wl_event) {
 			w.lyricDragMoved = false
 			w.lyricDragDownX = int(ev.x)
 			w.lyricDragDownY = int(ev.y)
+		} else if ev.button == 3 && w.cb.OnToggleLock != nil {
+			go w.cb.OnToggleLock()
 		}
 	case C.MF_WL_EV_MOTION:
 		if !w.lyricDragging {
@@ -1176,7 +1232,7 @@ func (w *waylandOverlay) handleLyricEvent(ev *C.mf_wl_event) {
 		if math.Abs(float64(dx)) > 4 || math.Abs(float64(dy)) > 4 {
 			w.lyricDragMoved = true
 		}
-		nx, ny := overlaydraw.ClampRectToBounds(w.lyricX+dx, w.lyricY+dy, w.lyricLay.Width, w.lyricLay.Height, 0, -4, w.scrW, w.scrH)
+		nx, ny := overlaydraw.ClampRectToBounds(w.lyricX+dx, w.lyricY+dy, w.toLogicalPx(w.lyricLay.Width), w.toLogicalPx(w.lyricLay.Height), 0, -4, w.scrW, w.scrH)
 		w.lyricX, w.lyricY = nx, ny
 		C.mf_wl_win_move(w.app, C.MF_WL_SURF_LYRIC, C.int(nx), C.int(ny))
 	case C.MF_WL_EV_BTN_RELEASE:
@@ -1247,10 +1303,11 @@ func (w *waylandOverlay) handleMiniEvent(ev *C.mf_wl_event) {
 			w.renderMini()
 		}
 	case C.MF_WL_EV_MOTION:
+		scale := max(1, int(w.dpi))
 		if w.miniDragging {
 			dx := int(ev.x) - w.miniDragDownX
 			dy := int(ev.y) - w.miniDragDownY
-			nx, ny := overlaydraw.ClampRectToBounds(w.miniX+dx, w.miniY+dy, w.miniLay.WinW, w.miniLay.WinH, 0, 0, w.scrW, w.scrH)
+			nx, ny := overlaydraw.ClampRectToBounds(w.miniX+dx, w.miniY+dy, w.toLogicalPx(w.miniLay.WinW), w.toLogicalPx(w.miniLay.WinH), 0, 0, w.scrW, w.scrH)
 			w.miniX, w.miniY = nx, ny
 			C.mf_wl_win_move(w.app, C.MF_WL_SURF_MINI, C.int(nx), C.int(ny))
 			if w.volOpen {
@@ -1261,7 +1318,7 @@ func (w *waylandOverlay) handleMiniEvent(ev *C.mf_wl_event) {
 			}
 			return
 		}
-		hit := overlaydraw.HitTestMiniTopBar(w.miniLay, w.miniHovered, int(ev.x), int(ev.y))
+		hit := overlaydraw.HitTestMiniTopBar(w.miniLay, w.miniHovered, int(ev.x)*scale, int(ev.y)*scale)
 		if hit != w.miniHoverHit {
 			w.miniHoverHit = hit
 			w.renderMini()
@@ -1292,7 +1349,8 @@ func (w *waylandOverlay) handleMiniEvent(ev *C.mf_wl_event) {
 		if ev.button != 1 {
 			return
 		}
-		hit := overlaydraw.HitTestMiniTopBar(w.miniLay, w.miniHovered, int(ev.x), int(ev.y))
+		scale := max(1, int(w.dpi))
+		hit := overlaydraw.HitTestMiniTopBar(w.miniLay, w.miniHovered, int(ev.x)*scale, int(ev.y)*scale)
 		switch hit {
 		case overlaydraw.MiniHitDrag:
 			w.miniDragging = true
@@ -1366,11 +1424,11 @@ func (w *waylandOverlay) handleVolEvent(ev *C.mf_wl_event) {
 		if ev.button == 1 {
 			w.volDragging = true
 			w.volFromWheel = false
-			w.setVolAtLocalX(int(ev.x))
+			w.setVolAtLocalX(int(ev.x) * max(1, int(w.dpi)))
 		}
 	case C.MF_WL_EV_MOTION:
 		if w.volDragging {
-			w.setVolAtLocalX(int(ev.x))
+			w.setVolAtLocalX(int(ev.x) * max(1, int(w.dpi)))
 		}
 	case C.MF_WL_EV_BTN_RELEASE:
 		w.volDragging = false
@@ -1409,7 +1467,8 @@ func (w *waylandOverlay) handleQueueEvent(ev *C.mf_wl_event) {
 			w.renderMiniQueue()
 		}
 	case C.MF_WL_EV_MOTION:
-		row := overlaydraw.HitTestMiniQueueRow(w.queueLay, w.queueScroll, n, int(ev.x), int(ev.y))
+		scale := max(1, int(w.dpi))
+		row := overlaydraw.HitTestMiniQueueRow(w.queueLay, w.queueScroll, n, int(ev.x)*scale, int(ev.y)*scale)
 		if row != w.queueHoverRow {
 			w.queueHoverRow = row
 			w.renderMiniQueue()
@@ -1423,7 +1482,8 @@ func (w *waylandOverlay) handleQueueEvent(ev *C.mf_wl_event) {
 		w.renderMiniQueue()
 	case C.MF_WL_EV_BTN_PRESS:
 		if ev.button == 1 {
-			row := overlaydraw.HitTestMiniQueueRow(w.queueLay, w.queueScroll, n, int(ev.x), int(ev.y))
+			scale := max(1, int(w.dpi))
+			row := overlaydraw.HitTestMiniQueueRow(w.queueLay, w.queueScroll, n, int(ev.x)*scale, int(ev.y)*scale)
 			if row >= 0 && w.cb.OnPlayQueueIndex != nil {
 				go w.cb.OnPlayQueueIndex(row)
 			}

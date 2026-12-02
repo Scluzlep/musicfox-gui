@@ -8,9 +8,7 @@ import (
 	"strings"
 
 	"gioui.org/font"
-	"gioui.org/io/event"
 	"gioui.org/io/key"
-	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -28,6 +26,7 @@ type upcomingQueueInfo struct {
 	displayList     []protocol.Track
 	upcoming        []protocol.Track
 	upcomingIndices []int
+	curPos          int
 	curID           int64
 }
 
@@ -83,6 +82,7 @@ func computeUpcomingQueue(snap protocol.PlayerSnapshot, showOrig bool) upcomingQ
 		displayList:     displayList,
 		upcoming:        upcoming,
 		upcomingIndices: upcomingIndices,
+		curPos:          curPos,
 		curID:           curID,
 	}
 }
@@ -169,7 +169,7 @@ func (a *App) layoutMobileTopBar(gtx layout.Context, v frameView) layout.Dimensi
 	gtx.Constraints.Max.Y = h
 	paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect{Max: gtx.Constraints.Max}.Op())
 
-	showBack := a.canGoBack() || v.route == routePlaylist || v.route == routeAlbum ||
+	showBack := v.route == routePlaylist || v.route == routeAlbum ||
 		v.route == routeArtist || v.route == routeSearch || v.route == routeDaily
 
 	return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -528,15 +528,7 @@ func (a *App) layoutMobileBottomSheet(
 					NE:   radius,
 				}.Push(gtx.Ops)
 				paint.FillShape(gtx.Ops, pal.Bg, clip.Rect{Max: sheetSz}.Op())
-				for {
-					if _, ok := gtx.Event(pointer.Filter{
-						Target: blockTag,
-						Kinds:  pointer.Press | pointer.Release,
-					}); !ok {
-						break
-					}
-				}
-				event.Op(gtx.Ops, blockTag)
+				a.blockPointerArea(gtx, sheetSz, blockTag)
 				call.Add(gtx.Ops)
 				rr.Pop()
 				paint.FillShape(gtx.Ops, pal.Border, clip.Rect{Max: image.Pt(sheetSz.X, 1)}.Op())

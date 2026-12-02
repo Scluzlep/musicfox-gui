@@ -16,6 +16,9 @@ permissions:
 jobs:
   update-and-release:
     runs-on: windows-latest
+    outputs:
+      updated: ${{ steps.check_deps.outputs.updated }}
+      tag: ${{ steps.release_prep.outputs.tag }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -117,7 +120,7 @@ jobs:
             Pop-Location
           }
 
-          go test -tags noopengl -v -count=1 ./cmd/... ./internal/...
+          go test -tags noopengl -v -count=1 ./assets ./cmd/... ./internal/...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           $checkOut = Join-Path $env:RUNNER_TEMP "check-bin.exe"
@@ -212,7 +215,8 @@ jobs:
             $bullets = "- 自动同步上游 ``go-musicfox`` 依赖并完成全量测试验证。"
           }
           $newSection = "## $newTag 核心亮点`n`n$bullets`n`n"
-          $readme = ([regex]'(?m)^## v[0-9]+\.[0-9]+\.[0-9]+ 核心亮点').Replace($readme, "${newSection}`$0", 1)
+          $escapedSection = $newSection.Replace('$', '$$')
+          $readme = ([regex]'(?m)^## v[0-9]+\.[0-9]+\.[0-9]+ 核心亮点').Replace($readme, "${escapedSection}`$0", 1)
           [System.IO.File]::WriteAllText($readmePath, $readme, $utf8NoBom)
 
           go run ./scripts/gen_rsrc.go -version $newVer
@@ -225,33 +229,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git tag $newTag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git push origin HEAD:main $newTag
+          git push origin "HEAD:${{ github.ref_name }}" $newTag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-          ./scripts/build_release.ps1 -Version $newTag
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Get-ChildItem dist | Select-Object Name, Length
 
           Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$newTag"
           Add-Content -Path $env:GITHUB_OUTPUT -Value "ver=$newVer"
 
-      - name: Upload build artifacts
-        if: steps.release_prep.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: MusicFox-windows-amd64
-          path: |
-            dist/MusicFox-*-Setup.exe
-            dist/MusicFox-*-Portable.zip
-          if-no-files-found: error
-
-      - name: Publish GitHub Release
-        if: steps.release_prep.outcome == 'success'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ steps.release_prep.outputs.tag }}
-          name: ${{ steps.release_prep.outputs.tag }}
-          files: |
-            dist/MusicFox-${{ steps.release_prep.outputs.tag }}-windows-amd64-Setup.exe
-            dist/MusicFox-${{ steps.release_prep.outputs.tag }}-windows-amd64-Portable.zip
-          generate_release_notes: true
+  cross-platform-release:
+    if: needs.update-and-release.outputs.updated == 'true' && needs.update-and-release.outputs.tag != ''
+    needs: [update-and-release]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/build.yml
+    with:
+      version_tag: ${{ needs.update-and-release.outputs.tag }}
+    secrets: inherit

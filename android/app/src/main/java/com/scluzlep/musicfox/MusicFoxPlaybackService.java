@@ -61,6 +61,13 @@ public final class MusicFoxPlaybackService extends Service {
     private AudioFocusRequest focusRequest;
     private boolean hasAudioFocus = false;
     private boolean pausedByFocusLoss = false;
+    private boolean focusLost = false;
+    private boolean lastWasPlaying = false;
+    private boolean lastNotifInit = false;
+    private String lastNotifTitle = "";
+    private String lastNotifArtist = "";
+    private boolean lastNotifPlaying = false;
+    private Bitmap lastNotifArtBmp = null;
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
@@ -129,6 +136,7 @@ public final class MusicFoxPlaybackService extends Service {
         mediaSession.setCallback(new MediaSessionCompat.Callback() {
             @Override
             public void onPlay() {
+                focusLost = false;
                 requestAudioFocus();
                 MusicFoxBridge.nativeOnPlay();
             }
@@ -234,6 +242,18 @@ public final class MusicFoxPlaybackService extends Service {
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        boolean playing;
+        synchronized (STATE_LOCK) {
+            playing = sPlaying;
+        }
+        if (!playing) {
+            stopSelf();
+        }
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public IBinder onBind(Intent intent) {
         return null;
     }
@@ -259,16 +279,41 @@ public final class MusicFoxPlaybackService extends Service {
         }
 
         if (playing) {
-            requestAudioFocus();
+            if (!lastWasPlaying) {
+                focusLost = false;
+            }
+            if (!focusLost) {
+                requestAudioFocus();
+            }
             acquireLocks();
+            if (!lastWasPlaying) {
+                Notification fgNotif = buildNotificationLocked();
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, fgNotif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                } else {
+                    startForeground(NOTIFICATION_ID, fgNotif);
+                }
+            }
         } else {
             releaseLocks();
+            if (lastWasPlaying) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    stopForeground(STOP_FOREGROUND_DETACH);
+                } else {
+                    stopForeground(false);
+                }
+            }
         }
+        lastWasPlaying = playing;
 
-        if (picUrl != null && !picUrl.isEmpty() && !picUrl.equals(loadedArtUrl)) {
-            final String targetUrl = normalizeCoverUrl(picUrl);
-            loadedArtUrl = picUrl;
-            artExec.execute(() -> fetchArtwork(targetUrl, picUrl));
+        String cleanPicUrl = picUrl != null ? picUrl : "";
+        if (!cleanPicUrl.equals(loadedArtUrl)) {
+            loadedArtUrl = cleanPicUrl;
+            loadedArtBmp = null;
+            if (!cleanPicUrl.isEmpty()) {
+                final String targetUrl = normalizeCoverUrl(cleanPicUrl);
+                artExec.execute(() -> fetchArtwork(targetUrl, cleanPicUrl));
+            }
         }
 
         if (mediaSession != null) {
@@ -299,7 +344,20 @@ public final class MusicFoxPlaybackService extends Service {
             );
         }
 
-        if (notifMgr != null) {
+        String effTitle = title.isEmpty() ? "MusicFox" : title;
+        String effArtist = artist.isEmpty() ? "网易云音乐" : artist;
+        Bitmap curBmp = loadedArtBmp;
+        boolean notifChanged = !lastNotifInit
+            || !effTitle.equals(lastNotifTitle)
+            || !effArtist.equals(lastNotifArtist)
+            || playing != lastNotifPlaying
+            || curBmp != lastNotifArtBmp;
+        if (notifMgr != null && notifChanged) {
+            lastNotifInit = true;
+            lastNotifTitle = effTitle;
+            lastNotifArtist = effArtist;
+            lastNotifPlaying = playing;
+            lastNotifArtBmp = curBmp;
             notifMgr.notify(NOTIFICATION_ID, buildNotificationLocked());
         }
     }
@@ -356,6 +414,14 @@ public final class MusicFoxPlaybackService extends Service {
     private PendingIntent serviceActionPi(String action, int reqCode) {
         Intent it = new Intent(this, MusicFoxPlaybackService.class);
         it.setAction(action);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            return PendingIntent.getForegroundService(
+                this,
+                reqCode,
+                it,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+        }
         return PendingIntent.getService(
             this,
             reqCode,
@@ -371,12 +437,35 @@ public final class MusicFoxPlaybackService extends Service {
             conn = (HttpURLConnection) u.openConnection();
             conn.setConnectTimeout(4000);
             conn.setReadTimeout(5000);
-            try (InputStream is = conn.getInputStream()) {
-                Bitmap bmp = BitmapFactory.decodeStream(is);
-                if (bmp != null && rawKey.equals(loadedArtUrl)) {
-                    loadedArtBmp = bmp;
-                    scheduleApplySnapshot();
+            byte[] rawBytes;
+            try (InputStream is = conn.getInputStream();
+                 java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream()) {
+                byte[] buf = new byte[8192];
+                int total = 0;
+                int n;
+                while ((n = is.read(buf)) != -1) {
+                    total += n;
+                    if (total > 8 * 1024 * 1024) {
+                        return;
+                    }
+                    bos.write(buf, 0, n);
                 }
+                rawBytes = bos.toByteArray();
+            }
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, bounds);
+            int sample = 1;
+            int maxDim = Math.max(bounds.outWidth, bounds.outHeight);
+            while (maxDim / sample > 512) {
+                sample *= 2;
+            }
+            BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+            decodeOpts.inSampleSize = Math.max(1, sample);
+            Bitmap bmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.length, decodeOpts);
+            if (bmp != null && rawKey.equals(loadedArtUrl)) {
+                loadedArtBmp = bmp;
+                scheduleApplySnapshot();
             }
         } catch (Throwable ignored) {
         } finally {
@@ -429,17 +518,25 @@ public final class MusicFoxPlaybackService extends Service {
     private void onAudioFocusChanged(int change) {
         switch (change) {
             case AudioManager.AUDIOFOCUS_LOSS:
-                hasAudioFocus = false;
+                focusLost = true;
                 pausedByFocusLoss = false;
+                abandonAudioFocus();
                 MusicFoxBridge.nativeOnPause();
                 break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-                pausedByFocusLoss = sPlaying;
-                if (sPlaying) {
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT: {
+                focusLost = true;
+                boolean wasPlaying;
+                synchronized (STATE_LOCK) {
+                    wasPlaying = sPlaying;
+                }
+                pausedByFocusLoss = wasPlaying;
+                if (wasPlaying) {
                     MusicFoxBridge.nativeOnPause();
                 }
                 break;
+            }
             case AudioManager.AUDIOFOCUS_GAIN:
+                focusLost = false;
                 hasAudioFocus = true;
                 if (pausedByFocusLoss) {
                     pausedByFocusLoss = false;

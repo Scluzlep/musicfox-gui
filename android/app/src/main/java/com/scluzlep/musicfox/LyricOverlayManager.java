@@ -35,6 +35,9 @@ public final class LyricOverlayManager {
     private int outColor = Color.rgb(8, 12, 20);
     private boolean outlineEnabled = true;
 
+    private int savedX = -1;
+    private int savedY = -1;
+
     private LyricOverlayManager(Context ctx) {
         this.appCtx = ctx.getApplicationContext();
         this.wm = (WindowManager) appCtx.getSystemService(Context.WINDOW_SERVICE);
@@ -101,6 +104,9 @@ public final class LyricOverlayManager {
         }
         if (!attached) {
             view = new OverlayView(appCtx);
+            int targetX = savedX >= 0 ? Math.min(savedX, Math.max(0, dm.widthPixels - Math.max(240, widthPx))) : 0;
+            int targetY = savedY >= 0 ? Math.min(savedY, Math.max(0, dm.heightPixels - Math.max(80, heightPx))) : (int) (48 * dm.density);
+            int gravity = (savedX >= 0 || savedY >= 0) ? (Gravity.TOP | Gravity.START) : (Gravity.TOP | Gravity.CENTER_HORIZONTAL);
             lp = new WindowManager.LayoutParams(
                 Math.max(240, widthPx),
                 Math.max(80, heightPx),
@@ -108,13 +114,16 @@ public final class LyricOverlayManager {
                 flags,
                 PixelFormat.TRANSLUCENT
             );
-            lp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-            lp.x = 0;
-            lp.y = (int) (48 * dm.density);
+            lp.gravity = gravity;
+            lp.x = targetX;
+            lp.y = targetY;
             try {
                 wm.addView(view, lp);
                 attached = true;
             } catch (Throwable ignored) {
+                attached = false;
+                view = null;
+                lp = null;
             }
         } else if (lp != null && view != null) {
             if (lp.flags != flags || lp.width != Math.max(240, widthPx) || lp.height != Math.max(80, heightPx)) {
@@ -184,12 +193,20 @@ public final class LyricOverlayManager {
                 case MotionEvent.ACTION_DOWN:
                     downRawX = ev.getRawX();
                     downRawY = ev.getRawY();
+                    if ((lp.gravity & Gravity.CENTER_HORIZONTAL) == Gravity.CENTER_HORIZONTAL) {
+                        lp.gravity = Gravity.TOP | Gravity.START;
+                        int[] loc = new int[2];
+                        getLocationOnScreen(loc);
+                        lp.x = Math.max(0, loc[0]);
+                    }
                     startX = lp.x;
                     startY = lp.y;
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    lp.x = startX + (int) (ev.getRawX() - downRawX);
+                    lp.x = Math.max(0, startX + (int) (ev.getRawX() - downRawX));
                     lp.y = Math.max(0, startY + (int) (ev.getRawY() - downRawY));
+                    savedX = lp.x;
+                    savedY = lp.y;
                     try {
                         wm.updateViewLayout(this, lp);
                     } catch (Throwable ignored) {

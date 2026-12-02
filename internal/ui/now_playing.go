@@ -911,10 +911,14 @@ func (a *App) layoutNpVolumeButtonWithPopover(gtx layout.Context, v frameView, f
 		a.volFloat.Value = float32(snap.Volume)
 	}
 
+	wasOpen := a.npVolOpen
+	if !wasOpen {
+		a.npVolTouchOpening = false
+	}
 	for {
 		ev, ok := gtx.Event(pointer.Filter{
 			Target:  &a.npVolHoverTag,
-			Kinds:   pointer.Enter | pointer.Leave | pointer.Scroll,
+			Kinds:   pointer.Enter | pointer.Leave | pointer.Press | pointer.Scroll,
 			ScrollY: pointer.ScrollRange{Min: -120, Max: 120},
 		})
 		if !ok {
@@ -924,10 +928,29 @@ func (a *App) layoutNpVolumeButtonWithPopover(gtx layout.Context, v frameView, f
 			switch pe.Kind {
 			case pointer.Enter:
 				a.npVolHovered = true
-				a.npVolHoverUntil = now.Add(280 * time.Millisecond)
+				if pe.Source == pointer.Touch {
+					if !wasOpen {
+						a.npVolTouchOpening = true
+					}
+					if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+						a.npVolHoverUntil = until
+					}
+				} else {
+					a.npVolHoverUntil = now.Add(280 * time.Millisecond)
+				}
+			case pointer.Press:
+				if pe.Source == pointer.Touch {
+					a.npVolTouchOpening = !wasOpen
+					a.npVolHovered = true
+					if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+						a.npVolHoverUntil = until
+					}
+				}
 			case pointer.Leave:
 				a.npVolHovered = false
-				a.npVolHoverUntil = now.Add(260 * time.Millisecond)
+				if pe.Source != pointer.Touch {
+					a.npVolHoverUntil = now.Add(260 * time.Millisecond)
+				}
 			case pointer.Scroll:
 				a.adjustVolumeStep(-float64(pe.Scroll.Y) / 120.0 * 0.04)
 				a.npVolHoverUntil = now.Add(1100 * time.Millisecond)
@@ -958,7 +981,21 @@ func (a *App) layoutNpVolumeButtonWithPopover(gtx layout.Context, v frameView, f
 	}
 
 	btnDims := a.iconComponentButton(gtx, &a.btnNpMute, volIc, unit.Dp(19), fgMuted, fgPrimary, fgPrimary, hoverBg, false, false, func() {
+		if a.npVolTouchOpening || !wasOpen {
+			a.npVolTouchOpening = false
+			if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+				a.npVolHoverUntil = until
+			}
+			a.npVolOpen = true
+			gtx.Execute(op.InvalidateCmd{})
+			return
+		}
 		a.toggleMute()
+		if !a.npVolHovered {
+			if until := now.Add(2500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+				a.npVolHoverUntil = until
+			}
+		}
 	})
 	if btnDims.Size.X > 0 && btnDims.Size.Y > 0 {
 		clipBtn := clip.Rect{Max: btnDims.Size}.Push(gtx.Ops)
@@ -1019,10 +1056,23 @@ func (a *App) layoutHorizontalVolumePopover(gtx layout.Context, anim float32) {
 			switch pe.Kind {
 			case pointer.Enter:
 				a.npVolPopupHovered = true
-				a.npVolHoverUntil = now.Add(280 * time.Millisecond)
+				if pe.Source == pointer.Touch {
+					if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+						a.npVolHoverUntil = until
+					}
+				} else {
+					a.npVolHoverUntil = now.Add(280 * time.Millisecond)
+				}
 			case pointer.Leave:
 				a.npVolPopupHovered = false
-				a.npVolHoverUntil = now.Add(220 * time.Millisecond)
+				if pe.Source != pointer.Touch {
+					a.npVolHoverUntil = now.Add(220 * time.Millisecond)
+				}
+			case pointer.Press:
+				a.npVolTouchOpening = false
+				if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+					a.npVolHoverUntil = until
+				}
 			case pointer.Scroll:
 				a.adjustVolumeStep(-float64(pe.Scroll.Y) / 120.0 * 0.04)
 				a.npVolHoverUntil = now.Add(1100 * time.Millisecond)
@@ -1089,17 +1139,28 @@ func (a *App) layoutHorizontalVolumePopover(gtx layout.Context, anim float32) {
 					switch pe.Kind {
 					case pointer.Press:
 						a.volDragging = true
+						a.npVolTouchOpening = false
 						vNew := updateFromX(pe.Position.X)
 						a.volFloat.Value = float32(vNew)
 						a.volLastSentVal = float32(vNew)
 						a.volLastSentAt = now
 						a.volHoldUntil = now.Add(450 * time.Millisecond)
+						if pe.Source == pointer.Touch {
+							if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+								a.npVolHoverUntil = until
+							}
+						}
 						a.sendVolume(vNew)
 					case pointer.Drag:
 						if a.volDragging {
 							vNew := updateFromX(pe.Position.X)
 							a.volFloat.Value = float32(vNew)
 							a.volHoldUntil = now.Add(450 * time.Millisecond)
+							if pe.Source == pointer.Touch {
+								if until := now.Add(3500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+									a.npVolHoverUntil = until
+								}
+							}
 							if now.Sub(a.volLastSentAt) >= 60*time.Millisecond {
 								a.volLastSentAt = now
 								a.volLastSentVal = float32(vNew)
@@ -1110,6 +1171,11 @@ func (a *App) layoutHorizontalVolumePopover(gtx layout.Context, anim float32) {
 						if a.volDragging {
 							a.volDragging = false
 							a.volHoldUntil = now.Add(450 * time.Millisecond)
+							if pe.Source == pointer.Touch {
+								if until := now.Add(2500 * time.Millisecond); until.After(a.npVolHoverUntil) {
+									a.npVolHoverUntil = until
+								}
+							}
 							a.sendVolume(float64(a.volFloat.Value))
 						}
 					}
@@ -1144,7 +1210,7 @@ func (a *App) layoutHorizontalVolumePopover(gtx layout.Context, anim float32) {
 				gtx.Constraints.Max.X = labelBoxW
 				var lblDims layout.Dimensions
 				boxDims := layout.E.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					gtx.Constraints.Min.X = 0
+					gtx.Constraints.Min = image.Point{}
 					lbl := material.Label(a.th, unit.Sp(11), formatPercent(pct))
 					lbl.Font.Typeface = a.uiTypeface
 					lbl.Font.Weight = font.SemiBold
@@ -1154,11 +1220,14 @@ func (a *App) layoutHorizontalVolumePopover(gtx layout.Context, anim float32) {
 					lblDims = lbl.Layout(gtx)
 					return lblDims
 				})
+				lblTopY := (boxDims.Size.Y - lblDims.Size.Y) / 2
 				a.lastVolPopWidth = sz.X
 				a.lastVolPopHeight = sz.Y
 				a.lastVolPopLabelW = lblDims.Size.X
+				a.lastVolPopLabelH = lblDims.Size.Y
 				a.lastVolPopLabelBoxW = labelBoxW
 				a.lastVolPopLabelCenterX = float32(sz.X-gtx.Dp(padRight)) - float32(lblDims.Size.X)*0.5
+				a.lastVolPopLabelCenterY = float32(lblTopY) + float32(lblDims.Size.Y)*0.5
 				return boxDims
 			}),
 		)

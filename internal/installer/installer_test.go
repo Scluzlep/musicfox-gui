@@ -431,6 +431,14 @@ func TestDetectPreviousInstallDir(t *testing.T) {
 	})); got != filepath.Clean(dirC) {
 		t.Fatalf("UninstallString got %q, want %q", got, dirC)
 	}
+
+	dirDotExe := filepath.Join(t.TempDir(), "app.exe.dir")
+	if err := os.MkdirAll(dirDotExe, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := extractExePathFromCommand(filepath.Join(dirDotExe, "MusicFox.exe")+" --minimized", "MusicFox.exe"); got != filepath.Clean(dirDotExe) {
+		t.Fatalf("unquoted .exe dir boundary got %q, want %q", got, dirDotExe)
+	}
 }
 
 func TestOpenFileForWriteWithRetryHandlesTransientSharingLock(t *testing.T) {
@@ -606,6 +614,20 @@ func TestStopRunningDaemonChecksInstallDirDataAndWaitPIDExit(t *testing.T) {
 	if err := os.WriteFile(
 		filepath.Join(dataDir, "daemon.json"),
 		[]byte(`{"addr":"`+addr+`","token":"tok123","pid":0}`),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-loopback address in APPDATA daemon.json must never be contacted with token.
+	fakeAppData := filepath.Join(tmp, "AppDataMusicFox", "musicfox-gui")
+	if err := os.MkdirAll(fakeAppData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("APPDATA", filepath.Join(tmp, "AppDataMusicFox"))
+	if err := os.WriteFile(
+		filepath.Join(fakeAppData, "daemon.json"),
+		[]byte(`{"addr":"example.invalid:80","token":"secret-tok","pid":0}`),
 		0o600,
 	); err != nil {
 		t.Fatal(err)

@@ -277,6 +277,10 @@ func extractPortableZip(zipPath, stagedDir string) error {
 	defer r.Close()
 
 	cleanBase := filepath.Clean(stagedDir)
+	if len(r.File) > maxArchiveEntries {
+		return fmt.Errorf("zip entry count %d exceeds limit %d", len(r.File), maxArchiveEntries)
+	}
+	var totalBytes int64
 	for _, f := range r.File {
 		relName := strings.ReplaceAll(f.Name, "\\", "/")
 		if strings.HasPrefix(relName, "/") || strings.Contains(relName, ":") {
@@ -287,10 +291,10 @@ func extractPortableZip(zipPath, stagedDir string) error {
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			return fmt.Errorf("zip-slip path rejected: %q", f.Name)
 		}
-		if isProtectedPortablePath(rel) {
-			continue
-		}
 		if f.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("unsafe zip symlink entry rejected: %q", f.Name)
+		}
+		if isProtectedPortablePath(rel) {
 			continue
 		}
 		if f.FileInfo().IsDir() {
@@ -302,7 +306,7 @@ func extractPortableZip(zipPath, stagedDir string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return fmt.Errorf("create zip parent dir: %w", err)
 		}
-		if err := copyZipEntry(f, target); err != nil {
+		if err := copyZipEntry(f, target, &totalBytes); err != nil {
 			return err
 		}
 	}
@@ -315,7 +319,7 @@ func extractPortableZip(zipPath, stagedDir string) error {
 	return nil
 }
 
-func copyZipEntry(f *zip.File, target string) error {
+func copyZipEntry(f *zip.File, target string, totalBytes *int64) error {
 	rc, err := f.Open()
 	if err != nil {
 		return fmt.Errorf("open zip entry %q: %w", f.Name, err)
@@ -326,9 +330,22 @@ func copyZipEntry(f *zip.File, target string) error {
 	if err != nil {
 		return fmt.Errorf("create extracted file %q: %w", target, err)
 	}
-	if _, err := io.Copy(out, rc); err != nil {
+	n, err := io.Copy(out, io.LimitReader(rc, maxArchiveEntryBytes+1))
+	if err != nil {
 		_ = out.Close()
+		_ = os.Remove(target)
 		return fmt.Errorf("extract zip entry %q: %w", f.Name, err)
+	}
+	if n > maxArchiveEntryBytes {
+		_ = out.Close()
+		_ = os.Remove(target)
+		return fmt.Errorf("zip entry %q exceeds max size %d bytes", f.Name, maxArchiveEntryBytes)
+	}
+	*totalBytes += n
+	if *totalBytes > maxArchiveTotalBytes {
+		_ = out.Close()
+		_ = os.Remove(target)
+		return fmt.Errorf("zip cumulative extracted size exceeds max %d bytes", maxArchiveTotalBytes)
 	}
 	if err := out.Close(); err != nil {
 		return fmt.Errorf("close extracted file %q: %w", target, err)

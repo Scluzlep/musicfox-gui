@@ -89,11 +89,6 @@ func selectPlatformReleaseAsset(assets []githubAsset, goos, goarch string, abis 
 				return a
 			}
 		}
-		for _, a := range assets {
-			if strings.HasSuffix(strings.ToLower(a.Name), ".apk") {
-				return a
-			}
-		}
 		return githubAsset{}
 	}
 
@@ -200,6 +195,8 @@ func extractTarGzSafe(tgzPath, stagedDir string) error {
 
 	cleanBase := filepath.Clean(stagedDir)
 	tr := tar.NewReader(gz)
+	var entries int
+	var totalBytes int64
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -207,6 +204,10 @@ func extractTarGzSafe(tgzPath, stagedDir string) error {
 		}
 		if err != nil {
 			return fmt.Errorf("read tar entry: %w", err)
+		}
+		entries++
+		if entries > maxArchiveEntries {
+			return fmt.Errorf("tar entry count %d exceeds limit %d", entries, maxArchiveEntries)
 		}
 		relName := strings.ReplaceAll(hdr.Name, "\\", "/")
 		relName = strings.TrimPrefix(relName, "./")
@@ -238,9 +239,22 @@ func extractTarGzSafe(tgzPath, stagedDir string) error {
 			if err != nil {
 				return err
 			}
-			if _, err := io.Copy(out, io.LimitReader(tr, 256<<20)); err != nil {
+			n, err := io.Copy(out, io.LimitReader(tr, maxArchiveEntryBytes+1))
+			if err != nil {
 				_ = out.Close()
+				_ = os.Remove(target)
 				return err
+			}
+			if n > maxArchiveEntryBytes {
+				_ = out.Close()
+				_ = os.Remove(target)
+				return fmt.Errorf("tar entry %q exceeds max size %d bytes", hdr.Name, maxArchiveEntryBytes)
+			}
+			totalBytes += n
+			if totalBytes > maxArchiveTotalBytes {
+				_ = out.Close()
+				_ = os.Remove(target)
+				return fmt.Errorf("tar cumulative extracted size exceeds max %d bytes", maxArchiveTotalBytes)
 			}
 			if err := out.Close(); err != nil {
 				return err

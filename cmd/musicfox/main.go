@@ -95,6 +95,9 @@ func openUI(uiPath string) {
 		err := c.Control(ctx, protocol.ControlRequest{Action: "open_ui"})
 		cancel()
 		if err == nil {
+			if runtime.GOOS != "windows" {
+				return
+			}
 			deadline := time.Now().Add(2500 * time.Millisecond)
 			for time.Now().Before(deadline) {
 				time.Sleep(80 * time.Millisecond)
@@ -140,6 +143,9 @@ func focusOrStartUI(uiPath string) {
 		os.Exit(1)
 	}
 	_ = proc.Release()
+	if runtime.GOOS != "windows" {
+		return
+	}
 	deadline := time.Now().Add(2500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		time.Sleep(80 * time.Millisecond)

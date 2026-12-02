@@ -72,10 +72,17 @@ func buildTrayPixmaps() []sniPixmap {
 		for x := 0; x < w; x++ {
 			so := y*rgba.Stride + x*4
 			do := (y*w + x) * 4
-			argb[do+0] = rgba.Pix[so+3]
-			argb[do+1] = rgba.Pix[so+0]
-			argb[do+2] = rgba.Pix[so+1]
-			argb[do+3] = rgba.Pix[so+2]
+			a := rgba.Pix[so+3]
+			r, g, b := rgba.Pix[so+0], rgba.Pix[so+1], rgba.Pix[so+2]
+			if a > 0 && a < 255 {
+				r = uint8(min(255, int(r)*255/int(a)))
+				g = uint8(min(255, int(g)*255/int(a)))
+				b = uint8(min(255, int(b)*255/int(a)))
+			}
+			argb[do+0] = a
+			argb[do+1] = r
+			argb[do+2] = g
+			argb[do+3] = b
 		}
 	}
 	return []sniPixmap{{Width: int32(w), Height: int32(h), Data: argb}}
@@ -266,6 +273,10 @@ func (t *TrayController) ApplyConfig(cfg config.Config) {
 		return
 	}
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
 	t.cfg = cfg
 	t.revision++
 	rev := t.revision
@@ -281,6 +292,10 @@ func (t *TrayController) UpdateShell(st ShellState) {
 		return
 	}
 	t.mu.Lock()
+	if t.closed {
+		t.mu.Unlock()
+		return
+	}
 	changed := t.shell.TrackID != st.TrackID ||
 		t.shell.TrackName != st.TrackName ||
 		t.shell.Artist != st.Artist ||
@@ -294,12 +309,13 @@ func (t *TrayController) UpdateShell(st ShellState) {
 	}
 	rev := t.revision
 	conn := t.conn
+	props := t.props
 	t.mu.Unlock()
 
 	if !changed {
 		return
 	}
-	if t.props != nil {
+	if props != nil {
 		body := "MusicFox 云音乐"
 		if st.TrackName != "" {
 			body = st.TrackName
@@ -307,11 +323,11 @@ func (t *TrayController) UpdateShell(st ShellState) {
 				body += " - " + st.Artist
 			}
 		}
-		t.props.SetMust(sniIface, "ToolTip", sniTooltip{
+		_ = props.Set(sniIface, "ToolTip", dbus.MakeVariant(sniTooltip{
 			IconName: "musicfox",
 			Title:    "MusicFox",
 			Body:     body,
-		})
+		}))
 	}
 	if conn != nil {
 		_ = conn.Emit(sniPath, sniIface+".NewToolTip")

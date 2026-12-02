@@ -4,6 +4,7 @@ package linux
 
 /*
 #cgo linux pkg-config: x11 xext xfixes
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
@@ -22,7 +23,10 @@ static int mf_x11_poll2(int fd0, int fd1, int timeout_ms) {
 	fds[1].events = POLLIN;
 	fds[1].revents = 0;
 	int rc = poll(fds, 2, timeout_ms);
-	if (rc <= 0) return 0;
+	if (rc < 0) return (errno == EINTR) ? 0 : -1;
+	if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+	if (fds[1].revents & (POLLERR | POLLNVAL)) return -1;
+	if (rc == 0) return 0;
 	int mask = 0;
 	if (fds[0].revents & POLLIN) mask |= 1;
 	if (fds[1].revents & POLLIN) mask |= 2;
@@ -396,6 +400,9 @@ func (x *x11Overlay) runLoop(ready chan<- error) {
 		}
 
 		mask := C.mf_x11_poll2(xFd, wakeFd, timeout)
+		if mask < 0 {
+			return
+		}
 		if mask&2 != 0 {
 			_, _ = x.wakeR.Read(drainBuf)
 		}
@@ -528,8 +535,8 @@ func (x *x11Overlay) renderLyric(cfg config.Config, ov OverlayState, styleDirty 
 			x.lyricLock = cfg.Lyric.Locked
 			C.mf_x11_set_click_through(x.dpy, x.lyricWin.win, boolToCInt(cfg.Lyric.Locked))
 		}
-		sig := fmt.Sprintf("%s|%s|%d|%v|%v|%dx%d", line1, line2, int(ov.SweepRatio*50), ov.Locked, ov.DoubleLine, x.lyricLay.Width, x.lyricLay.Height)
-		if sig != x.lastLyricSig || !x.lyricWin.mapped {
+		sig := fmt.Sprintf("%s|%s|%d|%v|%v|%dx%d", line1, line2, int(ov.SweepRatio*50), cfg.Lyric.Locked, ov.DoubleLine, x.lyricLay.Width, x.lyricLay.Height)
+		if styleDirty || sig != x.lastLyricSig || !x.lyricWin.mapped {
 			x.lastLyricSig = sig
 			if x.lyricMask == nil || x.lyricMask.Bounds().Dx() != x.lyricLay.Width || x.lyricMask.Bounds().Dy() != x.lyricLay.Height {
 				x.lyricMask = image.NewAlpha(image.Rect(0, 0, x.lyricLay.Width, x.lyricLay.Height))
@@ -558,11 +565,13 @@ func (x *x11Overlay) updateMiniState(cfg config.Config, st ShellState, ov Overla
 		return
 	}
 	x.miniLay = overlaydraw.ComputeMiniLayout(x.dpi)
-	if cfg.MiniX < 0 || cfg.MiniY < 0 {
-		margin := overlaydraw.DpPx(20, x.dpi)
-		x.miniX, x.miniY = overlaydraw.ClampRectToBounds(x.scrW-x.miniLay.WinW-margin, margin, x.miniLay.WinW, x.miniLay.WinH, 0, 0, x.scrW, x.scrH)
-	} else {
-		x.miniX, x.miniY = overlaydraw.ClampRectToBounds(cfg.MiniX, cfg.MiniY, x.miniLay.WinW, x.miniLay.WinH, 0, 0, x.scrW, x.scrH)
+	if !x.miniDragging {
+		if cfg.MiniX < 0 || cfg.MiniY < 0 {
+			margin := overlaydraw.DpPx(20, x.dpi)
+			x.miniX, x.miniY = overlaydraw.ClampRectToBounds(x.scrW-x.miniLay.WinW-margin, margin, x.miniLay.WinW, x.miniLay.WinH, 0, 0, x.scrW, x.scrH)
+		} else {
+			x.miniX, x.miniY = overlaydraw.ClampRectToBounds(cfg.MiniX, cfg.MiniY, x.miniLay.WinW, x.miniLay.WinH, 0, 0, x.scrW, x.scrH)
+		}
 	}
 	x.renderMini()
 	if x.volOpen {
@@ -707,6 +716,10 @@ func (x *x11Overlay) handleLyricXEvent(ev *C.XEvent, typ int) {
 			x.mu.Unlock()
 			if x.cb.OnPositionSaved != nil {
 				go x.cb.OnPositionSaved(lx, ly, w, nextSz)
+			}
+		case 3:
+			if x.cb.OnToggleLock != nil {
+				go x.cb.OnToggleLock()
 			}
 		}
 	case C.MotionNotify:

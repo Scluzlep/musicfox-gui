@@ -250,10 +250,9 @@ func (o *lyricOverlay) applyConfig(cfg config.Config) {
 		h = 1 + line1H + gap + subH + padBottom + 2
 	}
 
-	scrW, _ := ScreenSize()
 	x := cfg.Lyric.X
 	if x == -1 {
-		x = (scrW - w) / 2
+		x = monLeft + (monW-w)/2
 	}
 	y := cfg.Lyric.Y
 

@@ -163,6 +163,16 @@ func TestLandscapePadLayoutAt1024x768(t *testing.T) {
 	if !isMobileLayoutSize(390) || isMobileLayoutSize(1024) {
 		t.Fatalf("unexpected mobile breakpoint behavior for 390 vs 1024dp")
 	}
+
+	// Compact tablet widths (600dp and 700dp) across both Settings and Home must lay out cleanly without panic.
+	for _, sz := range [][2]int{{600, 960}, {700, 900}} {
+		a.navigateTo(navEntry{kind: routeSettings})
+		now = now.Add(20 * time.Millisecond)
+		renderTestFrameSize(a, &r, now, sz[0], sz[1])
+		a.navigateTo(navEntry{kind: routeHome})
+		now = now.Add(20 * time.Millisecond)
+		renderTestFrameSize(a, &r, now, sz[0], sz[1])
+	}
 }
 
 func isMobileLayoutSize(dp float32) bool {
@@ -183,7 +193,11 @@ func TestUnifiedFoxSwirlBrandBadgeAcrossLayouts(t *testing.T) {
 	a.navigateTo(navEntry{kind: routeSettings})
 	now = now.Add(20 * time.Millisecond)
 	renderTestFrameSize(a, &r, now, 1120, 740)
-	// Mobile portrait top bar
+	// Mobile portrait root tabs preserve brand badge even when nav stack is non-empty
+	renderTestFrameSize(a, &r, now, 390, 844)
+	a.navigateTo(navEntry{kind: routeExplore})
+	now = now.Add(20 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 390, 844)
 	a.navigateTo(navEntry{kind: routeHome})
 	now = now.Add(20 * time.Millisecond)
 	renderTestFrameSize(a, &r, now, 390, 844)

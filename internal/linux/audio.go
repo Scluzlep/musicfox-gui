@@ -4,6 +4,7 @@ package linux
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -62,5 +63,5 @@ func OpenSoundSettings(_ string) error {
 			return exec.Command(path, cmd[1:]...).Start()
 		}
 	}
-	return nil
+	return errors.New("未找到系统混音器 (pavucontrol / gnome-control-center / systemsettings)")
 }

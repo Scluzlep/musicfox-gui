@@ -24,6 +24,9 @@ func main() {
 	cfg := config.LoadConfig()
 	if cfg.DisableHWAccel {
 		_ = os.Setenv("MUSICFOX_RENDERER", "software")
+		if runtime.GOOS == "linux" {
+			_ = os.Setenv("LIBGL_ALWAYS_SOFTWARE", "1")
+		}
 	}
 	if cfg.ProxyMode != "system" {
 		_ = os.Setenv("MUSICFOX_PROXY_MODE", "direct")

@@ -43,6 +43,12 @@ func TestSelectPlatformReleaseAsset(t *testing.T) {
 	if gotFallbackUni.Name != "MusicFox-v3.0.0-android-universal.apk" {
 		t.Fatalf("android fallback universal = %q", gotFallbackUni.Name)
 	}
+
+	assetsNoUni := assets[:len(assets)-1]
+	gotMissing := selectPlatformReleaseAsset(assetsNoUni, "android", "386", []string{"riscv64"}, false)
+	if gotMissing.Name != "" {
+		t.Fatalf("expected unknown ABI without universal APK to fail closed, got %q", gotMissing.Name)
+	}
 }
 
 func TestExtractTarGzSafeRejectsTraversalAndSymlinks(t *testing.T) {
@@ -87,5 +93,13 @@ func TestExtractTarGzSafeRejectsTraversalAndSymlinks(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(stage, "bin", "musicfox"))
 	if err != nil || string(got) != "ok" {
 		t.Fatalf("extracted content = %q err=%v", string(got), err)
+	}
+
+	prevEntryMax := maxArchiveEntryBytes
+	maxArchiveEntryBytes = 4
+	t.Cleanup(func() { maxArchiveEntryBytes = prevEntryMax })
+	oversize := buildTarGz("oversize.tar.gz", tar.Header{Name: "bin/musicfox", Mode: 0o755, Typeflag: tar.TypeReg}, []byte("too-long"))
+	if err := extractTarGzSafe(oversize, filepath.Join(dir, "s4")); err == nil {
+		t.Fatal("expected oversize tar entry to fail instead of truncating")
 	}
 }

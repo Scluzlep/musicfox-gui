@@ -1,3 +1,9 @@
 *.sh text eol=lf
 *gradlew text eol=lf
 *.ps1 text eol=crlf
+*.ttf binary
+*.otf binary
+*.ttc binary
+*.png binary
+*.ico binary
+*.syso binary

@@ -1,6 +1,7 @@
 package overlaydraw
 
 import (
+	"encoding/binary"
 	"fmt"
 	"image"
 	"image/color"
@@ -23,12 +24,38 @@ var (
 	barlowOnce  sync.Once
 )
 
+func parseSFNTBytes(raw []byte) (*sfnt.Font, error) {
+	f, err := sfnt.Parse(raw)
+	if err == nil || len(raw) < 12 {
+		return f, err
+	}
+	numTables := int(binary.BigEndian.Uint16(raw[4:6]))
+	if numTables <= 0 || 12+numTables*16 > len(raw) {
+		return f, err
+	}
+	// Keep sorted table tags intact and clear only unsupported GPOS/GSUB entries.
+	buf := append([]byte(nil), raw...)
+	patched := false
+	for i := 0; i < numTables; i++ {
+		off := 12 + i*16
+		tag := binary.BigEndian.Uint32(buf[off : off+4])
+		if tag == 0x47504f53 || tag == 0x47535542 {
+			clear(buf[off+8 : off+16])
+			patched = true
+		}
+	}
+	if patched {
+		return sfnt.Parse(buf)
+	}
+	return f, err
+}
+
 func loadBarlowSFNT() [2]*sfnt.Font {
 	barlowOnce.Do(func() {
-		if f, err := sfnt.Parse(fonts.BarlowRegular); err == nil {
+		if f, err := parseSFNTBytes(fonts.BarlowRegular); err == nil {
 			barlowSFNT[0] = f
 		}
-		if f, err := sfnt.Parse(fonts.BarlowBold); err == nil {
+		if f, err := parseSFNTBytes(fonts.BarlowBold); err == nil {
 			barlowSFNT[1] = f
 		}
 		if barlowSFNT[1] == nil {

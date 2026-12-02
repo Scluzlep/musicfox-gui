@@ -24,6 +24,7 @@ var (
 
 type androidShellState struct {
 	mu           sync.Mutex
+	mediaPushMu  sync.Mutex
 	cfg          config.Config
 	trackID      int64
 	title        string
@@ -36,6 +37,7 @@ type androidShellState struct {
 	lastMediaAt  time.Time
 	lastTrack    int64
 	lastPlaying  bool
+	overlaySentEnabled bool
 }
 
 func (s *androidShellState) pushMediaLocked(force bool) {
@@ -50,7 +52,9 @@ func (s *androidShellState) pushMediaLocked(force bool) {
 	tid, title, artist, album, pic := s.trackID, s.title, s.artist, s.album, s.picURL
 	playing, pos, dur := s.playing, s.posMs, s.durMs
 	s.mu.Unlock()
+	s.mediaPushMu.Lock()
 	jniUpdateMedia(tid, title, artist, album, pic, playing, pos, dur)
+	s.mediaPushMu.Unlock()
 	s.mu.Lock()
 }
 
@@ -151,8 +155,13 @@ func main() {
 		UpdateOverlay: func(ov coresvc.OverlayState) {
 			sh.mu.Lock()
 			lc := sh.cfg.Lyric
-			sh.mu.Unlock()
 			config.NormalizeLyricConfig(&lc)
+			if !lc.Enabled && !sh.overlaySentEnabled {
+				sh.mu.Unlock()
+				return
+			}
+			sh.overlaySentEnabled = lc.Enabled
+			sh.mu.Unlock()
 			jniUpdateOverlayLyric(
 				lc.Enabled, lc.Locked, ov.DoubleLine, ov.Playing,
 				ov.Line1, ov.Line2, ov.SweepRatio, lc.FontSize,

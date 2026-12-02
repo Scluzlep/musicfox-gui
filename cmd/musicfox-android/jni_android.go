@@ -25,6 +25,18 @@ static void mf_log_err(const char *msg) {
 	__android_log_write(ANDROID_LOG_ERROR, "MusicFoxGo", msg);
 }
 
+static jmethodID mf_get_static_mid(JNIEnv *env, const char *name, const char *sig) {
+	jmethodID mid = (*env)->GetStaticMethodID(env, mf_bridge_cls, name, sig);
+	if ((*env)->ExceptionCheck(env) || !mid) {
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionDescribe(env);
+			(*env)->ExceptionClear(env);
+		}
+		return NULL;
+	}
+	return mid;
+}
+
 static int mf_jni_init_bridge(JNIEnv *env, jclass bridgeCls) {
 	if ((*env)->GetJavaVM(env, &mf_jvm) != 0 || !mf_jvm) {
 		mf_log_err("GetJavaVM failed");
@@ -39,22 +51,17 @@ static int mf_jni_init_bridge(JNIEnv *env, jclass bridgeCls) {
 		mf_log_err("NewGlobalRef(bridgeCls) failed");
 		return 0;
 	}
-	mf_mid_updateMedia = (*env)->GetStaticMethodID(env, mf_bridge_cls, "updateMedia",
-		"(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ)V");
-	mf_mid_stopService = (*env)->GetStaticMethodID(env, mf_bridge_cls, "stopService", "()V");
-	mf_mid_updateOverlayLyric = (*env)->GetStaticMethodID(env, mf_bridge_cls, "updateOverlayLyric",
-		"(ZZZZLjava/lang/String;Ljava/lang/String;DFLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V");
-	mf_mid_hasOverlayPermission = (*env)->GetStaticMethodID(env, mf_bridge_cls, "hasOverlayPermission", "()Z");
-	mf_mid_requestOverlayPermission = (*env)->GetStaticMethodID(env, mf_bridge_cls, "requestOverlayPermission", "()V");
-	mf_mid_installApk = (*env)->GetStaticMethodID(env, mf_bridge_cls, "installApk", "(Ljava/lang/String;)Z");
-	mf_mid_openUrl = (*env)->GetStaticMethodID(env, mf_bridge_cls, "openUrl", "(Ljava/lang/String;)Z");
-	mf_mid_isDarkMode = (*env)->GetStaticMethodID(env, mf_bridge_cls, "isDarkMode", "()Z");
-	mf_mid_syncSystemBars = (*env)->GetStaticMethodID(env, mf_bridge_cls, "syncSystemBars", "(Z)V");
-	if ((*env)->ExceptionCheck(env)) {
-		(*env)->ExceptionDescribe(env);
-		(*env)->ExceptionClear(env);
-		return 0;
-	}
+	if (!(mf_mid_updateMedia = mf_get_static_mid(env, "updateMedia",
+		"(JLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZJJ)V"))) return 0;
+	if (!(mf_mid_stopService = mf_get_static_mid(env, "stopService", "()V"))) return 0;
+	if (!(mf_mid_updateOverlayLyric = mf_get_static_mid(env, "updateOverlayLyric",
+		"(ZZZZLjava/lang/String;Ljava/lang/String;DFLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V"))) return 0;
+	if (!(mf_mid_hasOverlayPermission = mf_get_static_mid(env, "hasOverlayPermission", "()Z"))) return 0;
+	if (!(mf_mid_requestOverlayPermission = mf_get_static_mid(env, "requestOverlayPermission", "()V"))) return 0;
+	if (!(mf_mid_installApk = mf_get_static_mid(env, "installApk", "(Ljava/lang/String;)Z"))) return 0;
+	if (!(mf_mid_openUrl = mf_get_static_mid(env, "openUrl", "(Ljava/lang/String;)Z"))) return 0;
+	if (!(mf_mid_isDarkMode = mf_get_static_mid(env, "isDarkMode", "()Z"))) return 0;
+	if (!(mf_mid_syncSystemBars = mf_get_static_mid(env, "syncSystemBars", "(Z)V"))) return 0;
 	return 1;
 }
 
@@ -87,11 +94,18 @@ static void mf_clear_exc(JNIEnv *env) {
 }
 
 static jstring mf_new_jstring_u16(JNIEnv *env, const uint16_t *u16, int len) {
+	jstring js = NULL;
 	if (!u16 || len <= 0) {
 		jchar empty = 0;
-		return (*env)->NewString(env, &empty, 0);
+		js = (*env)->NewString(env, &empty, 0);
+	} else {
+		js = (*env)->NewString(env, (const jchar *)u16, (jsize)len);
 	}
-	return (*env)->NewString(env, (const jchar *)u16, (jsize)len);
+	if ((*env)->ExceptionCheck(env)) {
+		(*env)->ExceptionClear(env);
+		return NULL;
+	}
+	return js;
 }
 
 static void mf_call_update_media(
@@ -110,10 +124,12 @@ static void mf_call_update_media(
 		jstring jArtist = mf_new_jstring_u16(env, artist, artistLen);
 		jstring jAlbum = mf_new_jstring_u16(env, album, albumLen);
 		jstring jPic = mf_new_jstring_u16(env, pic, picLen);
-		(*env)->CallStaticVoidMethod(env, mf_bridge_cls, mf_mid_updateMedia,
-			(jlong)trackId, jTitle, jArtist, jAlbum, jPic,
-			playing ? JNI_TRUE : JNI_FALSE, (jlong)posMs, (jlong)durMs);
-		mf_clear_exc(env);
+		if (jTitle && jArtist && jAlbum && jPic) {
+			(*env)->CallStaticVoidMethod(env, mf_bridge_cls, mf_mid_updateMedia,
+				(jlong)trackId, jTitle, jArtist, jAlbum, jPic,
+				playing ? JNI_TRUE : JNI_FALSE, (jlong)posMs, (jlong)durMs);
+			mf_clear_exc(env);
+		}
 		(*env)->PopLocalFrame(env, NULL);
 	}
 	mf_jni_detach(att);
@@ -152,14 +168,16 @@ static void mf_call_update_overlay(
 		jstring jno = mf_new_jstring_u16(env, norm, normLen);
 		jstring jsu = mf_new_jstring_u16(env, sub, subLen);
 		jstring jou = mf_new_jstring_u16(env, out, outLen);
-		(*env)->CallStaticVoidMethod(env, mf_bridge_cls, mf_mid_updateOverlayLyric,
-			enabled ? JNI_TRUE : JNI_FALSE,
-			locked ? JNI_TRUE : JNI_FALSE,
-			doubleLine ? JNI_TRUE : JNI_FALSE,
-			playing ? JNI_TRUE : JNI_FALSE,
-			j1, j2, (jdouble)sweep, (jfloat)fontSize, jhi, jno, jsu, jou,
-			outlineEnabled ? JNI_TRUE : JNI_FALSE);
-		mf_clear_exc(env);
+		if (j1 && j2 && jhi && jno && jsu && jou) {
+			(*env)->CallStaticVoidMethod(env, mf_bridge_cls, mf_mid_updateOverlayLyric,
+				enabled ? JNI_TRUE : JNI_FALSE,
+				locked ? JNI_TRUE : JNI_FALSE,
+				doubleLine ? JNI_TRUE : JNI_FALSE,
+				playing ? JNI_TRUE : JNI_FALSE,
+				j1, j2, (jdouble)sweep, (jfloat)fontSize, jhi, jno, jsu, jou,
+				outlineEnabled ? JNI_TRUE : JNI_FALSE);
+			mf_clear_exc(env);
+		}
 		(*env)->PopLocalFrame(env, NULL);
 	}
 	mf_jni_detach(att);
@@ -339,6 +357,10 @@ func Java_com_scluzlep_musicfox_MusicFoxBridge_nativeInit(
 	_ = cls
 	_ = appCtx
 	if C.mf_jni_init_bridge(env, bridgeCls) == 0 {
+		initOnce.Do(func() {
+			initCh <- androidInitData{}
+			close(initCh)
+		})
 		return
 	}
 	filesDir := goStringFromJString(env, jFiles)

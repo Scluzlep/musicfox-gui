@@ -42,15 +42,25 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 		}
 	}
 
-	if IsX11Available() {
+	if IsWaylandAvailable() {
+		if pk, err := StartPortalHotkeys(cfg, cb); err == nil && pk != nil {
+			m.portalHK = pk
+		} else if IsX11Available() {
+			if hk, xerr := StartX11Hotkeys(cfg, cb); xerr == nil && hk != nil {
+				m.x11HK = hk
+			}
+		}
+	} else if IsX11Available() {
 		if hk, err := StartX11Hotkeys(cfg, cb); err == nil && hk != nil {
 			m.x11HK = hk
 		}
-	}
-	if IsWaylandAvailable() || m.x11HK == nil {
-		if pk, err := StartPortalHotkeys(cfg, cb); err == nil && pk != nil {
-			m.portalHK = pk
+		if m.x11HK == nil {
+			if pk, err := StartPortalHotkeys(cfg, cb); err == nil && pk != nil {
+				m.portalHK = pk
+			}
 		}
+	} else if pk, err := StartPortalHotkeys(cfg, cb); err == nil && pk != nil {
+		m.portalHK = pk
 	}
 	return m, nil
 }

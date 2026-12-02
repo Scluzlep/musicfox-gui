@@ -93,6 +93,9 @@ $savedEnv = @{
     CGO_LDFLAGS = $env:CGO_LDFLAGS
 }
 
+if (Test-Path $jniLibsDir) {
+    Remove-Item -LiteralPath $jniLibsDir -Recurse -Force
+}
 try {
     foreach ($abi in $abis) {
         Write-Host "==> Compiling libgio.so for $($abi.Name)"
@@ -148,7 +151,8 @@ $env:MUSICFOX_VERSION_NAME = $verNoV
 $env:MUSICFOX_VERSION_CODE = "$versionCode"
 
 $javaOptsSaved = $env:JAVA_TOOL_OPTIONS
-if ([string]::IsNullOrWhiteSpace($env:JAVA_TOOL_OPTIONS)) {
+$hasProxyEnv = -not [string]::IsNullOrWhiteSpace($env:HTTP_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:HTTPS_PROXY) -or -not [string]::IsNullOrWhiteSpace($env:ALL_PROXY)
+if ([string]::IsNullOrWhiteSpace($env:JAVA_TOOL_OPTIONS) -and -not $hasProxyEnv) {
     try {
         $probe = [System.Net.Sockets.TcpClient]::new()
         $ar = $probe.BeginConnect('127.0.0.1', 7897, $null, $null)
@@ -259,15 +263,18 @@ try {
         Remove-Item -LiteralPath "$finalApk.idsig" -Force -ErrorAction SilentlyContinue
     }
 
+    foreach ($variant in $variants) {
+        $apkFile = Join-Path $distDir "MusicFox-$Version-android-$variant.apk"
+        $badgingDump = (& $aapt2 dump badging $apkFile) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "aapt2 dump badging failed for $variant" }
+        if ($badgingDump -notmatch "package:\s+name='com\.scluzlep\.musicfox'") {
+            throw "aapt2 dump badging missing strict package name='com.scluzlep.musicfox' in $variant"
+        }
+        if ($badgingDump -notmatch [regex]::Escape("versionName='$verNoV'")) {
+            throw "aapt2 dump badging missing versionName='$verNoV' in $variant"
+        }
+    }
     $arm64Apk = Join-Path $distDir "MusicFox-$Version-android-arm64-v8a.apk"
-    $badgingDump = (& $aapt2 dump badging $arm64Apk) -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw "aapt2 dump badging failed" }
-    if ($badgingDump -notmatch "package:\s+name='com\.scluzlep\.musicfox'") {
-        throw "aapt2 dump badging missing strict package name='com.scluzlep.musicfox'"
-    }
-    if ($badgingDump -notmatch [regex]::Escape("versionName='$verNoV'")) {
-        throw "aapt2 dump badging missing versionName='$verNoV'"
-    }
 
     $manifestDump = (& $aapt2 dump xmltree $arm64Apk --file AndroidManifest.xml) -join "`n"
     if ($LASTEXITCODE -ne 0) { throw "aapt2 dump xmltree failed" }

@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gioui.org/font"
@@ -126,42 +127,50 @@ func PrimaryLinuxCJKFont(family string, weight int) (string, int, bool) {
 	return "", 0, false
 }
 
+var (
+	linuxFallbackOnce  sync.Once
+	linuxFallbackCands []fontCandidate
+)
+
 func linuxFallbackFontCandidates() []fontCandidate {
-	dirs := []string{
-		"/usr/share/fonts",
-		"/usr/local/share/fonts",
-	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		dirs = append(dirs, filepath.Join(home, ".local", "share", "fonts"))
-	}
-	static := []fontCandidate{
-		{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
-		{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
-		{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
-		{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
-		{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
-		{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
-		{"/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", 0},
-		{"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0},
-	}
-	var out []fontCandidate
-	out = append(out, static...)
-	for _, root := range dirs {
-		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
-			if walkErr != nil || d == nil || d.IsDir() {
+	linuxFallbackOnce.Do(func() {
+		dirs := []string{
+			"/usr/share/fonts",
+			"/usr/local/share/fonts",
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dirs = append(dirs, filepath.Join(home, ".local", "share", "fonts"))
+		}
+		static := []fontCandidate{
+			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 2},
+			{"/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 0},
+			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
+			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 0},
+			{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
+			{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
+			{"/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf", 0},
+			{"/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf", 0},
+		}
+		var out []fontCandidate
+		out = append(out, static...)
+		for _, root := range dirs {
+			_ = filepath.WalkDir(root, func(p string, d os.DirEntry, walkErr error) error {
+				if walkErr != nil || d == nil || d.IsDir() {
+					return nil
+				}
+				lower := strings.ToLower(d.Name())
+				if (strings.HasSuffix(lower, ".ttc") || strings.HasSuffix(lower, ".ttf") || strings.HasSuffix(lower, ".otf")) &&
+					(strings.Contains(lower, "notosanscjk") || strings.Contains(lower, "notosanssc") ||
+						strings.Contains(lower, "sourcehansans") || strings.Contains(lower, "wqy") ||
+						strings.Contains(lower, "droidsansfallback")) {
+					out = append(out, fontCandidate{path: p, idx: 0})
+				}
 				return nil
-			}
-			lower := strings.ToLower(d.Name())
-			if (strings.HasSuffix(lower, ".ttc") || strings.HasSuffix(lower, ".ttf") || strings.HasSuffix(lower, ".otf")) &&
-				(strings.Contains(lower, "notosanscjk") || strings.Contains(lower, "notosanssc") ||
-					strings.Contains(lower, "sourcehansans") || strings.Contains(lower, "wqy") ||
-					strings.Contains(lower, "droidsansfallback")) {
-				out = append(out, fontCandidate{path: p, idx: 0})
-			}
-			return nil
-		})
-	}
-	return out
+			})
+		}
+		linuxFallbackCands = out
+	})
+	return linuxFallbackCands
 }
 
 func resolveCustomFontFilesForWeight(fam string, baseWeight int) (regPath string, regIdx int, boldPath string, boldIdx int, ok bool) {
@@ -179,19 +188,24 @@ func ensureNeededDefaultFontsLocked(needLight, needReg, needBold bool, nextCache
 	if p, idx, ok := fcMatchFont(":lang=zh-cn:weight=light"); ok {
 		lightCands = append(lightCands, fontCandidate{p, idx})
 	}
-	fallback := linuxFallbackFontCandidates()
-	regCands = append(regCands, fallback...)
-	boldCands = append(boldCands, fallback...)
-	lightCands = append(lightCands, fallback...)
 
 	if needReg {
 		regFace = loadFirstCachedCandidateLocked(regCands, nextCache)
+		if regFace == nil {
+			regFace = loadFirstCachedCandidateLocked(linuxFallbackFontCandidates(), nextCache)
+		}
 	}
 	if needBold {
 		boldFace = loadFirstCachedCandidateLocked(boldCands, nextCache)
 		if boldFace == nil {
+			boldFace = loadFirstCachedCandidateLocked(linuxFallbackFontCandidates(), nextCache)
+		}
+		if boldFace == nil {
 			if regFace == nil {
 				regFace = loadFirstCachedCandidateLocked(regCands, nextCache)
+				if regFace == nil {
+					regFace = loadFirstCachedCandidateLocked(linuxFallbackFontCandidates(), nextCache)
+				}
 			}
 			boldFace = regFace
 		}
@@ -199,8 +213,14 @@ func ensureNeededDefaultFontsLocked(needLight, needReg, needBold bool, nextCache
 	if needLight {
 		lightFace = loadFirstCachedCandidateLocked(lightCands, nextCache)
 		if lightFace == nil {
+			lightFace = loadFirstCachedCandidateLocked(linuxFallbackFontCandidates(), nextCache)
+		}
+		if lightFace == nil {
 			if regFace == nil {
 				regFace = loadFirstCachedCandidateLocked(regCands, nextCache)
+				if regFace == nil {
+					regFace = loadFirstCachedCandidateLocked(linuxFallbackFontCandidates(), nextCache)
+				}
 			}
 			lightFace = regFace
 		}

@@ -84,7 +84,7 @@ public final class MusicFoxBridge {
             return;
         }
         MusicFoxPlaybackService.updateState(trackId, title, artist, album, picUrl, playing, posMs, durMs);
-        if (playing && !serviceRunning && !serviceStarting) {
+        if ((playing || (trackId > 0 && activityRef.get() != null)) && !serviceRunning && !serviceStarting) {
             serviceStarting = true;
             MAIN_HANDLER.post(() -> {
                 if (!serviceRunning && serviceStarting) {
@@ -168,11 +168,20 @@ public final class MusicFoxBridge {
                 Uri.parse("package:" + ctx.getPackageName())
             );
             Activity act = activityRef.get();
-            if (act != null && !act.isFinishing()) {
-                act.startActivity(intent);
-            } else {
-                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(intent);
+            try {
+                if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                    act.startActivity(intent);
+                } else {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(intent);
+                }
+            } catch (Throwable ignored) {
+                try {
+                    Intent fallback = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION);
+                    fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(fallback);
+                } catch (Throwable ignored2) {
+                }
             }
         });
     }
@@ -200,11 +209,11 @@ public final class MusicFoxBridge {
             });
             return false;
         }
-        Uri contentUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", file);
-        Intent install = new Intent(Intent.ACTION_VIEW);
-        install.setDataAndType(contentUri, "application/vnd.android.package-archive");
-        install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
         try {
+            Uri contentUri = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", file);
+            Intent install = new Intent(Intent.ACTION_VIEW);
+            install.setDataAndType(contentUri, "application/vnd.android.package-archive");
+            install.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
             ctx.startActivity(install);
             return true;
         } catch (Throwable t) {

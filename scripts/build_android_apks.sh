@@ -78,6 +78,7 @@ echo "==> Building MusicFox Android ${VERSION} (versionName=${VER_NO_V} versionC
 
 LDFLAGS="-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=${VER_NO_V}"
 JNILIBS_DIR="${REPO_ROOT}/android/app/src/main/jniLibs"
+rm -rf "$JNILIBS_DIR"
 
 build_abi() {
   local abi="$1" goarch="$2" goarm="$3" triple="$4"
@@ -213,10 +214,13 @@ for variant in arm64-v8a armeabi-v7a x86 x86_64 universal; do
   rm -f "${final_apk}.idsig"
 done
 
+for variant in "${VARIANTS[@]}"; do
+  BADGING_DUMP="$("$AAPT2" dump badging "${DIST_DIR}/MusicFox-${VERSION}-android-${variant}.apk")"
+  echo "$BADGING_DUMP" | grep -q "package: name='com\.scluzlep\.musicfox'"
+  echo "$BADGING_DUMP" | grep -q "versionName='${VER_NO_V}'"
+done
+
 ARM64_APK="${DIST_DIR}/MusicFox-${VERSION}-android-arm64-v8a.apk"
-BADGING_DUMP="$("$AAPT2" dump badging "$ARM64_APK")"
-echo "$BADGING_DUMP" | grep -q "package: name='com\.scluzlep\.musicfox'"
-echo "$BADGING_DUMP" | grep -q "versionName='${VER_NO_V}'"
 
 MANIFEST_DUMP="$("$AAPT2" dump xmltree "$ARM64_APK" --file AndroidManifest.xml)"
 echo "$MANIFEST_DUMP" | grep -q 'androidx\.core\.content\.FileProvider'

@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"math"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -463,6 +464,9 @@ type App struct {
 	modalCardBlockTag   byte
 	queueScrimBlockTag  byte
 	queueDrawerBlockTag byte
+	ctxMenuCardBlockTag     byte
+	qualityMenuCardBlockTag byte
+	userMenuCardBlockTag    byte
 	lastFsPtrPos       f32.Point
 	lastPtrActivity    time.Time
 	ctxMenu            *trackMenuTarget
@@ -762,11 +766,14 @@ type App struct {
 	lastVolPopWidth        int
 	lastVolPopHeight       int
 	lastVolPopLabelW       int
+	lastVolPopLabelH       int
 	lastVolPopLabelBoxW    int
 	lastVolPopLabelCenterX float32
+	lastVolPopLabelCenterY float32
 	lastVolPopX            int
 	lastVolPopY            int
 	lastVolPopDown         bool
+	npVolTouchOpening      bool
 
 	// Cross-platform insets / mobile state
 	frameRawSize       image.Point
@@ -972,21 +979,32 @@ func Run(client *protocol.Client) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					cur := platformIsSystemDark()
-					sr, sg, sb, sok := platformSystemAccent()
-					newSysAc := color.NRGBA{R: sr, G: sg, B: sb, A: 255}
 					a.mu.Lock()
-					changed := cur != a.sysDark
-					if changed {
-						a.sysDark = cur
-					}
-					accentChanged := sok != a.sysAccentOK || (sok && a.sysAccent != newSysAc)
-					if accentChanged {
-						a.sysAccent = newSysAc
-						a.sysAccentOK = sok
-					}
 					isSysTheme := config.NormalizeTheme(a.snap.Theme) == "system"
 					isSysAccent := config.NormalizeAccentColor(a.snap.AccentColor) == "system"
+					a.mu.Unlock()
+					var cur bool
+					var sr, sg, sb uint8
+					var sok bool
+					if isSysTheme {
+						cur = platformIsSystemDark()
+					}
+					if isSysAccent {
+						sr, sg, sb, sok = platformSystemAccent()
+					}
+					newSysAc := color.NRGBA{R: sr, G: sg, B: sb, A: 255}
+					a.mu.Lock()
+					changed := false
+					if isSysTheme && cur != a.sysDark {
+						a.sysDark = cur
+						changed = true
+					}
+					accentChanged := false
+					if isSysAccent && (sok != a.sysAccentOK || (sok && a.sysAccent != newSysAc)) {
+						a.sysAccent = newSysAc
+						a.sysAccentOK = sok
+						accentChanged = true
+					}
 					a.mu.Unlock()
 					if (changed && isSysTheme) || (accentChanged && isSysAccent) {
 						w.Invalidate()
@@ -1021,6 +1039,7 @@ func Run(client *protocol.Client) {
 					os.Exit(0)
 				}
 			case app.ConfigEvent:
+				platformHandleViewEvent(a, e)
 				if modeChanged, sizeChanged, darkChanged := a.handleConfigEvent(e); modeChanged || sizeChanged || darkChanged {
 					w.Invalidate()
 				}
@@ -1587,9 +1606,9 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 	if curKind == routePlaylist && !npOpen && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !qrOpen {
 		filters = append(filters, key.Filter{Name: "F", Required: key.ModCtrl})
 	}
-	canConsumeBack := a.qualityMenuOpen || a.userMenuOpen || a.ctxMenu != nil || qrOpen ||
+	canConsumeBack := a.qualityMenuOpen || a.userMenuOpen || a.ctxMenu != nil || a.audioDeviceDropdownOpen || a.npBgDropdownOpen || qrOpen ||
 		a.fontPickerVisible || a.addTargetTrack != nil || a.createPlVisible || a.queueOpen ||
-		npOpen || a.isAnyEditorFocused(gtx) || a.playlistSearchQuery != "" || canBack
+		npOpen || a.isAnyEditorFocused(gtx) || (a.currentEntry().kind == routePlaylist && a.playlistSearchQuery != "") || canBack
 	if canConsumeBack {
 		filters = append(filters, key.Filter{Name: key.NameBack})
 	}
@@ -1658,6 +1677,10 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.userMenuOpen = false
 			case a.ctxMenu != nil:
 				a.ctxMenu = nil
+			case a.audioDeviceDropdownOpen:
+				a.audioDeviceDropdownOpen = false
+			case a.npBgDropdownOpen:
+				a.npBgDropdownOpen = false
 			case qrOpenNow:
 				a.closeQRModal()
 			case a.fontPickerVisible:
@@ -1672,7 +1695,7 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.mobNpShowLyrics = false
 			case npOpenNow:
 				a.setShowNowPlaying(false)
-			case gtx.Focused(&a.playlistSearchEditor) || a.playlistSearchQuery != "":
+			case gtx.Focused(&a.playlistSearchEditor) || (a.currentEntry().kind == routePlaylist && a.playlistSearchQuery != ""):
 				a.playlistSearchEditor.SetText("")
 				a.playlistSearchQuery = ""
 				a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
@@ -2215,6 +2238,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 				return layout.Dimensions{}
 			}
 			return layout.S.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = image.Point{}
 				return layout.Inset{Bottom: unit.Dp(78)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return drawBox(gtx, gtx.Dp(unit.Dp(8)), color.NRGBA{R: 185, G: 28, B: 28, A: 240}, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
 						return layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -2290,7 +2314,7 @@ func (a *App) applySnapshot(s protocol.PlayerSnapshot) {
 }
 
 func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
-	if s.Quitting && !a.applyingUpdate.Load() {
+	if (s.Quitting || (s.MiniMode && runtime.GOOS == "linux")) && !a.applyingUpdate.Load() {
 		a.syncWindowState(true)
 		os.Exit(0)
 	}
@@ -4689,13 +4713,13 @@ func (a *App) applyDownloadedUpdate() {
 				cancel()
 			}
 		})
-		if err != nil {
-			a.applyingUpdate.Store(false)
-		}
+		a.applyingUpdate.Store(false)
 		a.mu.Lock()
 		a.updateApplying = false
 		if err != nil {
 			a.updateStatus = ""
+		} else {
+			a.updateStatus = "已调起系统安装器，请按提示完成安装"
 		}
 		a.mu.Unlock()
 		if err != nil {

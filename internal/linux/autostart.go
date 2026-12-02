@@ -30,14 +30,47 @@ func IsAutoStartEnabledFor(coreExe string) bool {
 	if err != nil {
 		return false
 	}
-	content := string(raw)
-	if strings.Contains(content, "Hidden=true") || strings.Contains(content, "X-GNOME-Autostart-enabled=false") {
-		return false
+	inEntry := false
+	hasExec := false
+	execMatch := false
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inEntry = strings.EqualFold(line, "[Desktop Entry]")
+			continue
+		}
+		if !inEntry {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key := strings.TrimSpace(k)
+		val := strings.TrimSpace(v)
+		switch key {
+		case "Hidden":
+			if strings.EqualFold(val, "true") {
+				return false
+			}
+		case "X-GNOME-Autostart-enabled":
+			if strings.EqualFold(val, "false") {
+				return false
+			}
+		case "Exec":
+			hasExec = true
+			if coreExe != "" && (strings.Contains(val, coreExe) || strings.Contains(val, "musicfox-core")) {
+				execMatch = true
+			}
+		}
 	}
 	if coreExe != "" {
-		return strings.Contains(content, coreExe) || strings.Contains(content, "musicfox-core")
+		return execMatch
 	}
-	return true
+	return hasExec
 }
 
 func SetAutoStart(enable bool, coreExe string) error {

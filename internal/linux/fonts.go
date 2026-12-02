@@ -105,7 +105,7 @@ func ResolveOverlayFonts(family string, weight int) (reg, bold *sfnt.Font) {
 		}
 	}
 	if reg == nil {
-		for _, cand := range []struct {
+		cands := []struct {
 			path string
 			idx  int
 		}{
@@ -114,8 +114,14 @@ func ResolveOverlayFonts(family string, weight int) (reg, bold *sfnt.Font) {
 			{"/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 2},
 			{"/usr/share/fonts/truetype/wqy/wqy-microhei.ttc", 0},
 			{"/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc", 0},
-			{filepath.Join(os.Getenv("HOME"), ".local/share/fonts/NotoSansCJK-Regular.ttc"), 0},
-		} {
+		}
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			cands = append(cands, struct {
+				path string
+				idx  int
+			}{filepath.Join(home, ".local/share/fonts/NotoSansCJK-Regular.ttc"), 0})
+		}
+		for _, cand := range cands {
 			if f := overlaydraw.LoadFontSFNT(cand.path, cand.idx); f != nil {
 				reg = f
 				break

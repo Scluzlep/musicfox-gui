@@ -170,10 +170,14 @@ func (m *MPRISController) Close() {
 }
 
 func (m *MPRISController) UpdateTrack(id int64, title, artist, album, picURL string) {
-	if m == nil || m.props == nil {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	if m.closed || m.props == nil {
+		m.mu.Unlock()
+		return
+	}
 	changed := m.trackID != id || m.title != title || m.artist != artist || m.album != album || m.picURL != picURL
 	m.trackID = id
 	m.title = title
@@ -181,19 +185,24 @@ func (m *MPRISController) UpdateTrack(id int64, title, artist, album, picURL str
 	m.album = album
 	m.picURL = picURL
 	durMs := m.durMs
+	props := m.props
 	m.mu.Unlock()
 	if !changed {
 		return
 	}
 	meta := buildMPRISMetadata(id, title, artist, album, picURL, durMs)
-	m.props.SetMust(mprisIfacePlayer, "Metadata", meta)
+	_ = props.Set(mprisIfacePlayer, "Metadata", dbus.MakeVariant(meta))
 }
 
 func (m *MPRISController) UpdatePlayback(playing bool, posMs, durMs int64) {
-	if m == nil || m.props == nil {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
+	if m.closed || m.props == nil {
+		m.mu.Unlock()
+		return
+	}
 	prevPlaying := m.playing
 	prevDur := m.durMs
 	prevPos := m.posMs
@@ -202,41 +211,48 @@ func (m *MPRISController) UpdatePlayback(playing bool, posMs, durMs int64) {
 	m.playing = playing
 	m.posMs = posMs
 	m.durMs = durMs
+	props := m.props
+	conn := m.conn
 	m.mu.Unlock()
 
-	m.props.SetMust(mprisIfacePlayer, "Position", posMs*1000)
+	_ = props.Set(mprisIfacePlayer, "Position", dbus.MakeVariant(posMs*1000))
 	if playing != prevPlaying || id == 0 {
-		m.props.SetMust(mprisIfacePlayer, "PlaybackStatus", playbackStatusString(id, playing))
+		_ = props.Set(mprisIfacePlayer, "PlaybackStatus", dbus.MakeVariant(playbackStatusString(id, playing)))
 	}
 	if durMs != prevDur && id != 0 {
-		m.props.SetMust(mprisIfacePlayer, "Metadata", buildMPRISMetadata(id, title, artist, album, picURL, durMs))
+		_ = props.Set(mprisIfacePlayer, "Metadata", dbus.MakeVariant(buildMPRISMetadata(id, title, artist, album, picURL, durMs)))
 	}
-	if abs64(posMs-prevPos) > 1500 && m.conn != nil {
-		_ = m.conn.Emit(mprisPath, mprisIfacePlayer+".Seeked", posMs*1000)
+	if abs64(posMs-prevPos) > 1500 && conn != nil {
+		_ = conn.Emit(mprisPath, mprisIfacePlayer+".Seeked", posMs*1000)
 	}
 }
 
 func (m *MPRISController) UpdateShell(st ShellState) {
-	if m == nil || m.props == nil {
+	if m == nil {
 		return
 	}
 	m.UpdateTrack(st.TrackID, st.TrackName, st.Artist, st.Album, st.PicURL)
 	m.UpdatePlayback(st.Playing, st.PositionMs, st.DurationMs)
 
 	m.mu.Lock()
+	if m.closed || m.props == nil {
+		m.mu.Unlock()
+		return
+	}
 	volChanged := m.volume != st.Volume
 	modeChanged := m.playMode != st.PlayMode
 	m.volume = st.Volume
 	m.playMode = st.PlayMode
+	props := m.props
 	m.mu.Unlock()
 
 	if volChanged {
-		m.props.SetMust(mprisIfacePlayer, "Volume", st.Volume)
+		_ = props.Set(mprisIfacePlayer, "Volume", dbus.MakeVariant(st.Volume))
 	}
 	if modeChanged {
 		loopStr, shuffle := playModeToMPRIS(st.PlayMode)
-		m.props.SetMust(mprisIfacePlayer, "LoopStatus", loopStr)
-		m.props.SetMust(mprisIfacePlayer, "Shuffle", shuffle)
+		_ = props.Set(mprisIfacePlayer, "LoopStatus", dbus.MakeVariant(loopStr))
+		_ = props.Set(mprisIfacePlayer, "Shuffle", dbus.MakeVariant(shuffle))
 	}
 }
 

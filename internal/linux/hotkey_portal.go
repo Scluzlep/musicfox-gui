@@ -35,6 +35,7 @@ type PortalHotkeyManager struct {
 	conn        *dbus.Conn
 	sessionPath dbus.ObjectPath
 	stopCh      chan struct{}
+	rebindCh    chan struct{}
 	done        chan struct{}
 }
 
@@ -46,11 +47,12 @@ func StartPortalHotkeys(cfg config.Config, cb ActionCallbacks) (*PortalHotkeyMan
 		return nil, err
 	}
 	p := &PortalHotkeyManager{
-		hotkeys: cfg.Hotkeys,
-		cb:      cb,
-		conn:    conn,
-		stopCh:  make(chan struct{}),
-		done:    make(chan struct{}),
+		hotkeys:  cfg.Hotkeys,
+		cb:       cb,
+		conn:     conn,
+		stopCh:   make(chan struct{}),
+		rebindCh: make(chan struct{}, 1),
+		done:     make(chan struct{}),
 	}
 	go p.run()
 	return p, nil
@@ -61,8 +63,16 @@ func (p *PortalHotkeyManager) ApplyConfig(cfg config.Config) {
 		return
 	}
 	p.mu.Lock()
+	changed := p.hotkeys != cfg.Hotkeys
 	p.hotkeys = cfg.Hotkeys
+	canRebind := changed && !p.closed && p.sessionPath != ""
 	p.mu.Unlock()
+	if canRebind {
+		select {
+		case p.rebindCh <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (p *PortalHotkeyManager) SetSuspended(suspended bool) {
@@ -140,9 +150,12 @@ func (p *PortalHotkeyManager) run() {
 	hk := p.hotkeys
 	p.mu.Unlock()
 
-	bindTok := fmt.Sprintf("musicfox_bind_%d_%d", pid, time.Now().UnixNano())
-	shortcuts := buildPortalShortcuts(hk)
-	if len(shortcuts) > 0 {
+	rebindNow := func(hkCfg config.HotkeysConfig) {
+		bindTok := fmt.Sprintf("musicfox_bind_%d_%d", pid, time.Now().UnixNano())
+		shortcuts := buildPortalShortcuts(hkCfg)
+		if len(shortcuts) == 0 {
+			return
+		}
 		var bindReq dbus.ObjectPath
 		_ = obj.Call(portalIface+".BindShortcuts", 0, sessPath, shortcuts, "", map[string]dbus.Variant{
 			"handle_token": dbus.MakeVariant(bindTok),
@@ -151,11 +164,20 @@ func (p *PortalHotkeyManager) run() {
 			_, _ = p.waitPortalResponse(sigCh, bindReq)
 		}
 	}
+	rebindNow(hk)
 
 	for {
 		select {
 		case <-p.stopCh:
 			return
+		case <-p.rebindCh:
+			p.mu.Lock()
+			nextHK := p.hotkeys
+			closed := p.closed
+			p.mu.Unlock()
+			if !closed {
+				rebindNow(nextHK)
+			}
 		case sig, open := <-sigCh:
 			if !open || sig == nil {
 				return
@@ -178,7 +200,7 @@ func (p *PortalHotkeyManager) run() {
 }
 
 func (p *PortalHotkeyManager) waitPortalResponse(sigCh <-chan *dbus.Signal, reqPath dbus.ObjectPath) (dbus.ObjectPath, bool) {
-	timer := time.NewTimer(3 * time.Second)
+	timer := time.NewTimer(60 * time.Second)
 	defer timer.Stop()
 	for {
 		select {
@@ -297,6 +319,14 @@ func vkToXDGKeyName(vk uint32) string {
 	switch vk {
 	case 0x20:
 		return "space"
+	case 0x21:
+		return "Page_Up"
+	case 0x22:
+		return "Page_Down"
+	case 0x23:
+		return "End"
+	case 0x24:
+		return "Home"
 	case 0x25:
 		return "Left"
 	case 0x26:
@@ -305,6 +335,8 @@ func vkToXDGKeyName(vk uint32) string {
 		return "Right"
 	case 0x28:
 		return "Down"
+	case 0x2E:
+		return "Delete"
 	case 0x0D:
 		return "Return"
 	case 0xBA:
@@ -319,10 +351,14 @@ func vkToXDGKeyName(vk uint32) string {
 		return "period"
 	case 0xBF:
 		return "slash"
+	case 0xC0:
+		return "grave"
 	case 0xDB:
 		return "bracketleft"
 	case 0xDD:
 		return "bracketright"
+	case 0xDE:
+		return "apostrophe"
 	}
 	return ""
 }

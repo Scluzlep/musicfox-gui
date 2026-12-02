@@ -117,8 +117,20 @@ func extractExePathFromCommand(raw, expectedExeName string) string {
 		if idx := strings.LastIndex(exe, ","); idx > 0 && strings.LastIndexAny(exe, `/\`) < idx {
 			exe = exe[:idx]
 		}
-		if idx := strings.Index(strings.ToLower(exe), ".exe"); idx >= 0 {
-			exe = exe[:idx+4]
+		lower := strings.ToLower(exe)
+		searchFrom := 0
+		for searchFrom < len(lower) {
+			rel := strings.Index(lower[searchFrom:], ".exe")
+			if rel < 0 {
+				break
+			}
+			idx := searchFrom + rel
+			after := idx + 4
+			if after == len(exe) || exe[after] == ' ' || exe[after] == '\t' || exe[after] == ',' {
+				exe = exe[:after]
+				break
+			}
+			searchFrom = after
 		}
 	}
 	exe = strings.TrimSpace(strings.Trim(exe, `"`))
@@ -495,7 +507,7 @@ func stopRunningDaemon(absInstallDir string) {
 		}
 		addr := strings.TrimSpace(info.Addr)
 		token := strings.TrimSpace(info.Token)
-		if addr == "" || token == "" {
+		if addr == "" || token == "" || !config.IsLoopbackAddr(addr) {
 			continue
 		}
 		req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/api/control", bytes.NewReader([]byte(`{"action":"quit"}`)))

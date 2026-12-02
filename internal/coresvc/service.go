@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -103,8 +104,10 @@ type coreService struct {
 	token        string
 	addr         string
 	server       *http.Server
-	quitOnce     sync.Once
-	quitCh       chan struct{}
+	quitOnce       sync.Once
+	quitCh         chan struct{}
+	stopTickerOnce sync.Once
+	stopTickerCh   chan struct{}
 
 	user             *protocol.UserProfile
 	qm               playbackQueue
@@ -313,8 +316,9 @@ func startService(opts Options, flags coreFlags, drv PlatformDriver) (*Instance,
 		drv:         drv,
 		embedded:    opts.Embedded,
 		token:       config.NewToken(),
-		quitCh:      make(chan struct{}),
-		subscribers: make(map[chan protocol.PlayerSnapshot]struct{}),
+		quitCh:       make(chan struct{}),
+		stopTickerCh: make(chan struct{}),
+		subscribers:  make(map[chan protocol.PlayerSnapshot]struct{}),
 		qm:          playbackQueue{activeIdx: -1},
 		queueVer:    1,
 		sysVolPct:   -1,
@@ -435,6 +439,14 @@ func (s *coreService) cleanup() {
 	s.broadcast(snap)
 	time.Sleep(80 * time.Millisecond)
 
+	if s.stopTickerCh != nil {
+		s.stopTickerOnce.Do(func() {
+			close(s.stopTickerCh)
+		})
+	}
+	if s.player != nil {
+		s.player.Close()
+	}
 	if s.drv != nil {
 		s.drv.CloseShell()
 	}
@@ -445,7 +457,6 @@ func (s *coreService) cleanup() {
 		}
 	}
 
-	s.player.Close()
 	s.flushQueueSave()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_ = s.server.Shutdown(ctx)
@@ -744,6 +755,8 @@ func (s *coreService) tickerLoop() {
 	for {
 		select {
 		case <-s.quitCh:
+			return
+		case <-s.stopTickerCh:
 			return
 		case <-ticker.C:
 			s.maybePollAudioEnv()
@@ -1533,6 +1546,10 @@ func (s *coreService) openUIWithRoute(route string) {
 		return
 	}
 	if s.uiOpening || (s.uiPid != 0 && time.Since(s.uiStartedAt) < 2500*time.Millisecond) {
+		s.uiMu.Unlock()
+		return
+	}
+	if runtime.GOOS != "windows" && (s.uiPid != 0 || s.hasSubscribers()) {
 		s.uiMu.Unlock()
 		return
 	}

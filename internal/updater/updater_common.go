@@ -1,7 +1,11 @@
 package updater
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +23,14 @@ import (
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
+)
+
+const maxChecksumsBytes = 128 << 10
+
+var (
+	maxArchiveEntries    = 4096
+	maxArchiveEntryBytes = int64(256 << 20)
+	maxArchiveTotalBytes = int64(768 << 20)
 )
 
 const (
@@ -61,14 +73,16 @@ func resolveUpdateDir() string {
 
 // ReleaseInfo describes a GitHub release and its selected downloadable asset.
 type ReleaseInfo struct {
-	TagName   string
-	Name      string
-	Body      string
-	HTMLURL   string
-	AssetName string
-	AssetURL  string
-	AssetSize int64
-	ViaProxy  string
+	TagName      string
+	Name         string
+	Body         string
+	HTMLURL      string
+	AssetName    string
+	AssetURL     string
+	AssetSize    int64
+	AssetSHA256  string
+	ChecksumsURL string
+	ViaProxy     string
 }
 
 // DownloadProgress reports streaming download progress.
@@ -219,6 +233,7 @@ type githubAsset struct {
 	Name               string `json:"name"`
 	BrowserDownloadURL string `json:"browser_download_url"`
 	Size               int64  `json:"size"`
+	Digest             string `json:"digest"`
 }
 
 // CheckLatest checks GitHub for the latest release, trying any detected proxy first
@@ -228,10 +243,13 @@ func CheckLatest(ctx context.Context, currentVersion string, isPortable bool, fa
 }
 
 func checkLatestFromURL(ctx context.Context, apiURL, currentVersion string, isPortable bool, fallbackProxy string) (*ReleaseInfo, bool, error) {
+	if err := validateUpdateURL(apiURL, isLoopbackURL(apiURL)); err != nil {
+		return nil, false, err
+	}
 	var rel githubRelease
 	var usedVia string
 
-	err := doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), checkHeaderTimeout, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
+	err := doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), checkHeaderTimeout, apiURL, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
 		reqCtx := attemptCtx
 		if isProxy {
 			var cancel context.CancelFunc
@@ -271,15 +289,36 @@ func checkLatestFromURL(ctx context.Context, apiURL, currentVersion string, isPo
 	}
 
 	asset := selectReleaseAsset(rel.Assets, isPortable)
+	var checksumsURL string
+	for _, a := range rel.Assets {
+		if strings.EqualFold(strings.TrimSpace(a.Name), "SHA256SUMS.txt") {
+			checksumsURL = strings.TrimSpace(a.BrowserDownloadURL)
+			break
+		}
+	}
 	info := &ReleaseInfo{
-		TagName:   rel.TagName,
-		Name:      rel.Name,
-		Body:      rel.Body,
-		HTMLURL:   rel.HTMLURL,
-		AssetName: asset.Name,
-		AssetURL:  asset.BrowserDownloadURL,
-		AssetSize: asset.Size,
-		ViaProxy:  usedVia,
+		TagName:      rel.TagName,
+		Name:         rel.Name,
+		Body:         rel.Body,
+		HTMLURL:      rel.HTMLURL,
+		AssetName:    asset.Name,
+		AssetURL:     asset.BrowserDownloadURL,
+		AssetSize:    asset.Size,
+		AssetSHA256:  normalizeSHA256(asset.Digest),
+		ChecksumsURL: checksumsURL,
+		ViaProxy:     usedVia,
+	}
+	if !isLoopbackURL(apiURL) {
+		if info.AssetURL != "" {
+			if err := validateUpdateURL(info.AssetURL, false); err != nil {
+				return nil, false, fmt.Errorf("invalid release asset URL: %w", err)
+			}
+		}
+		if info.ChecksumsURL != "" {
+			if err := validateUpdateURL(info.ChecksumsURL, false); err != nil {
+				return nil, false, fmt.Errorf("invalid checksums URL: %w", err)
+			}
+		}
 	}
 	if info.HTMLURL == "" {
 		info.HTMLURL = ReleasesPageURL
@@ -298,6 +337,10 @@ func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, 
 	if err != nil {
 		return "", err
 	}
+	expectedSHA256, err := resolveExpectedSHA256(ctx, info, safeName, fallbackProxy)
+	if err != nil {
+		return "", err
+	}
 
 	updateDir := resolveUpdateDir()
 	if err := os.MkdirAll(updateDir, 0o755); err != nil {
@@ -306,8 +349,8 @@ func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, 
 	finalPath := filepath.Join(updateDir, safeName)
 	partPath := finalPath + ".part"
 
-	err = doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), downloadHeaderTimeout, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
-		return downloadAttempt(attemptCtx, client, via, isProxy, info, safeName, partPath, finalPath, onProgress)
+	err = doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), downloadHeaderTimeout, info.AssetURL, func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error {
+		return downloadAttempt(attemptCtx, client, via, isProxy, info, safeName, expectedSHA256, partPath, finalPath, onProgress)
 	})
 	if err != nil {
 		return "", err
@@ -362,6 +405,7 @@ func downloadAttempt(
 	isProxy bool,
 	info ReleaseInfo,
 	safeName string,
+	expectedSHA256 string,
 	partPath string,
 	finalPath string,
 	onProgress func(DownloadProgress),
@@ -425,6 +469,8 @@ func downloadAttempt(
 	buf := make([]byte, 32*1024)
 	var downloaded int64
 	lastReport := time.Time{}
+	hasher := sha256.New()
+	dst := io.MultiWriter(f, hasher)
 
 	emitProgress := func(force bool) {
 		if onProgress == nil {
@@ -453,7 +499,7 @@ func downloadAttempt(
 	for {
 		n, readErr := body.Read(buf)
 		if n > 0 {
-			if _, wErr := f.Write(buf[:n]); wErr != nil {
+			if _, wErr := dst.Write(buf[:n]); wErr != nil {
 				cleanupPart()
 				return fmt.Errorf("write part file: %w", wErr)
 			}
@@ -477,6 +523,13 @@ func downloadAttempt(
 	if info.AssetSize > 0 && downloaded != info.AssetSize {
 		_ = os.Remove(partPath)
 		return fmt.Errorf("downloaded size mismatch: got %d, want %d", downloaded, info.AssetSize)
+	}
+	if expectedSHA256 != "" {
+		gotSHA := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(gotSHA, expectedSHA256) {
+			_ = os.Remove(partPath)
+			return fmt.Errorf("sha256 checksum mismatch for %s: got %s, want %s", safeName, gotSHA, expectedSHA256)
+		}
 	}
 	if err := verifyAssetMagic(partPath, safeName); err != nil {
 		_ = os.Remove(partPath)
@@ -544,12 +597,172 @@ func verifyAssetMagic(filePath, fileName string) error {
 	return nil
 }
 
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isAllowedGitHubHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" {
+		return false
+	}
+	return h == "api.github.com" ||
+		h == "github.com" ||
+		h == "githubusercontent.com" ||
+		strings.HasSuffix(h, ".githubusercontent.com") ||
+		h == "githubassets.com" ||
+		strings.HasSuffix(h, ".githubassets.com")
+}
+
+func validateUpdateURL(raw string, allowLoopbackHTTP bool) error {
+	trimmed := strings.TrimSpace(raw)
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return fmt.Errorf("invalid update URL: %q", raw)
+	}
+	if isLoopbackURL(trimmed) {
+		if !allowLoopbackHTTP {
+			return fmt.Errorf("loopback update URL rejected: %q", raw)
+		}
+		return nil
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return fmt.Errorf("non-https update URL rejected: %q", raw)
+	}
+	if !isAllowedGitHubHost(u.Hostname()) {
+		return fmt.Errorf("untrusted update host %q", u.Hostname())
+	}
+	return nil
+}
+
+func newRedirectChecker(initialURL string) func(req *http.Request, via []*http.Request) error {
+	allowLoopbackHTTP := isLoopbackURL(initialURL)
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		for _, prev := range via {
+			if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+				return fmt.Errorf("refusing https to %s downgrade redirect", req.URL.Scheme)
+			}
+		}
+		return validateUpdateURL(req.URL.String(), allowLoopbackHTTP)
+	}
+}
+
+func normalizeSHA256(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	s = strings.TrimPrefix(s, "sha256:")
+	if len(s) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(s); err != nil {
+		return ""
+	}
+	return s
+}
+
+func parseSHA256Sums(data []byte, fileName string) (string, error) {
+	scanner := bufio.NewScanner(bytes.NewReader(data))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		sepIdx := strings.IndexAny(line, " \t")
+		if sepIdx <= 0 {
+			continue
+		}
+		hashHex := normalizeSHA256(line[:sepIdx])
+		if hashHex == "" {
+			continue
+		}
+		namePart := strings.TrimSpace(line[sepIdx+1:])
+		namePart = strings.TrimPrefix(namePart, "*")
+		namePart = strings.TrimPrefix(namePart, "./")
+		if namePart == fileName {
+			return hashHex, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", fmt.Errorf("parse SHA256SUMS.txt: %w", err)
+	}
+	return "", fmt.Errorf("sha256 checksum for %q not found in SHA256SUMS.txt", fileName)
+}
+
+func resolveExpectedSHA256(ctx context.Context, info ReleaseInfo, safeName, fallbackProxy string) (string, error) {
+	assetLoopback := isLoopbackURL(info.AssetURL)
+	if err := validateUpdateURL(info.AssetURL, assetLoopback); err != nil {
+		return "", err
+	}
+	if directHash := normalizeSHA256(info.AssetSHA256); directHash != "" {
+		return directHash, nil
+	}
+	csURL := strings.TrimSpace(info.ChecksumsURL)
+	if csURL == "" {
+		if assetLoopback {
+			return "", nil
+		}
+		return "", errors.New("refusing unverified update download: missing SHA256 checksum")
+	}
+	allowChecksumsLoopback := assetLoopback && isLoopbackURL(csURL)
+	if err := validateUpdateURL(csURL, allowChecksumsLoopback); err != nil {
+		return "", fmt.Errorf("invalid checksums URL: %w", err)
+	}
+	var sumBytes []byte
+	err := doWithProxyFallback(ctx, DetectProxyURL(fallbackProxy), checkHeaderTimeout, csURL, func(attemptCtx context.Context, client *http.Client, _ string, isProxy bool) error {
+		reqCtx := attemptCtx
+		if isProxy {
+			var cancel context.CancelFunc
+			reqCtx, cancel = context.WithTimeout(attemptCtx, proxyMetadataTimeout)
+			defer cancel()
+		}
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, csURL, nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("User-Agent", RepoName+"-updater")
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("checksums fetch HTTP %d", resp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumsBytes+1))
+		if err != nil {
+			return fmt.Errorf("read SHA256SUMS.txt: %w", err)
+		}
+		if len(data) > maxChecksumsBytes {
+			return fmt.Errorf("SHA256SUMS.txt exceeds max size %d bytes", maxChecksumsBytes)
+		}
+		sumBytes = data
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return parseSHA256Sums(sumBytes, safeName)
+}
+
 func doWithProxyFallback(
 	ctx context.Context,
 	proxyRaw string,
 	headerTimeout time.Duration,
+	initialURL string,
 	fn func(attemptCtx context.Context, client *http.Client, via string, isProxy bool) error,
 ) error {
+	redirectFn := newRedirectChecker(initialURL)
 	var proxyErr error
 	if proxyRaw != "" {
 		if u, err := url.Parse(proxyRaw); err == nil && u.Scheme != "" && u.Host != "" {
@@ -561,7 +774,8 @@ func doWithProxyFallback(
 			}
 			defer proxyTransport.CloseIdleConnections()
 			client := &http.Client{
-				Transport: proxyTransport,
+				Transport:     proxyTransport,
+				CheckRedirect: redirectFn,
 			}
 			proxyErr = fn(ctx, client, "代理 ("+u.Host+")", true)
 			if proxyErr == nil {
@@ -581,7 +795,8 @@ func doWithProxyFallback(
 	}
 	defer directTransport.CloseIdleConnections()
 	directClient := &http.Client{
-		Transport: directTransport,
+		Transport:     directTransport,
+		CheckRedirect: redirectFn,
 	}
 	if err := fn(ctx, directClient, "直连", false); err != nil {
 		if proxyErr != nil {

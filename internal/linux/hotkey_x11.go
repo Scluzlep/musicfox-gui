@@ -4,6 +4,7 @@ package linux
 
 /*
 #cgo linux pkg-config: x11
+#include <errno.h>
 #include <poll.h>
 #include <X11/Xlib.h>
 #include <X11/keysym.h>
@@ -17,7 +18,10 @@ static int mf_x11_poll_hk(int fd0, int fd1) {
 	fds[1].events = POLLIN;
 	fds[1].revents = 0;
 	int rc = poll(fds, 2, 250);
-	if (rc <= 0) return 0;
+	if (rc < 0) return (errno == EINTR) ? 0 : -1;
+	if (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) return -1;
+	if (fds[1].revents & (POLLERR | POLLNVAL)) return -1;
+	if (rc == 0) return 0;
 	int mask = 0;
 	if (fds[0].revents & POLLIN) mask |= 1;
 	if (fds[1].revents & POLLIN) mask |= 2;
@@ -214,6 +218,9 @@ func (h *X11HotkeyManager) runLoop(ready chan<- error) {
 		}
 
 		mask := C.mf_x11_poll_hk(xFd, wakeFd)
+		if mask < 0 {
+			return
+		}
 		if mask&2 != 0 {
 			_, _ = h.wakeR.Read(drain)
 		}
@@ -278,6 +285,14 @@ func vkToX11KeySym(vk uint32) C.KeySym {
 	switch vk {
 	case 0x20:
 		return C.XK_space
+	case 0x21:
+		return C.XK_Page_Up
+	case 0x22:
+		return C.XK_Page_Down
+	case 0x23:
+		return C.XK_End
+	case 0x24:
+		return C.XK_Home
 	case 0x25:
 		return C.XK_Left
 	case 0x26:
@@ -286,6 +301,8 @@ func vkToX11KeySym(vk uint32) C.KeySym {
 		return C.XK_Right
 	case 0x28:
 		return C.XK_Down
+	case 0x2E:
+		return C.XK_Delete
 	case 0x0D:
 		return C.XK_Return
 	case 0xBA:
@@ -300,10 +317,14 @@ func vkToX11KeySym(vk uint32) C.KeySym {
 		return C.XK_period
 	case 0xBF:
 		return C.XK_slash
+	case 0xC0:
+		return C.XK_grave
 	case 0xDB:
 		return C.XK_bracketleft
 	case 0xDD:
 		return C.XK_bracketright
+	case 0xDE:
+		return C.XK_apostrophe
 	}
 	return 0
 }

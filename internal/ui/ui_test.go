@@ -1274,6 +1274,9 @@ func TestWindowControlsLockedAcrossRoutesAndNowPlaying(t *testing.T) {
 }
 
 func TestVolumePopoverPercentCentered(t *testing.T) {
+	if _, ok := ensureBarlowFaces(); !ok {
+		t.Fatal("expected embedded Barlow faces to load cleanly")
+	}
 	a := newHeadlessTestApp()
 	a.showNowPlaying = true
 	a.npAnim = 1
@@ -1282,7 +1285,28 @@ func TestVolumePopoverPercentCentered(t *testing.T) {
 
 	var r input.Router
 	now := time.Now()
-	for _, vol := range []float64{0.40, 0.0, 1.0} {
+	assertCenteredMetrics := func(label string, pxPerDp float32) {
+		t.Helper()
+		if a.lastVolPopWidth <= 0 || a.lastVolPopHeight <= 0 {
+			t.Fatalf("%s: expected non-zero volume capsule size, got %dx%d", label, a.lastVolPopWidth, a.lastVolPopHeight)
+		}
+		if a.lastVolPopLabelBoxW <= 0 || a.lastVolPopLabelW > a.lastVolPopLabelBoxW {
+			t.Fatalf("%s: label width %d exceeds allocated right label box %d (would clip/truncate)", label, a.lastVolPopLabelW, a.lastVolPopLabelBoxW)
+		}
+		if a.lastVolPopLabelH <= 0 || a.lastVolPopLabelH > a.lastVolPopHeight*2/3 {
+			t.Fatalf("%s: expected natural label height <= 2/3 capsule (%d), got %d (Min.Y stretched?)", label, a.lastVolPopHeight*2/3, a.lastVolPopLabelH)
+		}
+		popMidY := float32(a.lastVolPopHeight) * 0.5
+		if math.Abs(float64(a.lastVolPopLabelCenterY-popMidY)) > float64(1.0*pxPerDp) {
+			t.Fatalf("%s: expected vertical label center ~%.2f within %.1fpx of capsule midline, got %.2f (popH=%d, lblH=%d)",
+				label, popMidY, pxPerDp, a.lastVolPopLabelCenterY, a.lastVolPopHeight, a.lastVolPopLabelH)
+		}
+		if a.lastVolPopLabelCenterX <= float32(a.lastVolPopWidth)*0.65 || a.lastVolPopLabelCenterX >= float32(a.lastVolPopWidth) {
+			t.Fatalf("%s: expected right-aligned label center X within capsule right side, got %.2f (popW=%d)", label, a.lastVolPopLabelCenterX, a.lastVolPopWidth)
+		}
+	}
+
+	for _, vol := range []float64{0.38, 0.40, 0.0, 1.0} {
 		a.snap.Volume = vol
 		a.volFloat.Value = float32(vol)
 		now = now.Add(16 * time.Millisecond)
@@ -1294,13 +1318,29 @@ func TestVolumePopoverPercentCentered(t *testing.T) {
 		if !a.lastVolPopDown || a.lastVolPopY <= 0 {
 			t.Fatalf("expected normal 1120x740 window (bottomSpace=%d) to open downward (down=%v popY=%d)", a.npBottomSpacePx, a.lastVolPopDown, a.lastVolPopY)
 		}
-		if a.lastVolPopLabelBoxW <= 0 || a.lastVolPopLabelW > a.lastVolPopLabelBoxW {
-			t.Fatalf("vol=%.2f: label width %d exceeds allocated right label box %d (would clip/truncate)", vol, a.lastVolPopLabelW, a.lastVolPopLabelBoxW)
-		}
-		if a.lastVolPopLabelCenterX <= float32(a.lastVolPopWidth)*0.65 || a.lastVolPopLabelCenterX >= float32(a.lastVolPopWidth) {
-			t.Fatalf("vol=%.2f: expected right-aligned label center X within capsule right side, got %.2f (popW=%d)", vol, a.lastVolPopLabelCenterX, a.lastVolPopWidth)
-		}
+		assertCenteredMetrics(fmt.Sprintf("desktop 1x vol=%.2f", vol), 1)
 	}
+
+	// Pad viewport (1024x768) at 1x and 2x HiDPI must also center percentage text vertically.
+	a.snap.Volume = 0.38
+	a.volFloat.Value = 0.38
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 1024, 768)
+	assertCenteredMetrics("pad 1024x768 1x", 1)
+
+	var ops2x op.Ops
+	now = now.Add(16 * time.Millisecond)
+	gtx2x := layout.Context{
+		Ops:         &ops2x,
+		Source:      r.Source(),
+		Now:         now,
+		Metric:      unit.Metric{PxPerDp: 2, PxPerSp: 2},
+		Constraints: layout.Exact(image.Pt(2048, 1536)),
+	}
+	a.handleGlobalKeys(gtx2x)
+	a.renderFrame(gtx2x)
+	r.Frame(&ops2x)
+	assertCenteredMetrics("pad 1024x768dp 2x", 2)
 
 	// Short window (860x580 -> bottom space < 46dp): capsule must flip upward.
 	now = now.Add(16 * time.Millisecond)
@@ -2905,6 +2945,163 @@ func TestHorizontalVolumePopoverInteractionAndBounds(t *testing.T) {
 	if a.lastVolPopDown || a.lastVolPopY >= 0 {
 		t.Fatalf("expected npBottomSpacePx=45 (<46) to flip upward, got down=%v y=%d", a.lastVolPopDown, a.lastVolPopY)
 	}
+}
+
+func TestPadTouchVolumePopoverOpenSlideAndMute(t *testing.T) {
+	volCh := make(chan float64, 16)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		var cr protocol.ControlRequest
+		if req.Method == http.MethodPost && json.NewDecoder(req.Body).Decode(&cr) == nil && cr.Action == "volume" {
+			volCh <- cr.Volume
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.showNowPlaying = true
+	a.npAnim = 1
+	a.snap.Volume = 0.50
+	a.volFloat.Value = 0.50
+
+	var r input.Router
+	now := time.Now()
+	drawTransport := func(t time.Time, bottomSpacePx int) {
+		a.npBottomSpacePx = bottomSpacePx
+		var ops op.Ops
+		v := a.snapshotView()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      r.Source(),
+			Now:         t,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(360, 200)),
+		}
+		tOff := op.Offset(image.Pt(0, 60)).Push(gtx.Ops)
+		cGtx := gtx
+		cGtx.Constraints = layout.Exact(image.Pt(360, 46))
+		a.layoutNpTransport(cGtx, v, color.NRGBA{R: 255, G: 255, B: 255, A: 255}, color.NRGBA{R: 200, G: 200, B: 200, A: 200}, color.NRGBA{R: 255, G: 255, B: 255, A: 30}, 360)
+		tOff.Pop()
+		r.Frame(&ops)
+	}
+
+	// Discover btnNpMute bounds using Mouse move, then reset hover state completely.
+	drawTransport(now, 64)
+	minX, maxX := -1, -1
+	for x := 0; x < 360; x++ {
+		now = now.Add(time.Millisecond)
+		r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(float32(x)+0.5, 75), PointerID: 1})
+		drawTransport(now, 64)
+		if a.btnNpMute.Hovered() {
+			if minX < 0 {
+				minX = x
+			}
+			maxX = x + 1
+		}
+	}
+	if minX < 0 {
+		t.Fatalf("failed to locate btnNpMute hit box")
+	}
+	muteX := float32(minX+maxX) * 0.5
+
+	// Clear pointer hover & wait past hover linger so capsule starts closed.
+	r.Queue(pointer.Event{Kind: pointer.Leave, Source: pointer.Mouse, Position: f32.Pt(0, 0), PointerID: 1})
+	now = now.Add(2 * time.Second)
+	for i := 0; i < 40; i++ {
+		now = now.Add(16 * time.Millisecond)
+		drawTransport(now, 64)
+	}
+	if a.npVolOpen || a.npVolPopoverAnim >= 0.02 {
+		t.Fatalf("expected closed volume capsule before touch, got open=%v anim=%.3f", a.npVolOpen, a.npVolPopoverAnim)
+	}
+
+	// 1st touch tap (separate Press and Release frames, matching Android touch): must open capsule without muting.
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Touch, Buttons: pointer.ButtonPrimary, Position: f32.Pt(muteX, 75), PointerID: 7})
+	drawTransport(now, 64)
+	now = now.Add(30 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Touch, Position: f32.Pt(muteX, 75), PointerID: 7})
+	drawTransport(now, 64)
+	if !a.npVolOpen {
+		t.Fatalf("expected 1st touch tap on btnNpMute to open volume capsule")
+	}
+	if math.Abs(float64(a.volFloat.Value)-0.50) > 0.01 {
+		t.Fatalf("expected 1st touch tap NOT to mute (vol=0.50), got %.3f", a.volFloat.Value)
+	}
+	select {
+	case vGot := <-volCh:
+		t.Fatalf("expected 1st touch tap not to dispatch mute IPC, got %.3f", vGot)
+	default:
+	}
+
+	// Advance past desktop hover timeout (1000ms > 260ms) while letting animation settle to 1.0: capsule must stay open!
+	for i := 0; i < 20; i++ {
+		now = now.Add(50 * time.Millisecond)
+		drawTransport(now, 64)
+	}
+	if !a.npVolOpen || a.npVolPopoverAnim < 0.9 {
+		t.Fatalf("expected touch-opened capsule to stay open at 1000ms, got open=%v anim=%.3f", a.npVolOpen, a.npVolPopoverAnim)
+	}
+
+	// Touch press + drag + release on slider at ~80% -> updates volume and keeps capsule open.
+	popLeft := float32(minX + a.lastVolPopX)
+	popMidY := float32(60 + a.lastVolPopY + a.lastVolPopHeight/2)
+	sliderStartX := popLeft + 17
+	sliderEndX := sliderStartX + 98
+	targetX := sliderStartX + (sliderEndX-sliderStartX)*0.80
+
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Touch, Buttons: pointer.ButtonPrimary, Position: f32.Pt(sliderStartX+20, popMidY), PointerID: 8})
+	drawTransport(now, 64)
+	now = now.Add(70 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Touch, Buttons: pointer.ButtonPrimary, Position: f32.Pt(targetX, popMidY), PointerID: 8})
+	drawTransport(now, 64)
+	now = now.Add(30 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Touch, Position: f32.Pt(targetX, popMidY), PointerID: 8})
+	drawTransport(now, 64)
+
+	if math.Abs(float64(a.volFloat.Value)-0.80) > 0.06 {
+		t.Fatalf("expected touch slider drag to 80%% -> ~0.80, got %.3f", a.volFloat.Value)
+	}
+	waitVol := func(want, tol float64, desc string) {
+		t.Helper()
+		deadline := time.NewTimer(time.Second)
+		defer deadline.Stop()
+		last := math.NaN()
+		for {
+			select {
+			case vGot := <-volCh:
+				last = vGot
+				if math.Abs(vGot-want) <= tol {
+					return
+				}
+			case <-deadline.C:
+				t.Fatalf("%s: timed out waiting for volume %.2f±%.2f (last=%.3f)", desc, want, tol, last)
+			}
+		}
+	}
+	waitVol(0.80, 0.06, "touch slider drag")
+
+	now = now.Add(1000 * time.Millisecond)
+	drawTransport(now, 64)
+	if !a.npVolOpen {
+		t.Fatalf("expected capsule to remain open 1s after touch release")
+	}
+
+	// 2nd touch tap on btnNpMute while capsule is already open -> toggles mute to 0.0.
+	now = now.Add(16 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Press, Source: pointer.Touch, Buttons: pointer.ButtonPrimary, Position: f32.Pt(muteX, 75), PointerID: 9})
+	drawTransport(now, 64)
+	now = now.Add(30 * time.Millisecond)
+	r.Queue(pointer.Event{Kind: pointer.Release, Source: pointer.Touch, Position: f32.Pt(muteX, 75), PointerID: 9})
+	drawTransport(now, 64)
+
+	if a.volFloat.Value > 0.01 {
+		t.Fatalf("expected 2nd touch tap on btnNpMute while open to mute volume, got %.3f", a.volFloat.Value)
+	}
+	waitVol(0.0, 0.01, "2nd touch tap mute")
 }
 
 func TestLoudnessNormAndToggleLyricHotkeySettings(t *testing.T) {

@@ -343,6 +343,34 @@ func TestExtractPortableZipSafety(t *testing.T) {
 			t.Errorf("apply script missing %q:\n%s", mustContain, script)
 		}
 	}
+
+	// 5. Symlink entry in portable zip must be rejected.
+	symZipPath := filepath.Join(t.TempDir(), "sym.zip")
+	if sf, err := os.Create(symZipPath); err != nil {
+		t.Fatal(err)
+	} else {
+		zw := zip.NewWriter(sf)
+		hdr := &zip.FileHeader{Name: "link.exe", Method: zip.Deflate}
+		hdr.SetMode(os.ModeSymlink | 0o777)
+		w, _ := zw.CreateHeader(hdr)
+		_, _ = w.Write([]byte(`C:\Windows\System32\calc.exe`))
+		_ = zw.Close()
+		_ = sf.Close()
+	}
+	if err := extractPortableZip(symZipPath, filepath.Join(t.TempDir(), "staged")); err == nil {
+		t.Fatal("expected symlink entry in portable zip to be rejected")
+	}
+
+	// 6. Oversize zip entry must fail instead of truncating.
+	prevEntryMax := maxArchiveEntryBytes
+	maxArchiveEntryBytes = 4
+	t.Cleanup(func() { maxArchiveEntryBytes = prevEntryMax })
+	oversizeZip := makeTestZip(t, map[string][]byte{
+		"MusicFox.exe": []byte("MZoversize-entry"),
+	})
+	if err := extractPortableZip(oversizeZip, filepath.Join(t.TempDir(), "staged")); err == nil {
+		t.Fatal("expected oversize zip entry to fail")
+	}
 }
 
 func TestProxyTimeoutsStallFallbackAndParentCancel(t *testing.T) {

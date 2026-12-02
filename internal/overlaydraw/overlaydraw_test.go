@@ -3,7 +3,10 @@ package overlaydraw
 import (
 	"image"
 	"image/color"
+	"math"
 	"testing"
+
+	"github.com/Scluzlep/musicfox-gui/internal/ui/fonts"
 )
 
 func TestEnsureIconMaskStrideAndAllIcons(t *testing.T) {
@@ -132,5 +135,53 @@ func TestDesktopLyricRender(t *testing.T) {
 	}
 	if nonZero < 500 {
 		t.Fatalf("expected substantial rendered lyric coverage, got %d", nonZero)
+	}
+}
+
+func TestRenderMiniVolumePercentVerticallyCentered(t *testing.T) {
+	var fs FontSet
+	defer fs.Release()
+
+	for _, dpi := range []float32{1.0, 2.0} {
+		var withText, noText Surface
+		tr := RenderMiniVolume(&withText, &fs, dpi, 0.38)
+		RenderMiniVolume(&noText, nil, dpi, 0.38)
+		if fs.Small == nil || fs.Small.faces[0] == nil {
+			_, pErr := parseSFNTBytes(fonts.BarlowRegular)
+			t.Fatalf("dpi=%.1f: expected embedded Barlow face in fs.Small (parseErr=%v)", dpi, pErr)
+		}
+
+		b := withText.RGBA.Bounds()
+		minY, maxY := b.Max.Y, b.Min.Y-1
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			for x := b.Min.X; x < b.Max.X; x++ {
+				off := y*withText.RGBA.Stride + x*4
+				diff := false
+				for c := 0; c < 4; c++ {
+					if withText.RGBA.Pix[off+c] != noText.RGBA.Pix[off+c] {
+						diff = true
+						break
+					}
+				}
+				if diff {
+					if y < minY {
+						minY = y
+					}
+					if y > maxY {
+						maxY = y
+					}
+				}
+			}
+		}
+		if minY > maxY {
+			tw, th := MeasureString(fs.Small, "38%")
+			t.Fatalf("dpi=%.1f: failed to detect rendered volume percentage glyphs (Small=%v tw=%d th=%d trackRect=%v)", dpi, fs.Small, tw, th, tr)
+		}
+		glyphMidY := float64(minY+maxY+1) * 0.5
+		trackMidY := float64(tr.Min.Y+tr.Max.Y) * 0.5
+		if math.Abs(glyphMidY-trackMidY) > 1.5*float64(dpi) {
+			t.Fatalf("dpi=%.1f: expected volume text vertical mid %.2f within %.1fpx of track mid %.2f (minY=%d maxY=%d)",
+				dpi, glyphMidY, 1.5*dpi, trackMidY, minY, maxY)
+		}
 	}
 }
