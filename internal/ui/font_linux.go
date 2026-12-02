@@ -15,7 +15,7 @@ import (
 	"gioui.org/font"
 )
 
-const platformSysFallbackTail = ", Noto Sans CJK SC, Noto Sans SC, Source Han Sans SC, WenQuanYi Micro Hei, Droid Sans Fallback, DejaVu Sans, sans-serif, emoji"
+const platformSysFallbackTail = ", Noto Sans CJK SC, Noto Sans SC, Source Han Sans SC, WenQuanYi Micro Hei, Noto Sans, Noto Sans Thai, Noto Sans Arabic, Noto Sans Devanagari, Droid Sans Fallback, DejaVu Sans, FreeSans, sans-serif, emoji"
 
 func fcMatchFont(pattern string) (string, int, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)

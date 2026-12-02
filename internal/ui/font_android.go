@@ -13,7 +13,7 @@ import (
 	"gioui.org/font"
 )
 
-const platformSysFallbackTail = ", Noto Sans CJK SC, Noto Sans SC, Droid Sans Fallback, Roboto, sans-serif, emoji"
+const platformSysFallbackTail = ", Noto Sans CJK SC, Noto Sans SC, Noto Sans, Noto Sans Thai, Noto Sans Arabic, Noto Sans Devanagari, Droid Sans Fallback, Roboto, sans-serif, emoji"
 
 type androidFontEntry struct {
 	weight int

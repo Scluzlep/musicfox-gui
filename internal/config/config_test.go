@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -97,9 +98,10 @@ func TestNormalizeCacheConfig(t *testing.T) {
 	}
 
 	// Zero (disabled) and -1 (unlimited) must be preserved, while <-1 resets.
-	cZero := Config{CacheDir: "  D:\\MusicCache\\sub\\.. ", CacheMaxMB: 0}
+	sampleCustom := filepath.Join(t.TempDir(), "MusicCache")
+	cZero := Config{CacheDir: "  " + sampleCustom + string(filepath.Separator) + "sub" + string(filepath.Separator) + ".. ", CacheMaxMB: 0}
 	NormalizeCacheConfig(&cZero)
-	if cZero.CacheMaxMB != 0 || cZero.CacheDir != filepath.Clean(`D:\MusicCache`) || !filepath.IsAbs(cZero.CacheDir) {
+	if cZero.CacheMaxMB != 0 || cZero.CacheDir != filepath.Clean(sampleCustom) || !filepath.IsAbs(cZero.CacheDir) {
 		t.Fatalf("zero/clean mismatch: %+v", cZero)
 	}
 
@@ -140,11 +142,16 @@ func TestExeDirPortableAndMigration(t *testing.T) {
 		t.Fatalf("expected IsPortableMode() false before marker creation")
 	}
 	wantCache := filepath.Join(exeDir, "cache")
+	if runtime.GOOS != "windows" {
+		if xdg := legacyDefaultCacheDir(); xdg != "" {
+			wantCache = xdg
+		}
+	}
 	if got := DefaultCacheDir(); got != wantCache || !filepath.IsAbs(got) {
 		t.Fatalf("DefaultCacheDir() = %q, want %q", got, wantCache)
 	}
 
-	// Legacy JSON omitting v1.1.1 fields should keep defaults and migrate legacy AppData cache path.
+	// Legacy JSON omitting v1.1.1 fields should keep defaults and migrate legacy AppData cache path on Windows.
 	legacyDir := legacyDefaultCacheDir()
 	if legacyDir == "" {
 		t.Skip("UserCacheDir empty on this host")
@@ -173,21 +180,23 @@ func TestExeDirPortableAndMigration(t *testing.T) {
 		t.Fatalf("legacy v1.1.1 defaults failed: showClock=%v dev=%q enh=%v", loaded.ShowClock, loaded.AudioDeviceID, loaded.AudioEnhancements)
 	}
 
-	// Confirm migration persisted back to disk.
-	rawAfter, err := os.ReadFile(cfgPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var diskCfg Config
-	if err := json.Unmarshal(rawAfter, &diskCfg); err != nil {
-		t.Fatal(err)
-	}
-	if !samePath(diskCfg.CacheDir, wantCache) {
-		t.Fatalf("migrated CacheDir not saved to disk: %q", diskCfg.CacheDir)
+	// Confirm migration persisted back to disk on Windows.
+	if runtime.GOOS == "windows" {
+		rawAfter, err := os.ReadFile(cfgPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var diskCfg Config
+		if err := json.Unmarshal(rawAfter, &diskCfg); err != nil {
+			t.Fatal(err)
+		}
+		if !samePath(diskCfg.CacheDir, wantCache) {
+			t.Fatalf("migrated CacheDir not saved to disk: %q", diskCfg.CacheDir)
+		}
 	}
 
 	// Custom user cache path must remain untouched.
-	customDir := `D:\MusicCache`
+	customDir := filepath.Join(t.TempDir(), "MusicCache")
 	rawCustom, _ := json.Marshal(map[string]any{"cache_dir": customDir})
 	if err := os.WriteFile(cfgPath, rawCustom, 0o600); err != nil {
 		t.Fatal(err)
@@ -197,13 +206,16 @@ func TestExeDirPortableAndMigration(t *testing.T) {
 		t.Fatalf("custom CacheDir overwritten: got %q want %q", customLoaded.CacheDir, customDir)
 	}
 
-	// Portable mode switches DataDir to <ExeDir>\data when MUSICFOX_DATA_DIR is unset.
+	// Portable mode switches DataDir to <ExeDir>\data (and DefaultCacheDir to <ExeDir>\cache) when MUSICFOX_DATA_DIR is unset.
 	t.Setenv("MUSICFOX_DATA_DIR", "")
 	if err := os.WriteFile(filepath.Join(exeDir, "portable.mode"), nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if !IsPortableMode() {
 		t.Fatalf("expected IsPortableMode() true")
+	}
+	if gotPortableCache := DefaultCacheDir(); !samePath(gotPortableCache, filepath.Join(exeDir, "cache")) {
+		t.Fatalf("portable DefaultCacheDir() = %q, want %q", gotPortableCache, filepath.Join(exeDir, "cache"))
 	}
 	gotPortableData, err := DataDir()
 	if err != nil {

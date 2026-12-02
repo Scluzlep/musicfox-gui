@@ -115,6 +115,7 @@ jobs:
             libvulkan-dev \
             libasound2-dev \
             fonts-noto-cjk \
+            fonts-noto-core \
             dpkg
 
       - name: Download dependencies
