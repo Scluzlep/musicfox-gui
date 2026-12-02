@@ -5,6 +5,8 @@ package win32
 import (
 	"os"
 	"os/exec"
+	"runtime"
+	"sync"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
@@ -79,6 +81,8 @@ func QueryWindowPlacement(hwnd uintptr) (WindowPlacementInfo, bool) {
 	return WindowPlacementInfo{}, false
 }
 
+func WindowDPI(hwnd uintptr) float32 { return 1.0 }
+
 func DPIAtRect(x, y, w, h int) float32 { return 1.0 }
 
 func ClampWindowRectToMonitors(x, y, w, h, minW, minH int) (int, int, int, int) {
@@ -117,6 +121,10 @@ func StartDetached(exePath string, args ...string) (*os.Process, error) {
 	return cmd.Process, nil
 }
 
+func StartGUIProcess(exePath string, args ...string) (*os.Process, error) {
+	return StartDetached(exePath, args...)
+}
+
 func AllowForeground() {}
 
 func HasMusicFoxUIWindow(title string) bool { return false }
@@ -135,7 +143,51 @@ func ListSystemFonts() []string {
 	return []string{"Microsoft YaHei UI", "Microsoft YaHei", "SimHei", "KaiTi", "SimSun"}
 }
 
-func OpenFolder(dir string) error { return nil }
+var (
+	platformHookMu sync.RWMutex
+	openURLHook    func(string) error
+	openFolderHook func(string) error
+)
+
+// RegisterOpenURL registers a platform URL opener (e.g. Android Intent) on non-Windows hosts.
+func RegisterOpenURL(fn func(string) error) {
+	platformHookMu.Lock()
+	openURLHook = fn
+	platformHookMu.Unlock()
+}
+
+// RegisterOpenFolder registers a platform folder opener on non-Windows hosts.
+func RegisterOpenFolder(fn func(string) error) {
+	platformHookMu.Lock()
+	openFolderHook = fn
+	platformHookMu.Unlock()
+}
+
+func OpenURL(rawURL string) error {
+	platformHookMu.RLock()
+	fn := openURLHook
+	platformHookMu.RUnlock()
+	if fn != nil {
+		return fn(rawURL)
+	}
+	if runtime.GOOS == "linux" {
+		return exec.Command("xdg-open", rawURL).Start()
+	}
+	return nil
+}
+
+func OpenFolder(dir string) error {
+	platformHookMu.RLock()
+	fn := openFolderHook
+	platformHookMu.RUnlock()
+	if fn != nil {
+		return fn(dir)
+	}
+	if runtime.GOOS == "linux" {
+		return exec.Command("xdg-open", dir).Start()
+	}
+	return nil
+}
 
 func BrowseFolder(title, initialDir string) (string, bool) { return "", false }
 

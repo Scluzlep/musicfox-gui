@@ -214,10 +214,44 @@ func samePath(a, b string) bool {
 	return ca == cb
 }
 
-// DefaultCacheDir returns the canonical absolute default audio cache directory beside the executable.
+var (
+	runtimeDirMu     sync.RWMutex
+	runtimeDataPath  string
+	runtimeCachePath string
+)
+
+// SetRuntimeDirs overrides DataDir and DefaultCacheDir for embedded mobile hosts (e.g. Android).
+func SetRuntimeDirs(dataDir, cacheDir string) {
+	runtimeDirMu.Lock()
+	runtimeDataPath = absCleanPath(dataDir)
+	runtimeCachePath = absCleanPath(cacheDir)
+	runtimeDirMu.Unlock()
+}
+
+func getRuntimeDirs() (dataDir, cacheDir string) {
+	runtimeDirMu.RLock()
+	dataDir, cacheDir = runtimeDataPath, runtimeCachePath
+	runtimeDirMu.RUnlock()
+	return dataDir, cacheDir
+}
+
+// DefaultCacheDir returns the canonical absolute default audio cache directory.
 func DefaultCacheDir() string {
-	if exeDir := ExeDir(); exeDir != "" {
-		return absCleanPath(filepath.Join(exeDir, "cache"))
+	if _, cacheDir := getRuntimeDirs(); cacheDir != "" {
+		return cacheDir
+	}
+	if env := strings.TrimSpace(os.Getenv("MUSICFOX_CACHE_DIR")); env != "" {
+		return absCleanPath(env)
+	}
+	if runtime.GOOS == "windows" || IsPortableMode() {
+		if exeDir := ExeDir(); exeDir != "" {
+			return absCleanPath(filepath.Join(exeDir, "cache"))
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if base, err := os.UserCacheDir(); err == nil && strings.TrimSpace(base) != "" {
+			return absCleanPath(filepath.Join(base, "musicfox-gui", "cache"))
+		}
 	}
 	if dir, err := DataDir(); err == nil {
 		return absCleanPath(filepath.Join(dir, "cache"))
@@ -242,13 +276,19 @@ func ensureDataDir(dir string) (string, error) {
 }
 
 func DataDir() (string, error) {
+	if dataDir, _ := getRuntimeDirs(); dataDir != "" {
+		return ensureDataDir(dataDir)
+	}
 	if override := strings.TrimSpace(os.Getenv("MUSICFOX_DATA_DIR")); override != "" {
 		return ensureDataDir(absCleanPath(override))
 	}
 	if IsPortableMode() {
 		return ensureDataDir(absCleanPath(filepath.Join(ExeDir(), "data")))
 	}
-	base := strings.TrimSpace(os.Getenv("APPDATA"))
+	var base string
+	if runtime.GOOS == "windows" {
+		base = strings.TrimSpace(os.Getenv("APPDATA"))
+	}
 	if base == "" {
 		var err error
 		base, err = os.UserConfigDir()

@@ -28,7 +28,6 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 	"github.com/Scluzlep/musicfox-gui/internal/updater"
-	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 var exploreCategories = []string{"全部", "推荐", "排行榜", "华语", "流行", "摇滚", "民谣", "电子", "ACG", "轻音乐"}
@@ -2443,7 +2442,7 @@ func (a *App) layoutUpdateSettingsCard(gtx layout.Context, v frameView) layout.D
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return a.pillButton(gtx, v.pal, &a.btnUpdateReleases, "打开 Release", false, func() {
 								go func() {
-									_ = win32.OpenURL(updater.ReleasesPageURL)
+									_ = platformOpenURL(updater.ReleasesPageURL)
 								}()
 							})
 						}),
@@ -5116,7 +5115,7 @@ func (a *App) layoutCacheSettingsCard(gtx layout.Context, v frameView) layout.Di
 							return a.pillButton(gtx, v.pal, &a.btnCacheDirOpen, "打开", false, func() {
 								dir := snap.CacheDir
 								go func() {
-									if err := win32.OpenFolder(dir); err != nil {
+									if err := platformOpenFolder(dir); err != nil {
 										a.setError("打开目录失败: " + err.Error())
 									}
 								}()
@@ -5907,6 +5906,9 @@ func (a *App) dragTitleSpacer(gtx layout.Context, minH unit.Dp) layout.Dimension
 }
 
 func (a *App) layoutWindowControlsWithDivider(gtx layout.Context, mode app.WindowMode, miniClk, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg, dividerCol color.NRGBA) layout.Dimensions {
+	if !platformShowDesktopWindowControls() {
+		return layout.Dimensions{}
+	}
 	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -5926,6 +5928,9 @@ func (a *App) layoutWindowControlsWithDivider(gtx layout.Context, mode app.Windo
 }
 
 func (a *App) layoutWindowControls(gtx layout.Context, mode app.WindowMode, miniClk, fullClk, minClk, maxClk, closeClk *widget.Clickable, fg, hoverBg color.NRGBA) layout.Dimensions {
+	if !platformShowDesktopWindowControls() {
+		return layout.Dimensions{}
+	}
 	var buf [9]layout.FlexChild
 	children := buf[:0]
 	if miniClk != nil {

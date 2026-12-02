@@ -1,4 +1,4 @@
-package main
+package coresvc
 
 import (
 	"math/rand/v2"

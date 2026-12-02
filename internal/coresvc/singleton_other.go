@@ -1,6 +1,6 @@
-//go:build !windows
+//go:build !windows && (!unix || android)
 
-package main
+package coresvc
 
 func acquireCoreSingletonMutex(_ string) (release func(), alreadyExists bool, err error) {
 	return func() {}, false, nil

@@ -632,3 +632,34 @@ func TestLoudnessMiniAndToggleLyricHotkeyConfig(t *testing.T) {
 		t.Fatalf("omitted TogglePlay lost default: %+v", emptyObjCleared.Hotkeys.TogglePlay)
 	}
 }
+
+func TestSetRuntimeDirsAndReset(t *testing.T) {
+	data := t.TempDir()
+	cache := t.TempDir()
+	t.Cleanup(func() {
+		SetRuntimeDirs("", "")
+	})
+
+	SetRuntimeDirs(data, cache)
+	gotData, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir failed: %v", err)
+	}
+	if !samePath(gotData, data) {
+		t.Fatalf("DataDir() = %q, want %q", gotData, data)
+	}
+	if gotCache := DefaultCacheDir(); !samePath(gotCache, cache) {
+		t.Fatalf("DefaultCacheDir() = %q, want %q", gotCache, cache)
+	}
+
+	SetRuntimeDirs("", "")
+	envData := t.TempDir()
+	t.Setenv("MUSICFOX_DATA_DIR", envData)
+	gotAfter, err := DataDir()
+	if err != nil {
+		t.Fatalf("DataDir after reset failed: %v", err)
+	}
+	if !samePath(gotAfter, envData) {
+		t.Fatalf("DataDir() after reset = %q, want %q", gotAfter, envData)
+	}
+}

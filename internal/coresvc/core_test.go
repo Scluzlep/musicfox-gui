@@ -1,4 +1,4 @@
-package main
+package coresvc
 
 import (
 	"bytes"
@@ -16,7 +16,6 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/netease"
 	"github.com/Scluzlep/musicfox-gui/internal/player"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
-	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 func newTestCoreService(t *testing.T) *coreService {
@@ -47,6 +46,7 @@ func newTestCoreService(t *testing.T) *coreService {
 		sysVolPct:   -1,
 		onOpenUI:    func(string) {},
 		onCloseUI:   func() {},
+		drv:         newPlatformDriver(nil),
 	}
 	svc.player = player.NewEngine(cfg.Volume, nil)
 	svc.player.SetLoudnessNormalization(cfg.LoudnessNorm)
@@ -1077,10 +1077,10 @@ func TestMiniModeControlsAndWin32Callbacks(t *testing.T) {
 	svc := newTestCoreService(t)
 	var openRoutes []string
 	closeCount := 0
-	var pushedShells []win32.ShellState
+	var pushedShells []ShellState
 	svc.onOpenUI = func(route string) { openRoutes = append(openRoutes, route) }
 	svc.onCloseUI = func() { closeCount++ }
-	svc.onShellPush = func(st win32.ShellState) { pushedShells = append(pushedShells, st) }
+	svc.onShellPush = func(st ShellState) { pushedShells = append(pushedShells, st) }
 
 	ts := httptest.NewServer(svc.routes())
 	defer ts.Close()
@@ -1126,7 +1126,7 @@ func TestMiniModeControlsAndWin32Callbacks(t *testing.T) {
 		t.Fatalf("unexpected exit_mini_mode state: mini=%v routes=%v", snap.MiniMode, openRoutes)
 	}
 
-	cb := svc.win32Callbacks()
+	cb := svc.actionCallbacks()
 
 	// OnSetMiniMode(true) -> MiniMode=true, closes UI window.
 	cb.OnSetMiniMode(true)
@@ -1239,7 +1239,7 @@ func TestOpenRouteTransitionsAndLaunchArgs(t *testing.T) {
 	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
 	ctx := context.Background()
 
-	cb := svc.win32Callbacks()
+	cb := svc.actionCallbacks()
 
 	// Enter mini mode first, then open settings via tray -> exits mini mode, sets route="settings", seq=1.
 	cb.OnSetMiniMode(true)
@@ -1330,8 +1330,8 @@ func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
 	}
 
 	// tickPlaying with !hasSubs and !lyricOn skips overlay when miniMode=false.
-	var pushed []win32.OverlayState
-	svc.onOverlayPush = func(ov win32.OverlayState) { pushed = append(pushed, ov) }
+	var pushed []OverlayState
+	svc.onOverlayPush = func(ov OverlayState) { pushed = append(pushed, ov) }
 	if line := svc.tickPlaying(0, -2); line != -1 || len(pushed) != 0 {
 		t.Fatalf("expected no overlay push when lyricOn=false && miniMode=false, got line=%d pushed=%d", line, len(pushed))
 	}

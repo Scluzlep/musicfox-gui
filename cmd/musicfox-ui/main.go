@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"time"
 
@@ -51,7 +52,11 @@ func ensureCoreRunning() *protocol.Client {
 	if err != nil {
 		return nil
 	}
-	corePath := filepath.Join(filepath.Dir(exe), "musicfox-core.exe")
+	coreName := "musicfox-core"
+	if runtime.GOOS == "windows" {
+		coreName += ".exe"
+	}
+	corePath := filepath.Join(filepath.Dir(exe), coreName)
 	proc, err := win32.StartDetached(corePath)
 	if err != nil {
 		return nil

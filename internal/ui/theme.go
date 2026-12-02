@@ -22,7 +22,6 @@ import (
 	"gioui.org/widget/material"
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/ui/fonts"
-	"github.com/Scluzlep/musicfox-gui/internal/win32"
 	fontapi "github.com/go-text/typesetting/font"
 	ot "github.com/go-text/typesetting/font/opentype"
 )
@@ -225,7 +224,7 @@ func paletteForThemeWithAccent(theme, accentSpec string, sysAccent color.NRGBA, 
 	normTheme := strings.ToLower(strings.TrimSpace(theme))
 	sysDark := false
 	if normTheme != "dark" && normTheme != "light" {
-		sysDark = win32.IsSystemDarkMode()
+		sysDark = platformIsSystemDark()
 	}
 	return paletteForThemeWithAccentAndSysDark(normTheme, accentSpec, sysDark, sysAccent, sysAccentOK, albumAccent, albumAccentOK)
 }
@@ -427,55 +426,6 @@ func loadFirstCachedCandidateLocked(candidates []fontCandidate, nextCache map[st
 	return nil
 }
 
-func defaultFontDir() string {
-	winDir := os.Getenv("WINDIR")
-	if winDir == "" {
-		winDir = `C:\Windows`
-	}
-	return filepath.Join(winDir, "Fonts")
-}
-
-func ensureNeededDefaultFontsLocked(needLight, needReg, needBold bool, nextCache map[string]font.Face) (regFace, boldFace, lightFace font.Face) {
-	fontsDir := defaultFontDir()
-	regCandidates := []fontCandidate{
-		{filepath.Join(fontsDir, "msyh.ttc"), 1},
-		{filepath.Join(fontsDir, "msyh.ttc"), 0},
-		{filepath.Join(fontsDir, "simhei.ttf"), 0},
-		{filepath.Join(fontsDir, "simsun.ttc"), 0},
-	}
-	boldCandidates := []fontCandidate{
-		{filepath.Join(fontsDir, "msyhbd.ttc"), 1},
-		{filepath.Join(fontsDir, "msyhbd.ttc"), 0},
-	}
-	lightCandidates := []fontCandidate{
-		{filepath.Join(fontsDir, "msyhl.ttc"), 1},
-		{filepath.Join(fontsDir, "msyhl.ttc"), 0},
-	}
-
-	if needReg {
-		regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
-	}
-	if needBold {
-		boldFace = loadFirstCachedCandidateLocked(boldCandidates, nextCache)
-		if boldFace == nil {
-			if regFace == nil {
-				regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
-			}
-			boldFace = regFace
-		}
-	}
-	if needLight {
-		lightFace = loadFirstCachedCandidateLocked(lightCandidates, nextCache)
-		if lightFace == nil {
-			if regFace == nil {
-				regFace = loadFirstCachedCandidateLocked(regCandidates, nextCache)
-			}
-			lightFace = regFace
-		}
-	}
-	return regFace, boldFace, lightFace
-}
-
 func pickBarlowByWeight(bf [4]font.Face, w int) font.Face {
 	switch {
 	case w <= 425:
@@ -556,7 +506,7 @@ func resolveCustomSlotFacesLocked(fam string, baseWeight int, nextCache map[stri
 	if isDefaultFamilyName(fam) {
 		return nil, nil, nil, false
 	}
-	regPath, regIdx, boldPath, boldIdx, ok := win32.ResolveFontFilesForWeight(fam, baseWeight)
+	regPath, regIdx, boldPath, boldIdx, ok := resolveCustomFontFilesForWeight(fam, baseWeight)
 	if !ok {
 		return nil, nil, nil, false
 	}
@@ -683,9 +633,8 @@ func buildDualFontCollection(uiFamily string, uiWeight int, lyricFamily string, 
 			npTypeface = "MusicFoxBarlowLyric, " + npTypeface
 		}
 	}
-	const sysFallbackTail = ", Microsoft YaHei UI, Microsoft YaHei, Segoe UI, Segoe UI Symbol, Segoe UI Emoji, SimSun-ExtB, sans-serif, emoji"
-	uiTypeface += sysFallbackTail
-	npTypeface += sysFallbackTail
+	uiTypeface += platformSysFallbackTail
+	npTypeface += platformSysFallbackTail
 
 	activeFontCache = nextCache
 	return coll, uiTypeface, npTypeface, true

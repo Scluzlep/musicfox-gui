@@ -38,7 +38,6 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/pinyin"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 	"github.com/Scluzlep/musicfox-gui/internal/updater"
-	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
 
 type routeKind int
@@ -766,6 +765,12 @@ type App struct {
 	lastVolPopX            int
 	lastVolPopY            int
 	lastVolPopDown         bool
+
+	// Cross-platform insets / mobile state
+	frameRawSize  image.Point
+	frameInsetOff image.Point
+	lastBarColor  color.NRGBA
+	lastBarColSet bool
 }
 
 func parseInitialRoute(args []string) routeKind {
@@ -787,51 +792,14 @@ func Run(client *protocol.Client) {
 	initRoute := parseInitialRoute(os.Args[1:])
 	go func() {
 		w := new(app.Window)
-		initRestoreW, initRestoreH := unit.Dp(1120), unit.Dp(740)
-		var initWinState config.UIWindowState
-		winOpts := []app.Option{
-			app.Title("MusicFox"),
-			app.Decorated(false),
-			app.MinSize(unit.Dp(860), unit.Dp(580)),
-		}
-		var dpiScale float32
-		if savedWin.HasPosition && savedWin.Width > 0 && savedWin.Height > 0 {
-			dpiScale = win32.DPIAtRect(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height)
-			if dpiScale <= 0 {
-				dpiScale = 1.0
-			}
-			minW := int(math.Round(float64(860 * dpiScale)))
-			minH := int(math.Round(float64(580 * dpiScale)))
-			cx, cy, cw, ch := win32.ClampWindowRectToMonitors(savedWin.X, savedWin.Y, savedWin.Width, savedWin.Height, minW, minH)
-			initRestoreW = unit.Dp(float32(cw) / dpiScale)
-			initRestoreH = unit.Dp(float32(ch) / dpiScale)
-			initWinState = config.UIWindowState{
-				HasPosition: true,
-				X:           cx,
-				Y:           cy,
-				Width:       cw,
-				Height:      ch,
-				Maximized:   savedWin.Maximized,
-			}
-			winOpts = append(winOpts, app.InitialPlacement(cx, cy, cw, ch, savedWin.Maximized))
-		} else {
-			dpiScale = win32.DPIAtRect(0, 0, 1120, 740)
-			if dpiScale <= 0 {
-				dpiScale = 1.0
-			}
-			winOpts = append(winOpts, app.Size(unit.Dp(1120), unit.Dp(740)))
-		}
-		initWinMode := app.Windowed
-		if initWinState.HasPosition && initWinState.Maximized {
-			initWinMode = app.Maximized
-		}
+		winOpts, initWinState, initWinMode, initRestoreW, initRestoreH, dpiScale := platformInitWindowOptions(savedWin)
 
 		preMuteVol := cfg.Volume
 		if preMuteVol <= 0.01 {
 			preMuteVol = 0.5
 		}
-		sysDark := win32.IsSystemDarkMode()
-		sysR, sysG, sysB, sysOK := win32.SystemAccentColor()
+		sysDark := platformIsSystemDark()
+		sysR, sysG, sysB, sysOK := platformSystemAccent()
 		initThemeMix := float32(0)
 		if resolveEffectiveDark(cfg.Theme, sysDark) {
 			initThemeMix = 1
@@ -965,8 +933,8 @@ func Run(client *protocol.Client) {
 				case <-ctx.Done():
 					return
 				case <-ticker.C:
-					cur := win32.IsSystemDarkMode()
-					sr, sg, sb, sok := win32.SystemAccentColor()
+					cur := platformIsSystemDark()
+					sr, sg, sb, sok := platformSystemAccent()
 					newSysAc := color.NRGBA{R: sr, G: sg, B: sb, A: 255}
 					a.mu.Lock()
 					changed := cur != a.sysDark
@@ -1010,13 +978,8 @@ func Run(client *protocol.Client) {
 				a.setRecordingAction("")
 				a.restoreFullscreenLyricIfNeeded(true)
 				a.syncWindowState(true)
-				os.Exit(0)
-			case app.Win32ViewEvent:
-				if e.HWND != 0 {
-					a.mu.Lock()
-					a.hwnd = e.HWND
-					a.mu.Unlock()
-					a.syncWindowState(false)
+				if platformExitOnDestroy() {
+					os.Exit(0)
 				}
 			case app.ConfigEvent:
 				if modeChanged, sizeChanged, darkChanged := a.handleConfigEvent(e); modeChanged || sizeChanged || darkChanged {
@@ -1029,13 +992,19 @@ func Run(client *protocol.Client) {
 					a.lastPxPerDp = e.Metric.PxPerDp
 					a.mu.Unlock()
 					if dpiChanged {
-						w.Option(app.MinSize(unit.Dp(860), unit.Dp(580)))
+						if opts := platformMinSizeOptions(); len(opts) > 0 {
+							w.Option(opts...)
+						}
 					}
 				}
+				a.frameRawSize = e.Size
+				a.frameInsetOff = image.Pt(e.Metric.Dp(e.Insets.Left), e.Metric.Dp(e.Insets.Top))
 				gtx := app.NewContext(&ops, e)
 				a.handleGlobalKeys(gtx)
 				a.renderFrame(gtx)
 				e.Frame(gtx.Ops)
+			default:
+				platformHandleViewEvent(a, ev)
 			}
 		}
 	}()
@@ -1046,23 +1015,22 @@ func (a *App) handleConfigEvent(e app.ConfigEvent) (modeChanged, sizeChanged, da
 	if !e.Config.Focused && a.recordingAction != "" {
 		a.setRecordingAction("")
 	}
-	curSysDark := win32.IsSystemDarkMode()
+	curSysDark := platformIsSystemDark()
 
 	a.mu.Lock()
 	hwnd := a.hwnd
 	pxPerDp := a.lastPxPerDp
 	a.mu.Unlock()
 
-	var placementInfo win32.WindowPlacementInfo
+	var placementFullscreen bool
 	var havePlacement bool
 	if pxPerDp <= 0 && hwnd != 0 {
-		if info, ok := win32.QueryWindowPlacement(hwnd); ok {
-			placementInfo = info
+		if nx, ny, nw, nh, _, _, fs, ok := platformQueryPlacement(hwnd); ok {
+			placementFullscreen = fs
 			havePlacement = true
-			pxPerDp = win32.DPIAtRect(info.NormalX, info.NormalY, info.NormalW, info.NormalH)
-		}
-		if pxPerDp <= 0 {
-			pxPerDp = win32.WindowDPI(hwnd)
+			pxPerDp = platformDPIForPlacement(hwnd, nx, ny, nw, nh)
+		} else {
+			pxPerDp = platformDPIForPlacement(hwnd, 0, 0, 0, 0)
 		}
 	}
 
@@ -1079,7 +1047,7 @@ func (a *App) handleConfigEvent(e app.ConfigEvent) (modeChanged, sizeChanged, da
 	a.winMode = e.Config.Mode
 	a.lastWinSize = e.Config.Size
 	a.sysDark = curSysDark
-	notFullscreen := e.Config.Mode != app.Fullscreen && prevMode != app.Fullscreen && (!havePlacement || !placementInfo.Fullscreen)
+	notFullscreen := e.Config.Mode != app.Fullscreen && prevMode != app.Fullscreen && (!havePlacement || !placementFullscreen)
 	if e.Config.Mode == app.Windowed && prevMode == app.Windowed && notFullscreen && pxPerDp > 0 && e.Config.Size.X > 0 && e.Config.Size.Y > 0 {
 		a.restoreW = unit.Dp(float32(e.Config.Size.X) / pxPerDp)
 		a.restoreH = unit.Dp(float32(e.Config.Size.Y) / pxPerDp)
@@ -2049,6 +2017,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 	a.lastDrawSweep = v.snap.WordProgress
 	a.mu.Unlock()
 	applyThemePalette(a.th, v.pal)
+	a.platformSyncSystemBars(v.pal)
 	a.covers.SetProxyMode(v.snap.ProxyMode)
 
 	if v.snap.User != nil && v.snap.User.UserID != 0 && !v.likedLoaded && !v.likedLoading {
@@ -2056,7 +2025,14 @@ func (a *App) renderFrame(gtx layout.Context) {
 		v = a.snapshotView()
 	}
 
-	paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect{Max: gtx.Constraints.Max}.Op())
+	bgRect := clip.Rect{Max: gtx.Constraints.Max}
+	if a.frameRawSize.X > 0 && a.frameRawSize.Y > 0 {
+		bgRect = clip.Rect{
+			Min: image.Pt(-a.frameInsetOff.X, -a.frameInsetOff.Y),
+			Max: image.Pt(a.frameRawSize.X-a.frameInsetOff.X, a.frameRawSize.Y-a.frameInsetOff.Y),
+		}
+	}
+	paint.FillShape(gtx.Ops, v.pal.Bg, bgRect.Op())
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -2936,37 +2912,37 @@ func (a *App) syncWindowState(forceSave bool) {
 	a.mu.Unlock()
 
 	if hwnd != 0 {
-		if info, ok := win32.QueryWindowPlacement(hwnd); ok {
+		if nx, ny, nw, nh, maximized, minimized, fullscreen, ok := platformQueryPlacement(hwnd); ok {
 			a.mu.Lock()
-			if !info.Fullscreen {
-				validNorm := info.NormalW > 0 && info.NormalH > 0 && info.NormalX > -30000 && info.NormalY > -30000
-				if !info.Maximized && !info.Minimized && validNorm {
+			if !fullscreen {
+				validNorm := nw > 0 && nh > 0 && nx > -30000 && ny > -30000
+				if !maximized && !minimized && validNorm {
 					a.winState = config.UIWindowState{
 						HasPosition: true,
-						X:           info.NormalX,
-						Y:           info.NormalY,
-						Width:       info.NormalW,
-						Height:      info.NormalH,
+						X:           nx,
+						Y:           ny,
+						Width:       nw,
+						Height:      nh,
 						Maximized:   false,
 					}
-				} else if info.Maximized {
+				} else if maximized {
 					a.winState.Maximized = true
 					if !a.winState.HasPosition && validNorm {
 						a.winState.HasPosition = true
-						a.winState.X = info.NormalX
-						a.winState.Y = info.NormalY
-						a.winState.Width = info.NormalW
-						a.winState.Height = info.NormalH
+						a.winState.X = nx
+						a.winState.Y = ny
+						a.winState.Width = nw
+						a.winState.Height = nh
 					}
-				} else if info.Minimized {
+				} else if minimized {
 					if !a.winState.HasPosition && validNorm {
 						a.winState = config.UIWindowState{
 							HasPosition: true,
-							X:           info.NormalX,
-							Y:           info.NormalY,
-							Width:       info.NormalW,
-							Height:      info.NormalH,
-							Maximized:   info.Maximized,
+							X:           nx,
+							Y:           ny,
+							Width:       nw,
+							Height:      nh,
+							Maximized:   maximized,
 						}
 					}
 				}
@@ -4157,7 +4133,7 @@ func (a *App) relaunchUI() {
 		a.setError(err.Error())
 		return
 	}
-	proc, err := win32.StartGUIProcess(exe)
+	proc, err := platformStartGUIProcess(exe)
 	if err != nil {
 		a.setError(err.Error())
 		return
@@ -4399,7 +4375,7 @@ func (a *App) browseCacheFolder(curDir string) {
 	}
 	go func() {
 		defer a.pickingFolder.Store(false)
-		chosen, ok := win32.BrowseFolder("选择音频缓存目录", curDir)
+		chosen, ok := platformBrowseFolder("选择音频缓存目录", curDir)
 		if !ok || strings.TrimSpace(chosen) == "" {
 			return
 		}
@@ -4615,7 +4591,7 @@ func (a *App) applyDownloadedUpdate() {
 	go func() {
 		isPortable := config.IsPortableMode()
 		a.applyingUpdate.Store(true)
-		win32.AllowForeground()
+		platformAllowForeground()
 		err := updater.ApplyUpdate(path, isPortable, config.ExeDir(), func() {
 			a.syncWindowState(true)
 			if a.client != nil {

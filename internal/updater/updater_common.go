@@ -1,9 +1,6 @@
-//go:build windows
-
 package updater
 
 import (
-	"archive/zip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,18 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"golang.org/x/sys/windows"
-	"golang.org/x/sys/windows/registry"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
@@ -35,6 +27,7 @@ const (
 	ReleasesPageURL = "https://github.com/Scluzlep/musicfox-gui/releases"
 
 	latestReleaseAPIURL   = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases/latest"
+	releasesListAPIURL    = "https://api.github.com/repos/" + RepoOwner + "/" + RepoName + "/releases?per_page=10"
 	checkHeaderTimeout    = 8 * time.Second
 	downloadHeaderTimeout = 12 * time.Second
 	progressInterval      = 80 * time.Millisecond
@@ -44,7 +37,27 @@ var (
 	proxyMetadataTimeout = 12 * time.Second
 	proxyHeaderTimeout   = 12 * time.Second
 	downloadStallTimeout = 20 * time.Second
+
+	updateDirMu      sync.RWMutex
+	customUpdateDir  string
 )
+
+// SetDownloadDir overrides the staging directory used by DownloadAsset (used on Android so FileProvider can share updates).
+func SetDownloadDir(dir string) {
+	updateDirMu.Lock()
+	customUpdateDir = strings.TrimSpace(dir)
+	updateDirMu.Unlock()
+}
+
+func resolveUpdateDir() string {
+	updateDirMu.RLock()
+	d := customUpdateDir
+	updateDirMu.RUnlock()
+	if d != "" {
+		return filepath.Clean(d)
+	}
+	return filepath.Join(os.TempDir(), "musicfox-update")
+}
 
 // ReleaseInfo describes a GitHub release and its selected downloadable asset.
 type ReleaseInfo struct {
@@ -66,12 +79,10 @@ type DownloadProgress struct {
 	ViaProxy   string
 }
 
-var readWindowsProxyFunc = readWindowsProxyFromRegistry
-
-// DetectProxyURL resolves the active proxy URL from the Windows Registry first,
+// DetectProxyURL resolves the active proxy URL from the platform settings first,
 // then falls back to extraEnvProxy and standard proxy environment variables.
 func DetectProxyURL(extraEnvProxy string) string {
-	if p := readWindowsProxyFunc(); p != "" {
+	if p := readSystemProxyURL(); p != "" {
 		return p
 	}
 	candidates := []string{
@@ -89,28 +100,6 @@ func DetectProxyURL(extraEnvProxy string) string {
 		}
 	}
 	return ""
-}
-
-func readWindowsProxyFromRegistry() string {
-	key, err := registry.OpenKey(
-		registry.CURRENT_USER,
-		`Software\Microsoft\Windows\CurrentVersion\Internet Settings`,
-		registry.QUERY_VALUE,
-	)
-	if err != nil {
-		return ""
-	}
-	defer key.Close()
-
-	enabled, _, err := key.GetIntegerValue("ProxyEnable")
-	if err != nil || enabled != 1 {
-		return ""
-	}
-	server, _, err := key.GetStringValue("ProxyServer")
-	if err != nil {
-		return ""
-	}
-	return parseProxyServer(server)
 }
 
 func parseProxyServer(raw string) string {
@@ -217,11 +206,13 @@ func comparePreRelease(p1, p2 string) int {
 }
 
 type githubRelease struct {
-	TagName string        `json:"tag_name"`
-	Name    string        `json:"name"`
-	Body    string        `json:"body"`
-	HTMLURL string        `json:"html_url"`
-	Assets  []githubAsset `json:"assets"`
+	TagName    string        `json:"tag_name"`
+	Name       string        `json:"name"`
+	Body       string        `json:"body"`
+	HTMLURL    string        `json:"html_url"`
+	Draft      bool          `json:"draft"`
+	Prerelease bool          `json:"prerelease"`
+	Assets     []githubAsset `json:"assets"`
 }
 
 type githubAsset struct {
@@ -297,37 +288,7 @@ func checkLatestFromURL(ctx context.Context, apiURL, currentVersion string, isPo
 	return info, hasUpdate, nil
 }
 
-func selectReleaseAsset(assets []githubAsset, isPortable bool) githubAsset {
-	if isPortable {
-		for _, a := range assets {
-			lower := strings.ToLower(a.Name)
-			if strings.Contains(lower, "portable") && strings.HasSuffix(lower, ".zip") {
-				return a
-			}
-		}
-		for _, a := range assets {
-			if strings.HasSuffix(strings.ToLower(a.Name), ".zip") {
-				return a
-			}
-		}
-		return githubAsset{}
-	}
-
-	for _, a := range assets {
-		lower := strings.ToLower(a.Name)
-		if strings.Contains(lower, "setup") && strings.HasSuffix(lower, ".exe") {
-			return a
-		}
-	}
-	for _, a := range assets {
-		if strings.HasSuffix(strings.ToLower(a.Name), ".exe") {
-			return a
-		}
-	}
-	return githubAsset{}
-}
-
-// DownloadAsset downloads the release asset into %TEMP%\musicfox-update\<safeName>,
+// DownloadAsset downloads the release asset into the staging directory,
 // trying any detected proxy first and falling back to a direct connection with a clean .part file.
 func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, onProgress func(DownloadProgress)) (string, error) {
 	if strings.TrimSpace(info.AssetURL) == "" {
@@ -338,7 +299,7 @@ func DownloadAsset(ctx context.Context, info ReleaseInfo, fallbackProxy string, 
 		return "", err
 	}
 
-	updateDir := filepath.Join(os.TempDir(), "musicfox-update")
+	updateDir := resolveUpdateDir()
 	if err := os.MkdirAll(updateDir, 0o755); err != nil {
 		return "", fmt.Errorf("create update directory: %w", err)
 	}
@@ -358,64 +319,35 @@ type idleTimeoutReader struct {
 	rc        io.ReadCloser
 	timeout   time.Duration
 	onStall   func()
-	mu        sync.Mutex
-	timer     *time.Timer
-	closed    bool
-	stalled   atomic.Bool
 	closeOnce sync.Once
 }
 
 func newIdleTimeoutReader(rc io.ReadCloser, timeout time.Duration, onStall func()) *idleTimeoutReader {
-	r := &idleTimeoutReader{
+	return &idleTimeoutReader{
 		rc:      rc,
 		timeout: timeout,
 		onStall: onStall,
 	}
-	if timeout > 0 {
-		r.timer = time.AfterFunc(timeout, func() {
-			r.mu.Lock()
-			alreadyClosed := r.closed
-			r.mu.Unlock()
-			if alreadyClosed {
-				return
-			}
-			r.stalled.Store(true)
-			if r.onStall != nil {
-				r.onStall()
-			}
-			r.closeOnce.Do(func() {
-				_ = r.rc.Close()
-			})
-		})
-	}
-	return r
 }
 
 func (r *idleTimeoutReader) Read(p []byte) (int, error) {
-	if r.stalled.Load() {
-		return 0, errors.New("download stalled: read idle timeout")
+	var timer *time.Timer
+	if r.timeout > 0 {
+		timer = time.AfterFunc(r.timeout, func() {
+			if r.onStall != nil {
+				r.onStall()
+			}
+			_ = r.Close()
+		})
 	}
 	n, err := r.rc.Read(p)
-	if r.stalled.Load() {
-		return n, errors.New("download stalled: read idle timeout")
-	}
-	if n > 0 && r.timer != nil {
-		r.mu.Lock()
-		if !r.closed {
-			r.timer.Reset(r.timeout)
-		}
-		r.mu.Unlock()
+	if timer != nil {
+		timer.Stop()
 	}
 	return n, err
 }
 
 func (r *idleTimeoutReader) Close() error {
-	r.mu.Lock()
-	r.closed = true
-	if r.timer != nil {
-		r.timer.Stop()
-	}
-	r.mu.Unlock()
 	var err error
 	r.closeOnce.Do(func() {
 		err = r.rc.Close()
@@ -584,7 +516,7 @@ func verifyAssetMagic(filePath, fileName string) error {
 	}
 	defer f.Close()
 
-	var header [4]byte
+	var header [8]byte
 	n, err := io.ReadFull(f, header[:])
 	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
 		return fmt.Errorf("verify magic read: %w", err)
@@ -596,9 +528,17 @@ func verifyAssetMagic(filePath, fileName string) error {
 		if n < 2 || header[0] != 'M' || header[1] != 'Z' {
 			return errors.New("invalid executable magic header (expected MZ)")
 		}
-	case strings.HasSuffix(lower, ".zip"):
+	case strings.HasSuffix(lower, ".zip"), strings.HasSuffix(lower, ".apk"):
 		if n < 4 || header[0] != 'P' || header[1] != 'K' || header[2] != 0x03 || header[3] != 0x04 {
-			return errors.New("invalid zip magic header (expected PK\\x03\\x04)")
+			return errors.New("invalid archive magic header (expected PK\\x03\\x04)")
+		}
+	case strings.HasSuffix(lower, ".tar.gz"), strings.HasSuffix(lower, ".tgz"):
+		if n < 2 || header[0] != 0x1f || header[1] != 0x8b {
+			return errors.New("invalid gzip magic header (expected 1f 8b)")
+		}
+	case strings.HasSuffix(lower, ".deb"):
+		if n < 8 || string(header[:8]) != "!<arch>\n" {
+			return errors.New("invalid deb archive magic header (expected !<arch>\\n)")
 		}
 	}
 	return nil
@@ -650,290 +590,4 @@ func doWithProxyFallback(
 		return err
 	}
 	return nil
-}
-
-func needsElevationForDir(dir string) bool {
-	f, err := os.CreateTemp(dir, ".musicfox-write-probe-*")
-	if err != nil {
-		var errno syscall.Errno
-		if errors.As(err, &errno) && errno == windows.ERROR_ACCESS_DENIED {
-			return true
-		}
-		return os.IsPermission(err)
-	}
-	name := f.Name()
-	_ = f.Close()
-	_ = os.Remove(name)
-	return false
-}
-
-func buildSetupApplyArgs(exeDir string) string {
-	return "/S --launch " + syscall.EscapeArg("--dir="+exeDir)
-}
-
-func withEnvVars(base []string, overrides map[string]string) []string {
-	if len(overrides) == 0 {
-		return base
-	}
-	upperKeys := make(map[string]struct{}, len(overrides))
-	for k := range overrides {
-		upperKeys[strings.ToUpper(k)] = struct{}{}
-	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, kv := range base {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok {
-			if _, drop := upperKeys[strings.ToUpper(k)]; drop {
-				continue
-			}
-		}
-		out = append(out, kv)
-	}
-	for k, v := range overrides {
-		out = append(out, k+"="+v)
-	}
-	return out
-}
-
-func isElevationRequiredErr(err error) bool {
-	var errno syscall.Errno
-	return errors.As(err, &errno) && errno == windows.ERROR_ELEVATION_REQUIRED
-}
-
-func launchSetupReal(absAsset, exeDir string, elevate bool) error {
-	if !elevate {
-		cmd := exec.Command(absAsset, "/S", "--launch", "--dir="+exeDir)
-		cmd.Dir = filepath.Dir(absAsset)
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
-		}
-		err := cmd.Start()
-		if err == nil {
-			if cmd.Process != nil {
-				_ = cmd.Process.Release()
-			}
-			return nil
-		}
-		if !isElevationRequiredErr(err) {
-			return fmt.Errorf("launch installer: %w", err)
-		}
-	}
-
-	verb, err := windows.UTF16PtrFromString("runas")
-	if err != nil {
-		return err
-	}
-	file, err := windows.UTF16PtrFromString(absAsset)
-	if err != nil {
-		return err
-	}
-	args, err := windows.UTF16PtrFromString(buildSetupApplyArgs(exeDir))
-	if err != nil {
-		return err
-	}
-	dir, err := windows.UTF16PtrFromString(filepath.Dir(absAsset))
-	if err != nil {
-		return err
-	}
-	if err := windows.ShellExecute(0, verb, file, args, dir, windows.SW_SHOWNORMAL); err != nil {
-		return fmt.Errorf("launch installer: %w", err)
-	}
-	return nil
-}
-
-func launchPortableReal(scriptPath, stagedDir, exeDir string) error {
-	cmd := exec.Command("cmd.exe", "/D", "/C", scriptPath)
-	cmd.Env = withEnvVars(os.Environ(), map[string]string{
-		"MF_STAGE": stagedDir,
-		"MF_DEST":  exeDir,
-	})
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		HideWindow:    true,
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.DETACHED_PROCESS,
-	}
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start portable updater: %w", err)
-	}
-	if cmd.Process != nil {
-		_ = cmd.Process.Release()
-	}
-	return nil
-}
-
-// ApplyUpdate launches the downloaded installer or extracts and applies a portable zip
-// FIRST, then invokes beforeExit and terminates the process with exit code 0.
-func ApplyUpdate(assetPath string, isPortable bool, exeDir string, beforeExit func()) error {
-	return applyUpdateWithLauncher(assetPath, isPortable, exeDir, beforeExit, launchSetupReal, launchPortableReal, os.Exit)
-}
-
-func applyUpdateWithLauncher(
-	assetPath string,
-	isPortable bool,
-	exeDir string,
-	beforeExit func(),
-	launchSetup func(absAsset, exeDir string, elevate bool) error,
-	launchPortable func(scriptPath, stagedDir, exeDir string) error,
-	exitFn func(int),
-) error {
-	if strings.TrimSpace(exeDir) == "" {
-		exePath, err := os.Executable()
-		if err != nil {
-			return fmt.Errorf("resolve executable path: %w", err)
-		}
-		exeDir = filepath.Dir(exePath)
-	}
-	exeDir = filepath.Clean(exeDir)
-	if absDir, err := filepath.Abs(exeDir); err == nil {
-		exeDir = absDir
-	}
-
-	if !isPortable {
-		absAsset, err := filepath.Abs(filepath.Clean(strings.TrimSpace(assetPath)))
-		if err != nil {
-			return fmt.Errorf("resolve installer path: %w", err)
-		}
-		if info, err := os.Stat(absAsset); err != nil || info.IsDir() {
-			if err != nil {
-				return fmt.Errorf("installer not accessible: %w", err)
-			}
-			return errors.New("installer path is a directory")
-		}
-
-		elevate := needsElevationForDir(exeDir)
-		if err := launchSetup(absAsset, exeDir, elevate); err != nil {
-			return err
-		}
-		if beforeExit != nil {
-			beforeExit()
-		}
-		if exitFn != nil {
-			exitFn(0)
-		}
-		return nil
-	}
-
-	updateDir := filepath.Join(os.TempDir(), "musicfox-update")
-	stagedDir := filepath.Clean(filepath.Join(updateDir, "staged"))
-	if absStage, err := filepath.Abs(stagedDir); err == nil {
-		stagedDir = absStage
-	}
-	if err := extractPortableZip(assetPath, stagedDir); err != nil {
-		return err
-	}
-
-	scriptPath := filepath.Join(updateDir, "apply.cmd")
-	scriptContent := buildPortableApplyScript()
-	if err := os.WriteFile(scriptPath, []byte(scriptContent), 0o644); err != nil {
-		return fmt.Errorf("write apply script: %w", err)
-	}
-
-	if err := launchPortable(scriptPath, stagedDir, exeDir); err != nil {
-		return err
-	}
-	if beforeExit != nil {
-		beforeExit()
-	}
-	if exitFn != nil {
-		exitFn(0)
-	}
-	return nil
-}
-
-func extractPortableZip(zipPath, stagedDir string) error {
-	if err := os.RemoveAll(stagedDir); err != nil {
-		return fmt.Errorf("clean staged dir: %w", err)
-	}
-	if err := os.MkdirAll(stagedDir, 0o755); err != nil {
-		return fmt.Errorf("create staged dir: %w", err)
-	}
-
-	r, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return fmt.Errorf("open zip archive: %w", err)
-	}
-	defer r.Close()
-
-	cleanBase := filepath.Clean(stagedDir)
-	for _, f := range r.File {
-		relName := strings.ReplaceAll(f.Name, "\\", "/")
-		if strings.HasPrefix(relName, "/") || strings.Contains(relName, ":") {
-			return fmt.Errorf("unsafe zip entry path: %q", f.Name)
-		}
-		target := filepath.Join(cleanBase, filepath.FromSlash(relName))
-		rel, err := filepath.Rel(cleanBase, target)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
-			return fmt.Errorf("zip-slip path rejected: %q", f.Name)
-		}
-		if isProtectedPortablePath(rel) {
-			continue
-		}
-		if f.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return fmt.Errorf("create zip dir: %w", err)
-			}
-			continue
-		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return fmt.Errorf("create zip parent dir: %w", err)
-		}
-		if err := copyZipEntry(f, target); err != nil {
-			return err
-		}
-	}
-
-	exePath := filepath.Join(cleanBase, "MusicFox.exe")
-	info, err := os.Stat(exePath)
-	if err != nil || info.IsDir() {
-		return errors.New("staged portable package missing MusicFox.exe")
-	}
-	return nil
-}
-
-func copyZipEntry(f *zip.File, target string) error {
-	rc, err := f.Open()
-	if err != nil {
-		return fmt.Errorf("open zip entry %q: %w", f.Name, err)
-	}
-	defer rc.Close()
-
-	out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("create extracted file %q: %w", target, err)
-	}
-	if _, err := io.Copy(out, rc); err != nil {
-		_ = out.Close()
-		return fmt.Errorf("extract zip entry %q: %w", f.Name, err)
-	}
-	if err := out.Close(); err != nil {
-		return fmt.Errorf("close extracted file %q: %w", target, err)
-	}
-	return nil
-}
-
-func isProtectedPortablePath(rel string) bool {
-	if rel == "." || rel == "" {
-		return false
-	}
-	first := strings.SplitN(rel, string(filepath.Separator), 2)[0]
-	switch strings.ToLower(first) {
-	case "portable.mode", "data", "cache":
-		return true
-	default:
-		return false
-	}
-}
-
-func buildPortableApplyScript() string {
-	var b strings.Builder
-	b.WriteString("@echo off\r\n")
-	b.WriteString("chcp 65001 > nul\r\n")
-	b.WriteString("ping 127.0.0.1 -n 3 > nul\r\n")
-	b.WriteString("robocopy \"%MF_STAGE%\\.\" \"%MF_DEST%\\.\" /E /IS /IT /R:5 /W:1 /XF portable.mode /XD data cache > nul\r\n")
-	b.WriteString("start \"\" /D \"%MF_DEST%\\.\" \"%MF_DEST%\\MusicFox.exe\"\r\n")
-	b.WriteString("rmdir /S /Q \"%MF_STAGE%\\.\" > nul 2>&1\r\n")
-	b.WriteString("(goto) 2>nul & del \"%~f0\"\r\n")
-	return b.String()
 }

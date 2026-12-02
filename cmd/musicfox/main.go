@@ -4,12 +4,20 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
+
+func exeFileName(base string) string {
+	if runtime.GOOS == "windows" {
+		return base + ".exe"
+	}
+	return base
+}
 
 func main() {
 	win32.EnableDPIAwareness()
@@ -20,8 +28,8 @@ func main() {
 		os.Exit(1)
 	}
 	dir := filepath.Dir(exe)
-	corePath := filepath.Join(dir, "musicfox-core.exe")
-	uiPath := filepath.Join(dir, "musicfox-ui.exe")
+	corePath := filepath.Join(dir, exeFileName("musicfox-core"))
+	uiPath := filepath.Join(dir, exeFileName("musicfox-ui"))
 
 	coreAlive := false
 	isAdmin := false

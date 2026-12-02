@@ -1,10 +1,11 @@
-name: Build Windows Binaries
+name: Build Cross-Platform Binaries
 
 on:
   push:
     branches:
       - main
       - master
+      - 'feat/**'
     tags:
       - 'v*'
   pull_request:
@@ -49,7 +50,7 @@ jobs:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
-        run: go test -tags noopengl -v -count=1 ./cmd/... ./internal/...
+        run: go test -tags noopengl -v -count=1 ./assets ./cmd/... ./internal/...
 
       - name: Build release packages
         shell: pwsh
@@ -68,7 +69,7 @@ jobs:
           ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length
 
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: MusicFox-windows-amd64
@@ -77,11 +78,104 @@ jobs:
             dist/MusicFox-*-Portable.zip
           if-no-files-found: error
 
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goarch: amd64
+            runner: ubuntu-24.04
+          - goarch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: true
+
+      - name: Install Linux X11/Wayland/ALSA build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libx11-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-xcb-dev \
+            libxcursor-dev \
+            libxfixes-dev \
+            libwayland-dev \
+            libegl-dev \
+            libasound2-dev \
+            fonts-noto-cjk \
+            dpkg
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run go vet
+        env:
+          CGO_ENABLED: '1'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: go vet ./...
+
+      - name: Run tests
+        env:
+          CGO_ENABLED: '1'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: go test -v -count=1 ./assets ./cmd/... ./internal/...
+
+      - name: Build Linux tar.gz and deb packages
+        env:
+          CGO_ENABLED: '1'
+          GOOS: linux
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          sed -i 's/\r$//' scripts/build_linux_packages.sh
+          chmod +x scripts/build_linux_packages.sh
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${{ github.ref_name }}"
+          else
+            APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
+            VER="v${APP_VER:-2.2.2}"
+          fi
+          bash scripts/build_linux_packages.sh "$VER" "${{ matrix.goarch }}"
+          ls -lh dist/
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicFox-linux-${{ matrix.goarch }}
+          path: |
+            dist/MusicFox-*-linux-${{ matrix.goarch }}.tar.gz
+            dist/MusicFox-*-linux-${{ matrix.goarch }}.deb
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-artifacts
+        run: |
+          sha256sum MusicFox-* | tee SHA256SUMS.txt
+
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: |
-            dist/MusicFox-${{ github.ref_name }}-windows-amd64-Setup.exe
-            dist/MusicFox-${{ github.ref_name }}-windows-amd64-Portable.zip
+          files: release-artifacts/*
           generate_release_notes: true
