@@ -221,6 +221,7 @@ jobs:
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           CC="$(ls -1 "${SDK_ROOT}"/ndk/28.2.13676358/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang | head -n1)" \
+          CXX="$(ls -1 "${SDK_ROOT}"/ndk/28.2.13676358/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang++ | head -n1)" \
             go vet ./cmd/musicfox-android
 
       - name: Build and sign Android APKs
