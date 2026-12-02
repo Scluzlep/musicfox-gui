@@ -4,6 +4,8 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.Configuration;
+import android.graphics.Color;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -28,6 +30,7 @@ public final class MusicFoxBridge {
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile boolean serviceRunning = false;
     private static volatile boolean serviceStarting = false;
+    private static volatile Boolean lastLightIcons = null;
 
     private MusicFoxBridge() {}
 
@@ -42,19 +45,49 @@ public final class MusicFoxBridge {
             }
             appContext = app;
             Gio.init(app);
+            int sampleRate = queryNativeOutputSampleRate(app);
             nativeInit(
                 app,
                 MusicFoxBridge.class,
                 app.getFilesDir().getAbsolutePath(),
                 app.getCacheDir().getAbsolutePath(),
-                Build.SUPPORTED_ABIS != null ? Build.SUPPORTED_ABIS : new String[0]
+                Build.SUPPORTED_ABIS != null ? Build.SUPPORTED_ABIS : new String[0],
+                sampleRate
             );
             initialized = true;
         }
     }
 
+    private static int queryNativeOutputSampleRate(Context app) {
+        if (app == null) {
+            return 48000;
+        }
+        try {
+            AudioManager am = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                String raw = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE);
+                if (raw != null && !raw.trim().isEmpty()) {
+                    int hz = Integer.parseInt(raw.trim());
+                    if (hz >= 44100 && hz <= 96000) {
+                        return hz;
+                    }
+                    if (hz > 0) {
+                        return Math.max(44100, Math.min(96000, hz));
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 48000;
+    }
+
     public static void setActivity(Activity act) {
         activityRef = new WeakReference<>(act);
+        Boolean li = lastLightIcons;
+        if (act != null && li != null) {
+            final boolean light = li;
+            MAIN_HANDLER.post(() -> applySystemBars(activityRef.get(), light));
+        }
     }
 
     public static void clearActivity(Activity act) {
@@ -250,24 +283,31 @@ public final class MusicFoxBridge {
         return night == Configuration.UI_MODE_NIGHT_YES;
     }
 
+    private static void applySystemBars(Activity cur, boolean lightIcons) {
+        if (cur == null || cur.isFinishing()) {
+            return;
+        }
+        Window w = cur.getWindow();
+        if (w == null) {
+            return;
+        }
+        w.setStatusBarColor(Color.TRANSPARENT);
+        w.setNavigationBarColor(Color.TRANSPARENT);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            w.setNavigationBarContrastEnforced(false);
+        }
+        WindowInsetsControllerCompat ctrl = new WindowInsetsControllerCompat(w, w.getDecorView());
+        ctrl.setAppearanceLightStatusBars(!lightIcons);
+        ctrl.setAppearanceLightNavigationBars(!lightIcons);
+    }
+
     public static void syncSystemBars(boolean lightIcons) {
+        lastLightIcons = lightIcons;
         Activity act = activityRef.get();
         if (act == null || act.isFinishing()) {
             return;
         }
-        MAIN_HANDLER.post(() -> {
-            Activity cur = activityRef.get();
-            if (cur == null || cur.isFinishing()) {
-                return;
-            }
-            Window w = cur.getWindow();
-            if (w == null) {
-                return;
-            }
-            WindowInsetsControllerCompat ctrl = new WindowInsetsControllerCompat(w, w.getDecorView());
-            ctrl.setAppearanceLightStatusBars(!lightIcons);
-            ctrl.setAppearanceLightNavigationBars(!lightIcons);
-        });
+        MAIN_HANDLER.post(() -> applySystemBars(activityRef.get(), lightIcons));
     }
 
     private static native void nativeInit(
@@ -275,7 +315,8 @@ public final class MusicFoxBridge {
         Class<?> bridgeClass,
         String filesDir,
         String cacheDir,
-        String[] supportedAbis
+        String[] supportedAbis,
+        int sampleRate
     );
 
     public static native void nativeOnPlay();

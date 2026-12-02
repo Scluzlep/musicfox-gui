@@ -799,3 +799,110 @@ func TestDecodeResolvedStreamLoudness(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectLoginMethodsAndErrorHandling(t *testing.T) {
+	config.SetRuntimeDirs(t.TempDir(), t.TempDir())
+	jar, err := config.NewPersistentCookieJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := NewClient(jar)
+
+	var seenPaths []string
+	var lastForm map[string]string
+	client.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenPaths = append(seenPaths, r.URL.Path)
+			bodyBytes, _ := io.ReadAll(r.Body)
+			vals, _ := url.ParseQuery(string(bodyBytes))
+			lastForm = map[string]string{
+				"params":    vals.Get("params"),
+				"encSecKey": vals.Get("encSecKey"),
+			}
+
+			switch r.URL.Path {
+			case "/weapi/sms/captcha/sent":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":true}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/login/cellphone":
+				h := make(http.Header)
+				h.Add("Set-Cookie", "MUSIC_U=mock_token_phone; Path=/")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"profile":{"userId":12345,"nickname":"CellUser","avatarUrl":"http://p1.music.126.net/a.jpg"}}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/login":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"cookie":"MUSIC_U=mock_token_email; Path=/; __csrf=csrf1","profile":{"userId":67890,"nickname":"EmailUser","avatarUrl":"https://p1.music.126.net/b.jpg"}}`)),
+					Request:    r,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":404}`)),
+					Request:    r,
+				}, nil
+			}
+		}),
+	})
+
+	ctx := context.Background()
+	if err := client.SendCaptcha(ctx, "13800138000", "+86"); err != nil {
+		t.Fatalf("SendCaptcha failed: %v", err)
+	}
+	if lastForm["params"] == "" || len(lastForm["encSecKey"]) != 256 {
+		t.Fatalf("expected encrypted weapi payload, got %+v", lastForm)
+	}
+
+	prof, err := client.LoginCellphoneCaptcha(ctx, "13800138000", "86", "123456")
+	if err != nil {
+		t.Fatalf("LoginCellphoneCaptcha failed: %v", err)
+	}
+	if prof.UserID != 12345 || prof.Nickname != "CellUser" || !strings.HasPrefix(prof.AvatarURL, "https://") {
+		t.Fatalf("unexpected cellphone profile: %+v", prof)
+	}
+	if !client.HasLoginCookie() {
+		t.Fatalf("expected MUSIC_U saved in PersistentCookieJar after cellphone login")
+	}
+
+	jar.Clear()
+	profEmail, err := client.LoginPassword(ctx, "tester@example.com", "secret-pass", "")
+	if err != nil {
+		t.Fatalf("LoginPassword(email) failed: %v", err)
+	}
+	if profEmail.UserID != 67890 || profEmail.Nickname != "EmailUser" {
+		t.Fatalf("unexpected email profile: %+v", profEmail)
+	}
+	if !client.HasLoginCookie() {
+		t.Fatalf("expected MUSIC_U imported from cookie field on email login")
+	}
+	if len(seenPaths) != 3 || seenPaths[0] != "/weapi/sms/captcha/sent" || seenPaths[1] != "/weapi/login/cellphone" || seenPaths[2] != "/weapi/login" {
+		t.Fatalf("unexpected Weapi endpoint sequence: %v", seenPaths)
+	}
+
+	// Verify risk-control error message stays actionable and never exposes secrets.
+	client.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"code":-460,"message":"Cheating"}`)),
+				Request:    r,
+			}, nil
+		}),
+	})
+	if _, err := client.LoginPassword(ctx, "13800138000", "super-secret-password", "86"); err == nil ||
+		!strings.Contains(err.Error(), "扫码登录") ||
+		strings.Contains(err.Error(), "super-secret-password") {
+		t.Fatalf("expected humanized risk-control error without password leak, got: %v", err)
+	}
+}

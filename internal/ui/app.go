@@ -42,6 +42,12 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/updater"
 )
 
+const (
+	loginTabCaptcha  = 0
+	loginTabPassword = 1
+	loginTabQR       = 2
+)
+
 type routeKind int
 
 const minimizeFreeMemoryDelay = 2 * time.Second
@@ -167,11 +173,17 @@ type frameView struct {
 	searchAlbums    []protocol.Album
 	searchArtists   []protocol.Artist
 
-	qrVisible               bool
-	qrOp                    paint.ImageOp
-	qrReady                 bool
-	qrStatus                string
-	queueOpen               bool
+	qrVisible            bool
+	qrOp                 paint.ImageOp
+	qrReady              bool
+	qrStatus             string
+	loginTab             int
+	loginSubmitting      bool
+	captchaSending       bool
+	captchaCooldownUntil time.Time
+	loginErrMsg          string
+	loginInfoMsg         string
+	queueOpen            bool
 	queueShowOrig           bool
 	createPlVisible         bool
 	createPlPrivate         bool
@@ -605,14 +617,33 @@ type App struct {
 	addPlClicks    []widget.Clickable
 	btnCloseAddPl  widget.Clickable
 
-	// QR login modal
-	qrVisible      bool
-	qrCancel       context.CancelFunc
-	qrOp           paint.ImageOp
-	qrReady        bool
-	qrStatus       string
-	btnCenterLogin widget.Clickable
-	btnCloseQR     widget.Clickable
+	// Login modal (验证码登录 | 密码登录 | 扫码登录)
+	qrVisible            bool
+	qrCancel             context.CancelFunc
+	qrOp                 paint.ImageOp
+	qrReady              bool
+	qrStatus             string
+	loginTab             int
+	loginSubmitting      bool
+	captchaSending       bool
+	captchaCooldownUntil time.Time
+	loginErrMsg          string
+	loginInfoMsg         string
+	pendingLoginClear    bool
+	loginReqEpoch        uint64
+	loginModalList       widget.List
+	loginEditorsInit     bool
+	loginCountryEd       widget.Editor
+	loginPhoneEd         widget.Editor
+	loginCaptchaEd       widget.Editor
+	loginAccountEd       widget.Editor
+	loginPasswordEd      widget.Editor
+	btnLoginTabs         [3]widget.Clickable
+	btnSendCaptcha       widget.Clickable
+	btnLoginSubmit       widget.Clickable
+	btnQRRefresh         widget.Clickable
+	btnCenterLogin       widget.Clickable
+	btnCloseQR           widget.Clickable
 
 	// Bottom bar & Now playing controls
 	seekFloat        widget.Float
@@ -776,25 +807,40 @@ type App struct {
 	npVolTouchOpening      bool
 
 	// Cross-platform insets / mobile state
-	frameRawSize       image.Point
-	frameInsetOff      image.Point
-	lastBarColor       color.NRGBA
-	lastBarColSet      bool
-	btnSetOverlayPerm  widget.Clickable
-	mobileNavClicks    [5]widget.Clickable
-	btnMobMiniBar      widget.Clickable
-	btnMobMiniPlay     widget.Clickable
-	btnMobMiniQueue    widget.Clickable
-	btnMobSearchOpen   widget.Clickable
-	btnMobSearchClear  widget.Clickable
-	btnMobNpToggleView  widget.Clickable
-	btnMobNpCoverToggle widget.Clickable
-	btnMobNpMore        widget.Clickable
-	btnMobNpQueue       widget.Clickable
-	mobCtxClicks        [8]widget.Clickable
-	mobSheetBlockTags   [4]byte
-	mobNpShowLyrics     bool
-	brandLogoOnce       sync.Once
+	frameRawSize           image.Point
+	frameSafeSize          image.Point
+	frameInsetOff          image.Point
+	lastBarLightIcons      bool
+	lastBarColSet          bool
+	btnSetOverlayPerm      widget.Clickable
+	mobileNavClicks        [5]widget.Clickable
+	btnMobMiniBar          widget.Clickable
+	btnMobMiniPlay         widget.Clickable
+	btnMobMiniQueue        widget.Clickable
+	btnMobSearchOpen       widget.Clickable
+	btnMobSearchClear      widget.Clickable
+	btnMobNpCoverToggle    widget.Clickable
+	mobNpLyricTapTag       byte
+	mobNpTapActive         bool
+	mobNpTapMoved          bool
+	mobNpTapPID            pointer.ID
+	mobNpTapStart          f32.Point
+	mobLastCtxMenu         *trackMenuTarget
+	btnMobNpMore           widget.Clickable
+	btnMobNpQueue          widget.Clickable
+	mobCtxClicks           [8]widget.Clickable
+	mobSheetBlockTags      [4]byte
+	mobNpShowLyrics        bool
+	lastMobTopSearchW      int
+	lastMobTopLabelH       int
+	lastMobSheetRowH       int
+	lastMobSheetLabelH     int
+	lastMobNpTopLabelH     int
+	lastMobNpCoverPx       int
+	lastMobNpBottomPad     int
+	lastLoginCaptchaFieldW int
+	lastFrameWidthDp       float32
+	brandLogoOnce          sync.Once
 	brandLogoImg        paint.ImageOp
 }
 
@@ -805,6 +851,25 @@ func (a *App) brandIconOp() paint.ImageOp {
 		}
 	})
 	return a.brandLogoImg
+}
+
+func (a *App) fullBleedRect(sz image.Point) image.Rectangle {
+	if a.frameRawSize.X > 0 && a.frameRawSize.Y > 0 {
+		return image.Rectangle{
+			Min: image.Pt(-a.frameInsetOff.X, -a.frameInsetOff.Y),
+			Max: image.Pt(a.frameRawSize.X-a.frameInsetOff.X, a.frameRawSize.Y-a.frameInsetOff.Y),
+		}
+	}
+	return image.Rectangle{Max: sz}
+}
+
+func (a *App) bottomInsetExtensionPx() int {
+	if a.frameRawSize.X > 0 && a.frameRawSize.Y > 0 && a.frameSafeSize.Y > 0 {
+		if ext := (a.frameRawSize.Y - a.frameInsetOff.Y) - a.frameSafeSize.Y; ext > 0 {
+			return ext
+		}
+	}
+	return 0
 }
 
 func (a *App) drawBrandBadge(gtx layout.Context, dpSize unit.Dp) layout.Dimensions {
@@ -962,6 +1027,7 @@ func Run(client *protocol.Client) {
 		a.lyricList.List.Axis = layout.Vertical
 		a.fontPickerList.List.Axis = layout.Vertical
 		a.accentHexEditor.SingleLine = true
+		a.initLoginModalWidgets()
 
 		a.covers = NewCoverManager(func() {
 			w.Invalidate()
@@ -1033,6 +1099,7 @@ func Run(client *protocol.Client) {
 			case app.DestroyEvent:
 				a.unsuspendHotkeysSyncIfRecording()
 				a.setRecordingAction("")
+				a.closeQRModal()
 				a.restoreFullscreenLyricIfNeeded(true)
 				a.syncWindowState(true)
 				if platformExitOnDestroy() {
@@ -1151,6 +1218,7 @@ func (a *App) setShowNowPlaying(open bool) {
 	a.mu.Unlock()
 	if !open {
 		a.npSeeking = false
+		a.mobNpShowLyrics = false
 	}
 }
 
@@ -1481,11 +1549,17 @@ func (a *App) snapshotView() frameView {
 		searchPlaylists:         a.searchPlaylists,
 		searchAlbums:            a.searchAlbums,
 		searchArtists:           a.searchArtists,
-		qrVisible:               a.qrVisible,
-		qrOp:                    a.qrOp,
-		qrReady:                 a.qrReady,
-		qrStatus:                a.qrStatus,
-		queueOpen:               a.queueOpen,
+		qrVisible:            a.qrVisible,
+		qrOp:                 a.qrOp,
+		qrReady:              a.qrReady,
+		qrStatus:             a.qrStatus,
+		loginTab:             a.loginTab,
+		loginSubmitting:      a.loginSubmitting,
+		captchaSending:       a.captchaSending,
+		captchaCooldownUntil: a.captchaCooldownUntil,
+		loginErrMsg:          a.loginErrMsg,
+		loginInfoMsg:         a.loginInfoMsg,
+		queueOpen:            a.queueOpen,
 		queueShowOrig:           a.queueShowOrig,
 		createPlVisible:         a.createPlVisible,
 		createPlPrivate:         a.createPlPrivate,
@@ -1533,7 +1607,12 @@ func (a *App) isAnyEditorFocused(gtx layout.Context) bool {
 		gtx.Focused(&a.accentHexEditor) ||
 		gtx.Focused(&a.fontSearchEditor) ||
 		gtx.Focused(&a.fontCustomEditor) ||
-		gtx.Focused(&a.createPlEditor)
+		gtx.Focused(&a.createPlEditor) ||
+		gtx.Focused(&a.loginCountryEd) ||
+		gtx.Focused(&a.loginPhoneEd) ||
+		gtx.Focused(&a.loginCaptchaEd) ||
+		gtx.Focused(&a.loginAccountEd) ||
+		gtx.Focused(&a.loginPasswordEd)
 }
 
 func (a *App) handleGlobalKeys(gtx layout.Context) {
@@ -1898,6 +1977,8 @@ func (a *App) renderFrame(gtx layout.Context) {
 	a.pendingBack = false
 	createDone := a.createPlDone
 	a.createPlDone = false
+	loginClear := a.pendingLoginClear
+	a.pendingLoginClear = false
 	pendingUIFont := a.pendingUIFont
 	a.pendingUIFont = nil
 	uiFam := a.snap.UIFontFamily
@@ -1933,6 +2014,9 @@ func (a *App) renderFrame(gtx layout.Context) {
 	if createDone {
 		a.createPlVisible = false
 		a.createPlEditor.SetText("")
+	}
+	if loginClear {
+		a.resetSensitiveLoginEditors()
 	}
 	if pendingBack {
 		a.goBack()
@@ -2083,25 +2167,30 @@ func (a *App) renderFrame(gtx layout.Context) {
 		a.npSeekHover = false
 		a.npSeeking = false
 	}
-	qTarget := float32(0)
 	if a.queueOpen {
-		qTarget = 1
+		animating = expApproach(&a.queueAnim, 1, dt, 22.0, 0.002) || animating
+	} else if a.queueAnim > 0 {
+		animating = stepAnim(&a.queueAnim, 0, dt, 0.14) || animating
 	}
-	animating = expApproach(&a.queueAnim, qTarget, dt, 16.0, 0.002) || animating
 	if a.qualityMenuOpen {
 		animating = expApproach(&a.qualityMenuAnim, 1, dt, 28.0, 0.003) || animating
 	} else if a.qualityMenuAnim > 0 {
-		animating = stepAnim(&a.qualityMenuAnim, 0, dt, 0.09) || animating
+		animating = stepAnim(&a.qualityMenuAnim, 0, dt, 0.12) || animating
 	}
 	if a.userMenuOpen {
 		animating = expApproach(&a.userMenuAnim, 1, dt, 28.0, 0.003) || animating
 	} else if a.userMenuAnim > 0 {
-		animating = stepAnim(&a.userMenuAnim, 0, dt, 0.09) || animating
+		animating = stepAnim(&a.userMenuAnim, 0, dt, 0.12) || animating
 	}
 	if a.ctxMenu != nil {
+		cp := *a.ctxMenu
+		a.mobLastCtxMenu = &cp
 		animating = expApproach(&a.ctxMenuAnim, 1, dt, 28.0, 0.003) || animating
 	} else if a.ctxMenuAnim > 0 {
-		animating = stepAnim(&a.ctxMenuAnim, 0, dt, 0.09) || animating
+		animating = stepAnim(&a.ctxMenuAnim, 0, dt, 0.12) || animating
+		if a.ctxMenuAnim <= 0.001 {
+			a.mobLastCtxMenu = nil
+		}
 	}
 	if a.npBgDropdownOpen {
 		animating = expApproach(&a.npBgDropdownAnim, 1, dt, 28.0, 0.003) || animating
@@ -2124,12 +2213,18 @@ func (a *App) renderFrame(gtx layout.Context) {
 		a.lastPtrActivity = now
 	}
 	a.npChromeLastMove = a.lastPtrActivity
+	pxPerDp := gtx.Metric.PxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	a.frameSafeSize = gtx.Constraints.Max
 	a.mu.Lock()
+	a.lastFrameWidthDp = float32(gtx.Constraints.Max.X) / pxPerDp
 	a.lastDrawPosMs = v.snap.PositionMs
 	a.lastDrawSweep = v.snap.WordProgress
 	a.mu.Unlock()
 	applyThemePalette(a.th, v.pal)
-	a.platformSyncSystemBars(v.pal)
+	a.platformSyncSystemBars(v.pal, v.npAnim > 0.5)
 	a.covers.SetProxyMode(v.snap.ProxyMode)
 
 	if v.snap.User != nil && v.snap.User.UserID != 0 && !v.likedLoaded && !v.likedLoading {
@@ -2137,14 +2232,8 @@ func (a *App) renderFrame(gtx layout.Context) {
 		v = a.snapshotView()
 	}
 
-	bgRect := clip.Rect{Max: gtx.Constraints.Max}
-	if a.frameRawSize.X > 0 && a.frameRawSize.Y > 0 {
-		bgRect = clip.Rect{
-			Min: image.Pt(-a.frameInsetOff.X, -a.frameInsetOff.Y),
-			Max: image.Pt(a.frameRawSize.X-a.frameInsetOff.X, a.frameRawSize.Y-a.frameInsetOff.Y),
-		}
-	}
-	paint.FillShape(gtx.Ops, v.pal.Bg, bgRect.Op())
+	bleed := a.fullBleedRect(gtx.Constraints.Max)
+	paint.FillShape(gtx.Ops, v.pal.Bg, clip.Rect(bleed).Op())
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -2169,9 +2258,10 @@ func (a *App) renderFrame(gtx layout.Context) {
 				return a.layoutNowPlaying(gtx, v)
 			}
 			sz := gtx.Constraints.Max
+			npBleed := a.fullBleedRect(sz)
 			e := easeOutQuint(v.npAnim)
-			paint.FillShape(gtx.Ops, color.NRGBA{R: 6, G: 7, B: 10, A: uint8(165 * e)}, clip.Rect{Max: sz}.Op())
-			yOff := int(math.Round(float64(sz.Y) * float64(1-e)))
+			paint.FillShape(gtx.Ops, color.NRGBA{R: 6, G: 7, B: 10, A: uint8(165 * e)}, clip.Rect(npBleed).Op())
+			yOff := int(math.Round(float64(npBleed.Dy()) * float64(1-e)))
 			tStack := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
 			dims := a.layoutNowPlaying(gtx, v)
 			tStack.Pop()
@@ -2207,7 +2297,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 			}
 			scrim := v.pal.ModalScrim
 			scrim.A = uint8(float32(scrim.A) * e)
-			paint.FillShape(gtx.Ops, scrim, clip.Rect{Max: sz}.Op())
+			paint.FillShape(gtx.Ops, scrim, clip.Rect(a.fullBleedRect(sz)).Op())
 			a.blockPointerArea(gtx, sz, &a.modalScrimBlockTag)
 			if e < 0.999 {
 				yOff := int(math.Round(float64(1-e) * float64(gtx.Dp(unit.Dp(12)))))
@@ -2228,7 +2318,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 			return layout.Dimensions{}
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-			if a.ctxMenu == nil {
+			if a.ctxMenu == nil && (!isMobileLayout(gtx) || a.mobLastCtxMenu == nil || v.ctxMenuAnim <= 0.001) {
 				return layout.Dimensions{}
 			}
 			return a.layoutTrackContextMenu(gtx, v)
@@ -4282,23 +4372,141 @@ func (a *App) doLogout() {
 	}()
 }
 
-func (a *App) startQRModal() {
-	a.closeQRModal()
-	ctx, cancel := context.WithCancel(context.Background())
+func (a *App) resetSensitiveLoginEditors() {
+	a.loginCaptchaEd = widget.Editor{
+		SingleLine: true,
+		Submit:     true,
+		Filter:     "0123456789",
+	}
+	a.loginPasswordEd = widget.Editor{
+		SingleLine: true,
+		Submit:     true,
+		Mask:       '•',
+	}
+}
 
+func (a *App) initLoginModalWidgets() {
+	if a.loginEditorsInit {
+		return
+	}
+	a.loginEditorsInit = true
+	a.loginModalList.List.Axis = layout.Vertical
+	a.loginCountryEd.SingleLine = true
+	a.loginCountryEd.Filter = "0123456789"
+	if strings.TrimSpace(a.loginCountryEd.Text()) == "" {
+		a.loginCountryEd.SetText("86")
+	}
+	a.loginPhoneEd.SingleLine = true
+	a.loginPhoneEd.Filter = "0123456789"
+	a.loginAccountEd.SingleLine = true
+	a.resetSensitiveLoginEditors()
+}
+
+func defaultLoginTab(widthDp float32) int {
+	if runtime.GOOS == "android" || (widthDp > 0 && widthDp < 600) {
+		return loginTabCaptcha
+	}
+	return loginTabQR
+}
+
+func formatIPCError(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.TrimSpace(err.Error())
+	for _, prefix := range []string{"http 400: ", "http 502: ", "http 500: ", "http 401: "} {
+		if strings.HasPrefix(s, prefix) {
+			s = strings.TrimSpace(strings.TrimPrefix(s, prefix))
+			break
+		}
+	}
+	return s
+}
+
+func (a *App) startQRModal() {
+	a.initLoginModalWidgets()
+	a.resetSensitiveLoginEditors()
 	a.mu.Lock()
-	a.qrCancel = cancel
+	oldCancel := a.qrCancel
+	a.qrCancel = nil
+	a.loginReqEpoch++
+	a.pendingLoginClear = false
+	wDp := a.lastFrameWidthDp
+	if wDp <= 0 && a.frameRawSize.X > 0 {
+		px := a.lastPxPerDp
+		if px <= 0 {
+			px = 1
+		}
+		wDp = float32(a.frameRawSize.X) / px
+	}
+	tab := defaultLoginTab(wDp)
+	a.loginTab = tab
 	a.qrVisible = true
 	a.qrReady = false
+	a.qrOp = paint.ImageOp{}
+	a.qrStatus = ""
+	a.loginSubmitting = false
+	a.captchaSending = false
+	a.loginErrMsg = ""
+	a.loginInfoMsg = ""
+	a.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
+	if tab == loginTabQR {
+		a.startQRPolling()
+	}
+	a.invalidate()
+}
+
+func (a *App) switchLoginTab(tab int) {
+	if tab < loginTabCaptcha || tab > loginTabQR {
+		tab = loginTabCaptcha
+	}
+	a.mu.Lock()
+	if a.loginTab == tab && (tab != loginTabQR || a.qrCancel != nil || a.qrReady) {
+		a.mu.Unlock()
+		return
+	}
+	oldCancel := a.qrCancel
+	if tab != loginTabQR {
+		a.qrCancel = nil
+		a.qrReady = false
+		a.qrOp = paint.ImageOp{}
+	}
+	a.loginReqEpoch++
+	a.loginTab = tab
+	a.loginErrMsg = ""
+	a.loginInfoMsg = ""
+	a.mu.Unlock()
+	if tab != loginTabQR && oldCancel != nil {
+		oldCancel()
+	}
+	if tab == loginTabQR {
+		a.startQRPolling()
+	}
+	a.invalidate()
+}
+
+func (a *App) startQRPolling() {
+	a.mu.Lock()
+	oldCancel := a.qrCancel
+	ctx, cancel := context.WithCancel(context.Background())
+	a.qrCancel = cancel
+	a.qrReady = false
+	a.qrOp = paint.ImageOp{}
 	a.qrStatus = "正在获取二维码..."
 	a.mu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+	}
 
 	go func() {
 		startRes, err := a.client.QRStart(ctx)
 		if err != nil {
 			a.mu.Lock()
-			if ctx.Err() == nil {
-				a.qrStatus = "获取二维码失败: " + err.Error()
+			if ctx.Err() == nil && a.qrCancel != nil && a.loginTab == loginTabQR {
+				a.qrStatus = "获取二维码失败: " + formatIPCError(err)
 			}
 			a.mu.Unlock()
 			a.invalidate()
@@ -4308,7 +4516,7 @@ func (a *App) startQRModal() {
 		if err == nil {
 			if img, err := png.Decode(bytes.NewReader(pngData)); err == nil {
 				a.mu.Lock()
-				if ctx.Err() == nil {
+				if ctx.Err() == nil && a.loginTab == loginTabQR {
 					a.qrOp = paint.NewImageOp(img)
 					a.qrReady = true
 					a.qrStatus = "请使用网易云音乐 App 扫码登录"
@@ -4329,26 +4537,29 @@ func (a *App) startQRModal() {
 				chk, err := a.client.QRCheck(chkCtx, startRes.UniKey)
 				chkCancel()
 				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
 					continue
 				}
 				switch chk.Code {
 				case 800:
 					a.mu.Lock()
-					if ctx.Err() == nil {
-						a.qrStatus = "二维码已过期，请关闭重试"
+					if ctx.Err() == nil && a.loginTab == loginTabQR {
+						a.qrStatus = "二维码已过期，请点击刷新"
 					}
 					a.mu.Unlock()
 					a.invalidate()
 					return
 				case 801:
 					a.mu.Lock()
-					if ctx.Err() == nil {
+					if ctx.Err() == nil && a.loginTab == loginTabQR {
 						a.qrStatus = "等待扫码..."
 					}
 					a.mu.Unlock()
 				case 802:
 					a.mu.Lock()
-					if ctx.Err() == nil {
+					if ctx.Err() == nil && a.loginTab == loginTabQR {
 						a.qrStatus = "扫码成功，请在手机上确认"
 					}
 					a.mu.Unlock()
@@ -4360,33 +4571,238 @@ func (a *App) startQRModal() {
 							msg += ": " + chk.Message
 						}
 						a.mu.Lock()
-						if ctx.Err() == nil {
+						if ctx.Err() == nil && a.loginTab == loginTabQR {
 							a.qrStatus = msg
 						}
 						a.mu.Unlock()
 						a.invalidate()
 						return
 					}
-					a.mu.Lock()
-					if ctx.Err() == nil {
-						a.qrVisible = false
-						a.qrCancel = nil
-						a.qrOp = paint.ImageOp{}
-						a.qrReady = false
-						a.likedLoaded = false
-						a.playlistsLoaded = false
-						a.cloudLoaded = false
-						a.homeLoaded = false
-					}
-					a.mu.Unlock()
-					a.ensureLikedLoaded()
-					a.loadHome(true)
-					a.invalidate()
+					a.completeLoginSuccess(chk.Profile)
 					return
 				}
 			}
 		}
 	}()
+}
+
+func (a *App) completeLoginSuccess(prof *protocol.UserProfile) {
+	a.mu.Lock()
+	cancel := a.qrCancel
+	a.qrCancel = nil
+	a.qrVisible = false
+	a.qrOp = paint.ImageOp{}
+	a.qrReady = false
+	a.qrStatus = ""
+	a.loginSubmitting = false
+	a.captchaSending = false
+	a.loginErrMsg = ""
+	a.loginInfoMsg = ""
+	a.pendingLoginClear = true
+	a.loginReqEpoch++
+	if prof != nil && prof.UserID != 0 {
+		a.snap.User = prof
+	}
+	a.likedLoaded = false
+	a.playlistsLoaded = false
+	a.cloudLoaded = false
+	a.homeLoaded = false
+	a.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	a.ensureLikedLoaded()
+	a.loadHome(true)
+	a.invalidate()
+}
+
+func (a *App) sendLoginCaptcha() {
+	phone := strings.TrimSpace(a.loginPhoneEd.Text())
+	ctcode := strings.TrimSpace(a.loginCountryEd.Text())
+	if ctcode == "" {
+		ctcode = "86"
+	}
+	if phone == "" {
+		a.mu.Lock()
+		a.loginErrMsg = "请输入手机号"
+		a.loginInfoMsg = ""
+		a.mu.Unlock()
+		a.invalidate()
+		return
+	}
+	a.mu.Lock()
+	if a.captchaSending || time.Now().Before(a.captchaCooldownUntil) {
+		a.mu.Unlock()
+		return
+	}
+	reqEpoch := a.loginReqEpoch
+	a.captchaSending = true
+	a.loginErrMsg = ""
+	a.loginInfoMsg = ""
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		err := a.client.SendCaptcha(ctx, protocol.CaptchaSendRequest{
+			Phone:       phone,
+			CountryCode: ctcode,
+		})
+		a.mu.Lock()
+		if a.loginReqEpoch != reqEpoch {
+			a.mu.Unlock()
+			return
+		}
+		a.captchaSending = false
+		if err != nil {
+			a.loginErrMsg = formatIPCError(err)
+			a.loginInfoMsg = ""
+		} else {
+			a.captchaCooldownUntil = time.Now().Add(60 * time.Second)
+			a.loginErrMsg = ""
+			a.loginInfoMsg = "验证码已发送，请注意查收短信"
+		}
+		a.mu.Unlock()
+		a.invalidate()
+	}()
+}
+
+func (a *App) submitDirectLogin() {
+	a.mu.Lock()
+	tab := a.loginTab
+	if a.loginSubmitting {
+		a.mu.Unlock()
+		return
+	}
+	reqEpoch := a.loginReqEpoch
+	a.mu.Unlock()
+
+	ctcode := strings.TrimSpace(a.loginCountryEd.Text())
+	if ctcode == "" {
+		ctcode = "86"
+	}
+
+	switch tab {
+	case loginTabCaptcha:
+		phone := strings.TrimSpace(a.loginPhoneEd.Text())
+		code := strings.TrimSpace(a.loginCaptchaEd.Text())
+		if phone == "" {
+			a.mu.Lock()
+			a.loginErrMsg = "请输入手机号"
+			a.loginInfoMsg = ""
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		if code == "" {
+			a.mu.Lock()
+			a.loginErrMsg = "请输入短信验证码"
+			a.loginInfoMsg = ""
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.mu.Lock()
+		a.loginSubmitting = true
+		a.loginErrMsg = ""
+		a.loginInfoMsg = ""
+		a.mu.Unlock()
+		a.invalidate()
+
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			res, err := a.client.LoginCellphone(ctx, protocol.CellphoneLoginRequest{
+				Phone:       phone,
+				CountryCode: ctcode,
+				Captcha:     code,
+			})
+			a.mu.Lock()
+			if a.loginReqEpoch != reqEpoch {
+				a.mu.Unlock()
+				return
+			}
+			a.mu.Unlock()
+			if err != nil || res.Profile == nil || res.Profile.UserID == 0 {
+				msg := "验证码登录失败，请稍后重试"
+				if err != nil {
+					msg = formatIPCError(err)
+				} else if res.Message != "" {
+					msg = res.Message
+				}
+				a.mu.Lock()
+				if a.loginReqEpoch == reqEpoch {
+					a.loginSubmitting = false
+					a.loginErrMsg = msg
+					a.loginInfoMsg = ""
+				}
+				a.mu.Unlock()
+				a.invalidate()
+				return
+			}
+			a.completeLoginSuccess(res.Profile)
+		}()
+	case loginTabPassword:
+		acc := strings.TrimSpace(a.loginAccountEd.Text())
+		pwd := a.loginPasswordEd.Text()
+		if acc == "" {
+			a.mu.Lock()
+			a.loginErrMsg = "请输入手机号或邮箱"
+			a.loginInfoMsg = ""
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		if pwd == "" {
+			a.mu.Lock()
+			a.loginErrMsg = "请输入登录密码"
+			a.loginInfoMsg = ""
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.mu.Lock()
+		a.loginSubmitting = true
+		a.loginErrMsg = ""
+		a.loginInfoMsg = ""
+		a.mu.Unlock()
+		a.invalidate()
+
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+			defer cancel()
+			res, err := a.client.LoginPassword(ctx, protocol.PasswordLoginRequest{
+				Account:     acc,
+				Password:    pwd,
+				CountryCode: ctcode,
+			})
+			a.mu.Lock()
+			if a.loginReqEpoch != reqEpoch {
+				a.mu.Unlock()
+				return
+			}
+			a.mu.Unlock()
+			if err != nil || res.Profile == nil || res.Profile.UserID == 0 {
+				msg := "密码登录失败，请检查账号或密码"
+				if err != nil {
+					msg = formatIPCError(err)
+				} else if res.Message != "" {
+					msg = res.Message
+				}
+				a.mu.Lock()
+				if a.loginReqEpoch == reqEpoch {
+					a.loginSubmitting = false
+					a.loginErrMsg = msg
+					a.loginInfoMsg = ""
+				}
+				a.mu.Unlock()
+				a.invalidate()
+				return
+			}
+			a.completeLoginSuccess(res.Profile)
+		}()
+	}
 }
 
 func (a *App) closeQRModal() {
@@ -4396,10 +4812,18 @@ func (a *App) closeQRModal() {
 	a.qrVisible = false
 	a.qrOp = paint.ImageOp{}
 	a.qrReady = false
+	a.qrStatus = ""
+	a.loginSubmitting = false
+	a.captchaSending = false
+	a.loginErrMsg = ""
+	a.loginInfoMsg = ""
+	a.pendingLoginClear = false
+	a.loginReqEpoch++
 	a.mu.Unlock()
 	if cancel != nil {
 		cancel()
 	}
+	a.resetSensitiveLoginEditors()
 }
 
 func (a *App) openFontPicker(curFamily, target string) {

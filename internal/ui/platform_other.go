@@ -39,4 +39,4 @@ func platformOpenFolder(dir string) error    { return win32.OpenFolder(dir) }
 func platformBrowseFolder(_, _ string) (string, bool) {
 	return "", false
 }
-func (a *App) platformSyncSystemBars(_ ThemePalette) {}
+func (a *App) platformSyncSystemBars(_ ThemePalette, _ bool) {}

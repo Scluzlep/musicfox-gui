@@ -11,6 +11,7 @@ import (
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/coresvc"
+	"github.com/Scluzlep/musicfox-gui/internal/player"
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 	"github.com/Scluzlep/musicfox-gui/internal/ui"
 	"github.com/Scluzlep/musicfox-gui/internal/updater"
@@ -93,6 +94,7 @@ func main() {
 	updatesDir := filepath.Join(cacheBase, "updates")
 
 	config.SetRuntimeDirs(dataDir, audioCacheDir)
+	player.SetAndroidOutputSampleRate(initData.sampleRate)
 	updater.SetDownloadDir(updatesDir)
 	updater.SetAndroidEnv(initData.abis, jniInstallAPK)
 

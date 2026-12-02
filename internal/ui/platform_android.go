@@ -3,7 +3,6 @@
 package ui
 
 import (
-	"image/color"
 	"os"
 	"sync"
 
@@ -69,20 +68,19 @@ func platformBrowseFolder(_, _ string) (string, bool) {
 	return "", false
 }
 
-func (a *App) platformSyncSystemBars(pal ThemePalette) {
+func (a *App) platformSyncSystemBars(pal ThemePalette, npOpen bool) {
 	if a.win == nil {
 		return
 	}
-	col := color.NRGBA{R: pal.Bg.R, G: pal.Bg.G, B: pal.Bg.B, A: 255}
+	wantLightIcons := pal.Dark || npOpen
 	a.mu.Lock()
-	changed := !a.lastBarColSet || a.lastBarColor != col
+	changed := !a.lastBarColSet || a.lastBarLightIcons != wantLightIcons
 	if changed {
-		a.lastBarColor = col
+		a.lastBarLightIcons = wantLightIcons
 		a.lastBarColSet = true
 	}
 	a.mu.Unlock()
 	if changed {
-		a.win.Option(app.StatusColor(col), app.NavigationColor(col))
-		callAndroidSystemBarsSync(pal.Dark)
+		callAndroidSystemBarsSync(wantLightIcons)
 	}
 }

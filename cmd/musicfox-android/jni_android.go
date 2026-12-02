@@ -299,9 +299,10 @@ import (
 )
 
 type androidInitData struct {
-	filesDir string
-	cacheDir string
-	abis     []string
+	filesDir   string
+	cacheDir   string
+	abis       []string
+	sampleRate int
 }
 
 var (
@@ -353,6 +354,7 @@ func Java_com_scluzlep_musicfox_MusicFoxBridge_nativeInit(
 	jFiles C.jstring,
 	jCache C.jstring,
 	jAbis C.jobjectArray,
+	jSampleRate C.jint,
 ) {
 	_ = cls
 	_ = appCtx
@@ -378,9 +380,10 @@ func Java_com_scluzlep_musicfox_MusicFoxBridge_nativeInit(
 	}
 	initOnce.Do(func() {
 		initCh <- androidInitData{
-			filesDir: filesDir,
-			cacheDir: cacheDir,
-			abis:     abis,
+			filesDir:   filesDir,
+			cacheDir:   cacheDir,
+			abis:       abis,
+			sampleRate: int(jSampleRate),
 		}
 		close(initCh)
 	})

@@ -366,4 +366,4 @@ func platformBrowseFolder(title, cur string) (string, bool) {
 	}
 	return "", false
 }
-func (a *App) platformSyncSystemBars(_ ThemePalette) {}
+func (a *App) platformSyncSystemBars(_ ThemePalette, _ bool) {}

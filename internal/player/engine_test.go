@@ -1398,3 +1398,95 @@ func TestEngineLoudnessInstantEOFTinyStream(t *testing.T) {
 		t.Fatalf("expected tiny truncated MP3 9011 not to persist loudness, got %+v", infoTrunc)
 	}
 }
+
+func TestAndroidDynamicSampleRateAndFloat32Clamp(t *testing.T) {
+	defer SetAndroidOutputSampleRate(48000)
+
+	cases := []struct {
+		in   int32
+		want int32
+	}{
+		{0, 48000},
+		{-100, 48000},
+		{22050, 44100},
+		{44100, 44100},
+		{48000, 48000},
+		{96000, 96000},
+		{192000, 96000},
+	}
+	for _, tc := range cases {
+		SetAndroidOutputSampleRate(int(tc.in))
+		if got := androidOutputRateHz.Load(); got != tc.want {
+			t.Fatalf("SetAndroidOutputSampleRate(%d) stored %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	// Verify asyncPCMBuffer scales PlayedMs and buffer sizing accurately at 48000 Hz vs 44100 Hz.
+	src44k := beep.Silence(44100) // 1000ms at 44100 Hz
+	buf48 := newAsyncPCMBufferAtRate(&seekableTestStreamer{s: src44k, total: 44100}, beep.Format{SampleRate: 44100, NumChannels: 2}, nil, 48000)
+	defer buf48.StopLoop()
+	if len(buf48.ring) != 48000*asyncPCMBufferSeconds {
+		t.Fatalf("48k ring size = %d, want %d", len(buf48.ring), 48000*asyncPCMBufferSeconds)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		buf48.mu.Lock()
+		ready := buf48.count >= 24000 || buf48.eof
+		buf48.mu.Unlock()
+		if ready {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	tmp := make([][2]float64, 4096) // 24000 frames = 500ms at 48000 Hz
+	var gotTotal int
+	for gotTotal < 24000 {
+		need := 24000 - gotTotal
+		if need > len(tmp) {
+			need = len(tmp)
+		}
+		n, ok := buf48.Stream(tmp[:need])
+		if !ok {
+			t.Fatalf("buf48.Stream unexpected EOF at %d frames", gotTotal)
+		}
+		gotTotal += n
+	}
+	if ms := buf48.PlayedMs(); ms != 500 {
+		t.Fatalf("buf48.PlayedMs() after 24000 frames at 48kHz = %d, want 500", ms)
+	}
+
+	// Verify float64 -> float32 clamping handles [-1, 1], out-of-range saturation, and NaN.
+	inSamples := [][2]float64{
+		{0.5, -0.25},
+		{2.75, -3.5},
+		{math.NaN(), math.Inf(1)},
+	}
+	outF32 := make([]float32, len(inSamples)*2)
+	gotFrames := clampFloat64ToFloat32Stereo(inSamples, outF32)
+	if gotFrames != 3 {
+		t.Fatalf("clampFloat64ToFloat32Stereo frames = %d, want 3", gotFrames)
+	}
+	want := []float32{0.5, -0.25, 1.0, -1.0, 0.0, 1.0}
+	for i, w := range want {
+		if outF32[i] != w {
+			t.Fatalf("outF32[%d] = %v, want %v", i, outF32[i], w)
+		}
+	}
+}
+
+type seekableTestStreamer struct {
+	s     beep.Streamer
+	pos   int
+	total int
+}
+
+func (st *seekableTestStreamer) Stream(samples [][2]float64) (int, bool) {
+	n, ok := st.s.Stream(samples)
+	st.pos += n
+	return n, ok
+}
+func (st *seekableTestStreamer) Err() error      { return st.s.Err() }
+func (st *seekableTestStreamer) Len() int        { return st.total }
+func (st *seekableTestStreamer) Position() int   { return st.pos }
+func (st *seekableTestStreamer) Seek(p int) error { st.pos = p; return nil }
+func (st *seekableTestStreamer) Close() error    { return nil }

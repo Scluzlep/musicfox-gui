@@ -142,18 +142,65 @@ func (s *coreService) routes() http.Handler {
 				}
 			}
 			if res.Profile != nil {
-				s.mu.Lock()
-				s.user = res.Profile
-				s.mu.Unlock()
-				if err := s.ncm.RefreshLikes(res.Profile.UserID); err == nil {
-					s.mu.Lock()
-					s.likeVer++
-					s.mu.Unlock()
-				}
-				s.refreshQueueLikeFlags()
+				s.applyLoggedInUser(res.Profile)
 			}
 		}
 		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/login/captcha/send", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.CaptchaSendRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.SendCaptcha(r.Context(), req.Phone, req.CountryCode); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/login/cellphone", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.CellphoneLoginRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		prof, err := s.ncm.LoginCellphoneCaptcha(r.Context(), req.Phone, req.CountryCode, req.Captcha)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		s.applyLoggedInUser(prof)
+		writeJSON(w, http.StatusOK, protocol.DirectLoginResponse{Profile: prof})
+	}))
+
+	mux.HandleFunc("/api/login/password", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.PasswordLoginRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		prof, err := s.ncm.LoginPassword(r.Context(), req.Account, req.Password, req.CountryCode)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		s.applyLoggedInUser(prof)
+		writeJSON(w, http.StatusOK, protocol.DirectLoginResponse{Profile: prof})
 	}))
 
 	mux.HandleFunc("/api/logout", auth(func(w http.ResponseWriter, r *http.Request) {
@@ -1004,4 +1051,20 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.shutdown()
 	}
 	return nil
+}
+
+func (s *coreService) applyLoggedInUser(prof *protocol.UserProfile) {
+	if prof == nil || prof.UserID == 0 {
+		return
+	}
+	s.mu.Lock()
+	s.user = prof
+	s.mu.Unlock()
+	if err := s.ncm.RefreshLikes(prof.UserID); err == nil {
+		s.mu.Lock()
+		s.likeVer++
+		s.mu.Unlock()
+	}
+	s.refreshQueueLikeFlags()
+	s.broadcastFullSnapshot()
 }

@@ -302,6 +302,28 @@ type QRCheckResponse struct {
 	Profile *UserProfile `json:"profile,omitempty"`
 }
 
+type CaptchaSendRequest struct {
+	Phone       string `json:"phone"`
+	CountryCode string `json:"country_code,omitempty"`
+}
+
+type CellphoneLoginRequest struct {
+	Phone       string `json:"phone"`
+	CountryCode string `json:"country_code,omitempty"`
+	Captcha     string `json:"captcha"`
+}
+
+type PasswordLoginRequest struct {
+	Account     string `json:"account"`
+	Password    string `json:"password"`
+	CountryCode string `json:"country_code,omitempty"`
+}
+
+type DirectLoginResponse struct {
+	Profile *UserProfile `json:"profile,omitempty"`
+	Message string       `json:"message,omitempty"`
+}
+
 type CloudResponse struct {
 	Total   int     `json:"total"`
 	HasMore bool    `json:"has_more"`
@@ -448,6 +470,22 @@ func (c *Client) QRStart(ctx context.Context) (QRStartResponse, error) {
 func (c *Client) QRCheck(ctx context.Context, unikey string) (QRCheckResponse, error) {
 	var res QRCheckResponse
 	err := c.do(ctx, http.MethodPost, "/api/login/qr/check", map[string]string{"unikey": unikey}, &res)
+	return res, err
+}
+
+func (c *Client) SendCaptcha(ctx context.Context, req CaptchaSendRequest) error {
+	return c.do(ctx, http.MethodPost, "/api/login/captcha/send", req, nil)
+}
+
+func (c *Client) LoginCellphone(ctx context.Context, req CellphoneLoginRequest) (DirectLoginResponse, error) {
+	var res DirectLoginResponse
+	err := c.do(ctx, http.MethodPost, "/api/login/cellphone", req, &res)
+	return res, err
+}
+
+func (c *Client) LoginPassword(ctx context.Context, req PasswordLoginRequest) (DirectLoginResponse, error) {
+	var res DirectLoginResponse
+	err := c.do(ctx, http.MethodPost, "/api/login/password", req, &res)
 	return res, err
 }
 

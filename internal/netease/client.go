@@ -3,7 +3,9 @@ package netease
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -120,6 +122,12 @@ func (c *Client) cookieJar() http.CookieJar {
 		return c.jar
 	}
 	return getGlobalCookieJar()
+}
+
+func (c *Client) SetHTTPClient(hc *http.Client) {
+	if c != nil && hc != nil {
+		c.httpClient = hc
+	}
 }
 
 func (c *Client) httpClientOrDefault() *http.Client {
@@ -374,6 +382,330 @@ func (c *Client) CheckQRLogin(unikey string) (protocol.QRCheckResponse, error) {
 		}
 	}
 	return res, nil
+}
+
+func parseCountryCode(cc string) (string, error) {
+	s := strings.TrimSpace(cc)
+	s = strings.TrimPrefix(s, "+")
+	if s == "" {
+		return "86", nil
+	}
+	if len(s) > 5 {
+		return "", fmt.Errorf("区号格式有误，请输入有效国家/地区区号")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", fmt.Errorf("区号格式有误，请输入纯数字区号")
+		}
+	}
+	return s, nil
+}
+
+func normalizePhoneInput(raw string) (string, error) {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		switch {
+		case r >= '0' && r <= '9':
+			b.WriteRune(r)
+		case r == ' ' || r == '-' || r == '\t':
+			continue
+		default:
+			return "", fmt.Errorf("请输入有效的手机号码")
+		}
+	}
+	phone := b.String()
+	if len(phone) < 5 || len(phone) > 20 {
+		return "", fmt.Errorf("请输入有效的手机号码")
+	}
+	return phone, nil
+}
+
+func normalizeEmailInput(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	at := strings.IndexByte(s, '@')
+	if at <= 0 || at >= len(s)-1 || strings.ContainsAny(s, " \t\r\n") {
+		return "", fmt.Errorf("请输入有效的网易云邮箱账号")
+	}
+	domain := s[at+1:]
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return "", fmt.Errorf("请输入有效的网易云邮箱账号")
+	}
+	return s, nil
+}
+
+func normalizeCaptchaInput(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 4 || len(s) > 8 {
+		return "", fmt.Errorf("请输入完整的短信验证码")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return "", fmt.Errorf("短信验证码应为纯数字")
+		}
+	}
+	return s, nil
+}
+
+func extractAPIMessage(body []byte) string {
+	if msg, err := jsonparser.GetString(body, "message"); err == nil && strings.TrimSpace(msg) != "" {
+		return strings.TrimSpace(msg)
+	}
+	if msg, err := jsonparser.GetString(body, "msg"); err == nil && strings.TrimSpace(msg) != "" {
+		return strings.TrimSpace(msg)
+	}
+	return ""
+}
+
+func humanizeLoginError(op string, code int, body []byte) error {
+	msg := extractAPIMessage(body)
+	switch code {
+	case 501:
+		return fmt.Errorf("%s: 账号不存在，请检查输入", op)
+	case 502:
+		if msg != "" {
+			return fmt.Errorf("%s: %s", op, msg)
+		}
+		return fmt.Errorf("%s: 账号或密码错误", op)
+	case 503:
+		if msg != "" {
+			return fmt.Errorf("%s: %s", op, msg)
+		}
+		return fmt.Errorf("%s: 验证码错误或已过期", op)
+	case 400:
+		if msg != "" {
+			return fmt.Errorf("%s: %s", op, msg)
+		}
+		return fmt.Errorf("%s: 请求参数有误，请检查手机号或区号", op)
+	case 405, -460, -462, 8821, 250:
+		if msg != "" {
+			return fmt.Errorf("%s (%d): %s（触发安全验证，建议切换扫码登录）", op, code, msg)
+		}
+		return fmt.Errorf("%s (%d): 当前网络或账号触发安全验证，建议切换扫码登录或稍后再试", op, code)
+	default:
+		return apiError(op, code, body)
+	}
+}
+
+func importCookieStringIntoJar(jar http.CookieJar, raw string) {
+	if jar == nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	parts := strings.Split(raw, ";")
+	var cookies []*http.Cookie
+	seen := make(map[string]int)
+	for _, seg := range parts {
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		eq := strings.IndexByte(seg, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(seg[:eq])
+		val := strings.TrimSpace(seg[eq+1:])
+		switch strings.ToLower(name) {
+		case "path", "domain", "expires", "max-age", "httponly", "secure", "samesite", "priority":
+			continue
+		}
+		if val == "" {
+			continue
+		}
+		ck := &http.Cookie{
+			Name:  name,
+			Value: val,
+			Path:  "/",
+		}
+		if idx, ok := seen[name]; ok {
+			cookies[idx] = ck
+		} else {
+			seen[name] = len(cookies)
+			cookies = append(cookies, ck)
+		}
+	}
+	if len(cookies) == 0 {
+		return
+	}
+	for _, rawURL := range []string{"https://music.163.com", "https://interface.music.163.com"} {
+		if u, err := url.Parse(rawURL); err == nil {
+			jar.SetCookies(u, cookies)
+		}
+	}
+}
+
+func parseProfileFromLoginBody(body []byte) *protocol.UserProfile {
+	var payload struct {
+		Profile *struct {
+			UserID    int64  `json:"userId"`
+			Nickname  string `json:"nickname"`
+			AvatarURL string `json:"avatarUrl"`
+		} `json:"profile"`
+		Account *struct {
+			ID       int64  `json:"id"`
+			UserName string `json:"userName"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil
+	}
+	if payload.Profile != nil && payload.Profile.UserID != 0 {
+		return &protocol.UserProfile{
+			UserID:    payload.Profile.UserID,
+			Nickname:  payload.Profile.Nickname,
+			AvatarURL: normalizeHTTPS(payload.Profile.AvatarURL),
+		}
+	}
+	if payload.Account != nil && payload.Account.ID != 0 {
+		return &protocol.UserProfile{
+			UserID:   payload.Account.ID,
+			Nickname: payload.Account.UserName,
+		}
+	}
+	return nil
+}
+
+func (c *Client) completeDirectLogin(ctx context.Context, op string, code int, body []byte) (*protocol.UserProfile, error) {
+	if code != 200 {
+		return nil, humanizeLoginError(op, code, body)
+	}
+	if rawCookie, err := jsonparser.GetString(body, "cookie"); err == nil && strings.TrimSpace(rawCookie) != "" {
+		if !c.HasLoginCookie() || strings.Contains(rawCookie, "MUSIC_U=") {
+			importCookieStringIntoJar(c.cookieJar(), rawCookie)
+		}
+	}
+	if c.jar != nil {
+		c.jar.SaveNow()
+	}
+	c.likeMu.Lock()
+	c.authEpoch++
+	c.likeMu.Unlock()
+
+	if prof := parseProfileFromLoginBody(body); prof != nil && prof.UserID != 0 {
+		return prof, nil
+	}
+	var accErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if ctx != nil && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		prof, err := c.AccountInfo()
+		if err == nil && prof != nil && prof.UserID != 0 {
+			return prof, nil
+		}
+		accErr = err
+		if attempt < 2 {
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	if accErr != nil {
+		return nil, fmt.Errorf("%s: 获取用户信息失败: %w", op, accErr)
+	}
+	return nil, fmt.Errorf("%s: 登录态未生效，请改用扫码登录", op)
+}
+
+// SendCaptcha requests a NetEase SMS verification code for a phone number.
+func (c *Client) SendCaptcha(ctx context.Context, phone, countryCode string) error {
+	cleanPhone, err := normalizePhoneInput(phone)
+	if err != nil {
+		return err
+	}
+	ctcode, err := parseCountryCode(countryCode)
+	if err != nil {
+		return err
+	}
+	code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/sms/captcha/sent", map[string]any{
+		"ctcode":    ctcode,
+		"cellphone": cleanPhone,
+		"secrete":   "music_middleuser_pclogin",
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return humanizeLoginError("发送验证码失败", code, body)
+	}
+	return nil
+}
+
+// LoginCellphoneCaptcha authenticates via phone number and SMS verification code.
+func (c *Client) LoginCellphoneCaptcha(ctx context.Context, phone, countryCode, captcha string) (*protocol.UserProfile, error) {
+	cleanPhone, err := normalizePhoneInput(phone)
+	if err != nil {
+		return nil, err
+	}
+	ctcode, err := parseCountryCode(countryCode)
+	if err != nil {
+		return nil, err
+	}
+	cleanCaptcha, err := normalizeCaptchaInput(captcha)
+	if err != nil {
+		return nil, err
+	}
+	code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/login/cellphone", map[string]any{
+		"phone":         cleanPhone,
+		"countrycode":   ctcode,
+		"captcha":       cleanCaptcha,
+		"password":      "",
+		"rememberLogin": "true",
+		"type":          "1",
+		"https":         "true",
+		"remember":      "true",
+	}, &http.Cookie{Name: "os", Value: "pc"}, &http.Cookie{Name: "__remember_me", Value: "true"})
+	if err != nil {
+		return nil, err
+	}
+	return c.completeDirectLogin(ctx, "验证码登录失败", code, body)
+}
+
+// LoginPassword authenticates via cellphone or NetEase email + password (auto-detecting '@' for email).
+func (c *Client) LoginPassword(ctx context.Context, account, password, countryCode string) (*protocol.UserProfile, error) {
+	trimmedAcc := strings.TrimSpace(account)
+	if trimmedAcc == "" {
+		return nil, fmt.Errorf("请输入手机号或邮箱")
+	}
+	if password == "" {
+		return nil, fmt.Errorf("请输入登录密码")
+	}
+	sum := md5.Sum([]byte(password))
+	md5Pwd := hex.EncodeToString(sum[:])
+
+	if strings.Contains(trimmedAcc, "@") {
+		email, err := normalizeEmailInput(trimmedAcc)
+		if err != nil {
+			return nil, err
+		}
+		code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/login", map[string]any{
+			"username":      email,
+			"password":      md5Pwd,
+			"rememberLogin": "true",
+		}, &http.Cookie{Name: "os", Value: "ios"}, &http.Cookie{Name: "appver", Value: "8.7.01"}, &http.Cookie{Name: "__remember_me", Value: "true"})
+		if err != nil {
+			return nil, err
+		}
+		return c.completeDirectLogin(ctx, "密码登录失败", code, body)
+	}
+
+	cleanPhone, err := normalizePhoneInput(trimmedAcc)
+	if err != nil {
+		return nil, err
+	}
+	ctcode, err := parseCountryCode(countryCode)
+	if err != nil {
+		return nil, err
+	}
+	code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/login/cellphone", map[string]any{
+		"phone":         cleanPhone,
+		"countrycode":   ctcode,
+		"password":      md5Pwd,
+		"rememberLogin": "true",
+		"type":          "1",
+		"https":         "true",
+		"remember":      "true",
+	}, &http.Cookie{Name: "os", Value: "pc"}, &http.Cookie{Name: "__remember_me", Value: "true"})
+	if err != nil {
+		return nil, err
+	}
+	return c.completeDirectLogin(ctx, "密码登录失败", code, body)
 }
 
 func (c *Client) AccountInfo() (*protocol.UserProfile, error) {

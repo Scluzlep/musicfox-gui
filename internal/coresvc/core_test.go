@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -1352,5 +1354,86 @@ func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
 	pushed = nil
 	if line := svc.tickPlaying(1, 1); line != 1 || len(pushed) != 1 || pushed[0].Line1 != "Line Two" {
 		t.Fatalf("expected overlay push on hasSubs non-broadcast tick in miniMode, got line=%d pushed=%+v", line, pushed)
+	}
+}
+
+type coresvcRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn coresvcRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return fn(r)
+}
+
+func TestCoreServiceMultiMethodLoginIPCAndSnapshot(t *testing.T) {
+	svc := newTestCoreService(t)
+	svc.ncm.SetHTTPClient(&http.Client{
+		Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/weapi/sms/captcha/sent":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/login/cellphone":
+				h := make(http.Header)
+				h.Add("Set-Cookie", "MUSIC_U=ipc_cell; Path=/")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"profile":{"userId":54321,"nickname":"CaptchaVIP"}}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/login":
+				h := make(http.Header)
+				h.Add("Set-Cookie", "MUSIC_U=ipc_mail; Path=/")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"profile":{"userId":98765,"nickname":"MailVIP"}}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/song/like/get":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"ids":[101,202]}`)),
+					Request:    r,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":404}`)),
+					Request:    r,
+				}, nil
+			}
+		}),
+	})
+
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+	client := protocol.NewClient(ts.Listener.Addr().String(), svc.token)
+	ctx := context.Background()
+
+	if err := client.SendCaptcha(ctx, protocol.CaptchaSendRequest{Phone: "13900139000", CountryCode: "86"}); err != nil {
+		t.Fatalf("IPC SendCaptcha failed: %v", err)
+	}
+	cellRes, err := client.LoginCellphone(ctx, protocol.CellphoneLoginRequest{Phone: "13900139000", CountryCode: "86", Captcha: "654321"})
+	if err != nil || cellRes.Profile == nil || cellRes.Profile.UserID != 54321 {
+		t.Fatalf("IPC LoginCellphone = (%+v, %v)", cellRes, err)
+	}
+	snap, err := client.State(ctx)
+	if err != nil || snap.User == nil || snap.User.Nickname != "CaptchaVIP" {
+		t.Fatalf("expected snapshot user CaptchaVIP, got (%+v, %v)", snap.User, err)
+	}
+
+	pwdRes, err := client.LoginPassword(ctx, protocol.PasswordLoginRequest{Account: "user@163.com", Password: "pw", CountryCode: "86"})
+	if err != nil || pwdRes.Profile == nil || pwdRes.Profile.UserID != 98765 {
+		t.Fatalf("IPC LoginPassword = (%+v, %v)", pwdRes, err)
+	}
+	snap2, err := client.State(ctx)
+	if err != nil || snap2.User == nil || snap2.User.Nickname != "MailVIP" {
+		t.Fatalf("expected snapshot user MailVIP, got (%+v, %v)", snap2.User, err)
 	}
 }

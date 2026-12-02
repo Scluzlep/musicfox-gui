@@ -156,28 +156,38 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			sz := gtx.Constraints.Max
+			bleed := a.fullBleedRect(sz)
+			bsz := bleed.Size()
+			if bsz.X <= 0 || bsz.Y <= 0 {
+				bsz = sz
+				bleed = image.Rectangle{Max: sz}
+			}
+			bleedOff := op.Offset(bleed.Min).Push(gtx.Ops)
+			defer bleedOff.Pop()
+			bgGtx := gtx
+			bgGtx.Constraints = layout.Exact(bsz)
 			switch bgMode {
 			case "off":
-				paint.FillShape(gtx.Ops, color.NRGBA{R: 28, G: 29, B: 34, A: 255}, clip.Rect{Max: sz}.Op())
+				paint.FillShape(bgGtx.Ops, color.NRGBA{R: 28, G: 29, B: 34, A: 255}, clip.Rect{Max: bsz}.Op())
 				return layout.Dimensions{Size: sz}
 			case "gradient":
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
-				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
-				return dims
+				widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(bgGtx)
+				paint.FillShape(bgGtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: bsz}.Op())
+				return layout.Dimensions{Size: sz}
 			case "dynamic":
 				if hero.HasBlur {
-					paint.FillShape(gtx.Ops, color.NRGBA{R: 20, G: 22, B: 26, A: 255}, clip.Rect{Max: sz}.Op())
-					defer clip.Rect{Max: sz}.Push(gtx.Ops).Pop()
+					paint.FillShape(bgGtx.Ops, color.NRGBA{R: 20, G: 22, B: 26, A: 255}, clip.Rect{Max: bsz}.Op())
+					defer clip.Rect{Max: bsz}.Push(bgGtx.Ops).Pop()
 					elapsed := float64(now.Sub(a.npStartTime).Seconds())
 					if v.snap.Playing {
-						gtx.Execute(op.InvalidateCmd{})
+						bgGtx.Execute(op.InvalidateCmd{})
 					}
-					w1, h1 := evenPx(float64(sz.X)*1.48), evenPx(float64(sz.Y)*1.48)
-					dx1 := int(math.Round(float64(sz.X) * (-0.20 + 0.07*math.Sin(elapsed*0.26))))
-					dy1 := int(math.Round(float64(sz.Y) * (-0.20 + 0.07*math.Cos(elapsed*0.21))))
-					o1 := op.Offset(image.Pt(dx1, dy1)).Push(gtx.Ops)
-					c1 := gtx
+					w1, h1 := evenPx(float64(bsz.X)*1.48), evenPx(float64(bsz.Y)*1.48)
+					dx1 := int(math.Round(float64(bsz.X) * (-0.20 + 0.07*math.Sin(elapsed*0.26))))
+					dy1 := int(math.Round(float64(bsz.Y) * (-0.20 + 0.07*math.Cos(elapsed*0.21))))
+					o1 := op.Offset(image.Pt(dx1, dy1)).Push(bgGtx.Ops)
+					c1 := bgGtx
 					c1.Constraints = layout.Exact(image.Pt(w1, h1))
 					widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(c1)
 					o1.Pop()
@@ -186,32 +196,33 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 					if softSrc.Size() == (image.Point{}) {
 						softSrc = hero.BgBlurOp
 					}
-					w2, h2 := evenPx(float64(sz.X)*1.38), evenPx(float64(sz.Y)*1.38)
-					dx2 := int(math.Round(float64(sz.X) * (-0.16 + 0.08*math.Cos(elapsed*0.19))))
-					dy2 := int(math.Round(float64(sz.Y) * (-0.18 + 0.06*math.Sin(elapsed*0.29))))
-					o2 := op.Offset(image.Pt(dx2, dy2)).Push(gtx.Ops)
-					c2 := gtx
+					w2, h2 := evenPx(float64(bsz.X)*1.38), evenPx(float64(bsz.Y)*1.38)
+					dx2 := int(math.Round(float64(bsz.X) * (-0.16 + 0.08*math.Cos(elapsed*0.19))))
+					dy2 := int(math.Round(float64(bsz.Y) * (-0.18 + 0.06*math.Sin(elapsed*0.29))))
+					o2 := op.Offset(image.Pt(dx2, dy2)).Push(bgGtx.Ops)
+					c2 := bgGtx
 					c2.Constraints = layout.Exact(image.Pt(w2, h2))
 					widget.Image{Src: softSrc, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(c2)
 					o2.Pop()
 
-					paint.FillShape(gtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 72}, clip.Rect{Max: sz}.Op())
+					paint.FillShape(bgGtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 72}, clip.Rect{Max: bsz}.Op())
 					return layout.Dimensions{Size: sz}
 				}
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
-				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
-				return dims
+				widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(bgGtx)
+				paint.FillShape(bgGtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: bsz}.Op())
+				return layout.Dimensions{Size: sz}
 			default: // "blur"
+				paint.FillShape(bgGtx.Ops, color.NRGBA{R: 18, G: 20, B: 24, A: 255}, clip.Rect{Max: bsz}.Op())
 				if hero.HasBlur {
-					dims := widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(gtx)
-					paint.FillShape(gtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 76}, clip.Rect{Max: sz}.Op())
-					return dims
+					widget.Image{Src: hero.BgBlurOp, Fit: widget.Cover, Position: layout.Center, Scale: imgScale}.Layout(bgGtx)
+					paint.FillShape(bgGtx.Ops, color.NRGBA{R: 10, G: 12, B: 16, A: 76}, clip.Rect{Max: bsz}.Op())
+					return layout.Dimensions{Size: sz}
 				}
 				bgOp := a.covers.RenderFluidBackground(hero.Palette, 0)
-				dims := widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(gtx)
-				paint.FillShape(gtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: sz}.Op())
-				return dims
+				widget.Image{Src: bgOp, Fit: widget.Fill, Scale: imgScale}.Layout(bgGtx)
+				paint.FillShape(bgGtx.Ops, color.NRGBA{R: 12, G: 14, B: 18, A: 118}, clip.Rect{Max: bsz}.Op())
+				return layout.Dimensions{Size: sz}
 			}
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -1247,6 +1258,7 @@ func scaleColorAlpha(c color.NRGBA, alpha float32) color.NRGBA {
 }
 
 func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSnapshot, now time.Time, winWidthDp float32) layout.Dimensions {
+	mobile := isMobileLayout(gtx)
 	var curTrackID int64
 	if snap.Current != nil {
 		curTrackID = snap.Current.ID
@@ -1269,6 +1281,9 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		a.lastLyricLine = -1
 		a.lyricScrollOffsetPx = 0
 		a.lyricSpringActive = false
+		if mobile {
+			gtx.Constraints.Min = gtx.Constraints.Max
+		}
 		return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			lbl := material.Label(a.th, unit.Sp(17), "暂无滚动歌词")
 			lbl.Font.Typeface = a.lyricTypeface
@@ -1463,7 +1478,7 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			alpha = 0.40
 		}
 
-		if clk.Clicked(gtx) {
+		if !mobile && clk.Clicked(gtx) {
 			a.manualScrollAt = time.Time{}
 			a.sendControl(protocol.ControlRequest{Action: "seek", Position: line.StartMs})
 		}
@@ -1471,8 +1486,11 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 		rowGtx := gtx
 		rowGtx.Constraints.Max.X = rowMaxW
 		rowGtx.Constraints.Min.X = rowMaxW
-		rowDims := clk.Layout(rowGtx, func(gtx layout.Context) layout.Dimensions {
-			hover, _ := a.animState(clk)
+		renderRow := func(gtx layout.Context) layout.Dimensions {
+			hover := float32(0)
+			if !mobile {
+				hover, _ = a.animState(clk)
+			}
 			padV := unit.Dp(9)
 			if isActive {
 				padV = unit.Dp(12)
@@ -1485,61 +1503,63 @@ func (a *App) layoutNowPlayingLyrics(gtx layout.Context, snap protocol.PlayerSna
 			}
 			effectiveAlpha := alpha * edgeF
 
-			renderLine := func(gtx layout.Context) layout.Dimensions {
-				return layout.Stack{Alignment: layout.W}.Layout(gtx,
-					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
-						if !isActive && hover > 0.01 && gtx.Constraints.Min.X > 0 && gtx.Constraints.Min.Y > 0 {
-							fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 12}, hover*edgeF))
-						}
-						return layout.Dimensions{Size: gtx.Constraints.Min}
-					}),
-					layout.Stacked(func(gtx layout.Context) layout.Dimensions {
-						gtx.Constraints.Min.X = gtx.Constraints.Max.X
-						return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(8), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if isActive && len(line.Words) > 0 {
-										return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, activeSp, effectiveAlpha)
-									}
-									sz := baseSp
-									w := font.Medium
-									c := scaleColorAlpha(color.NRGBA{R: 245, G: 245, B: 247, A: 255}, effectiveAlpha)
+			return layout.Stack{Alignment: layout.W}.Layout(gtx,
+				layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+					if !isActive && hover > 0.01 && gtx.Constraints.Min.X > 0 && gtx.Constraints.Min.Y > 0 {
+						fillRoundRect(gtx.Ops, gtx.Constraints.Min, gtx.Dp(unit.Dp(10)), scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 12}, hover*edgeF))
+					}
+					return layout.Dimensions{Size: gtx.Constraints.Min}
+				}),
+				layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+					gtx.Constraints.Min.X = gtx.Constraints.Max.X
+					return layout.Inset{Top: padV, Bottom: padV, Left: unit.Dp(8), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if isActive && len(line.Words) > 0 {
+									return a.layoutWrappedYRCWords(gtx, line.Words, snap.PositionMs+snap.OffsetMs, activeSp, effectiveAlpha)
+								}
+								sz := baseSp
+								w := font.Medium
+								c := scaleColorAlpha(color.NRGBA{R: 245, G: 245, B: 247, A: 255}, effectiveAlpha)
+								if isActive {
+									sz = activeSp
+									w = font.Bold
+									c = scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, effectiveAlpha)
+								}
+								lbl := material.Label(a.th, sz, line.Text)
+								lbl.Font.Typeface = a.lyricTypeface
+								lbl.Font.Weight = w
+								lbl.Alignment = text.Start
+								lbl.Color = c
+								return lbl.Layout(gtx)
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if line.Translation == "" {
+									return layout.Dimensions{}
+								}
+								return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									subSize := subSp
 									if isActive {
-										sz = activeSp
-										w = font.Bold
-										c = scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, effectiveAlpha)
+										subSize = activeSubSp
 									}
-									lbl := material.Label(a.th, sz, line.Text)
+									lbl := material.Label(a.th, subSize, line.Translation)
 									lbl.Font.Typeface = a.lyricTypeface
-									lbl.Font.Weight = w
 									lbl.Alignment = text.Start
-									lbl.Color = c
+									lbl.Color = scaleColorAlpha(color.NRGBA{R: 230, G: 235, B: 245, A: 218}, effectiveAlpha)
 									return lbl.Layout(gtx)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if line.Translation == "" {
-										return layout.Dimensions{}
-									}
-									return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-										subSize := subSp
-										if isActive {
-											subSize = activeSubSp
-										}
-										lbl := material.Label(a.th, subSize, line.Translation)
-										lbl.Font.Typeface = a.lyricTypeface
-										lbl.Alignment = text.Start
-										lbl.Color = scaleColorAlpha(color.NRGBA{R: 230, G: 235, B: 245, A: 218}, effectiveAlpha)
-										return lbl.Layout(gtx)
-									})
-								}),
-							)
-						})
-					}),
-				)
-			}
-
-			return renderLine(gtx)
-		})
+								})
+							}),
+						)
+					})
+				}),
+			)
+		}
+		var rowDims layout.Dimensions
+		if mobile {
+			rowDims = renderRow(rowGtx)
+		} else {
+			rowDims = clk.Layout(rowGtx, renderRow)
+		}
 		a.lyricRowHeights[itemIdx] = rowDims.Size.Y
 		return rowDims
 	})

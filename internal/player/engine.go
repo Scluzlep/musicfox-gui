@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -28,6 +29,30 @@ import (
 )
 
 const outputSampleRate = beep.SampleRate(44100)
+
+var androidOutputRateHz atomic.Int32
+
+// SetAndroidOutputSampleRate configures the hardware output sample rate used on Android.
+func SetAndroidOutputSampleRate(hz int) {
+	if hz <= 0 {
+		hz = 48000
+	} else if hz < 44100 {
+		hz = 44100
+	} else if hz > 96000 {
+		hz = 96000
+	}
+	androidOutputRateHz.Store(int32(hz))
+}
+
+func outputSampleRateForPlatform() beep.SampleRate {
+	if runtime.GOOS == "android" {
+		if hz := int(androidOutputRateHz.Load()); hz >= 44100 && hz <= 96000 {
+			return beep.SampleRate(hz)
+		}
+		return beep.SampleRate(48000)
+	}
+	return outputSampleRate
+}
 
 type audioSink interface {
 	Lock()
@@ -2293,16 +2318,17 @@ func min64(a, b int64) int64 {
 }
 
 const (
-	asyncPCMBufferFrames   = int(outputSampleRate) * 4 // 4s stereo PCM ring cushion
-	asyncPCMChunkFrames    = 1024
-	asyncPCMPrefillFrames  = 8192
-	asyncPCMMinAheadBytes  = 48 * 1024
-	asyncPCMRebufferFrames = int(outputSampleRate) / 2 // 0.5s underrun rebuffer target
+	asyncPCMBufferSeconds = 4 // 4s stereo PCM ring cushion
+	asyncPCMChunkFrames   = 1024
+	asyncPCMPrefillFrames = 8192
+	asyncPCMMinAheadBytes = 48 * 1024
 )
 
 type asyncPCMBuffer struct {
-	src beep.Streamer
-	pf  *progressiveFile
+	src            beep.Streamer
+	pf             *progressiveFile
+	outRate        beep.SampleRate
+	rebufferFrames int
 
 	mu           sync.Mutex
 	cond         *sync.Cond
@@ -2321,9 +2347,16 @@ type asyncPCMBuffer struct {
 }
 
 func newAsyncPCMBuffer(decoded beep.StreamSeekCloser, format beep.Format, pf *progressiveFile) *asyncPCMBuffer {
+	return newAsyncPCMBufferAtRate(decoded, format, pf, outputSampleRateForPlatform())
+}
+
+func newAsyncPCMBufferAtRate(decoded beep.StreamSeekCloser, format beep.Format, pf *progressiveFile, targetRate beep.SampleRate) *asyncPCMBuffer {
+	if targetRate <= 0 {
+		targetRate = outputSampleRate
+	}
 	var src beep.Streamer = decoded
-	if format.SampleRate != outputSampleRate && format.SampleRate > 0 {
-		src = beep.Resample(4, format.SampleRate, outputSampleRate, decoded)
+	if format.SampleRate != targetRate && format.SampleRate > 0 {
+		src = beep.Resample(4, format.SampleRate, targetRate, decoded)
 	}
 	var durMs int64
 	var startFrames int64
@@ -2332,16 +2365,20 @@ func newAsyncPCMBuffer(decoded beep.StreamSeekCloser, format beep.Format, pf *pr
 			durMs = format.SampleRate.D(l).Milliseconds()
 		}
 		if pos := decoded.Position(); pos > 0 {
-			startFrames = (int64(pos) * int64(outputSampleRate)) / int64(format.SampleRate)
+			startFrames = (int64(pos) * int64(targetRate)) / int64(format.SampleRate)
 		}
 	}
+	ringFrames := int(targetRate) * asyncPCMBufferSeconds
+	rebufferFrames := int(targetRate) / 2 // 0.5s underrun rebuffer target
 	b := &asyncPCMBuffer{
-		src:    src,
-		pf:     pf,
-		ring:   make([][2]float64, asyncPCMBufferFrames),
-		durMs:  durMs,
-		stopCh: make(chan struct{}),
-		doneCh: make(chan struct{}),
+		src:            src,
+		pf:             pf,
+		outRate:        targetRate,
+		rebufferFrames: rebufferFrames,
+		ring:           make([][2]float64, ringFrames),
+		durMs:          durMs,
+		stopCh:         make(chan struct{}),
+		doneCh:         make(chan struct{}),
 	}
 	b.cond = sync.NewCond(&b.mu)
 	b.playedFrames.Store(startFrames)
@@ -2423,7 +2460,11 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 	}
 	b.mu.Lock()
 	if b.rebuffering {
-		if !b.eof && !b.stopped && b.count < asyncPCMRebufferFrames {
+		rebuffTarget := b.rebufferFrames
+		if rebuffTarget <= 0 {
+			rebuffTarget = int(outputSampleRate) / 2
+		}
+		if !b.eof && !b.stopped && b.count < rebuffTarget {
 			b.cond.Signal()
 			b.mu.Unlock()
 			clear(samples)
@@ -2493,7 +2534,41 @@ func (b *asyncPCMBuffer) StopLoop() {
 }
 
 func (b *asyncPCMBuffer) PlayedMs() int64 {
-	return (b.playedFrames.Load() * 1000) / int64(outputSampleRate)
+	rate := int64(b.outRate)
+	if rate <= 0 {
+		rate = int64(outputSampleRateForPlatform())
+	}
+	return (b.playedFrames.Load() * 1000) / rate
+}
+
+// clampFloat64ToFloat32Stereo converts stereo [2]float64 frames to interleaved
+// float32 samples clamped cleanly to [-1, 1], replacing NaN with 0 silence.
+func clampFloat64ToFloat32Stereo(src [][2]float64, dst []float32) int {
+	n := len(src)
+	if maxF := len(dst) / 2; n > maxF {
+		n = maxF
+	}
+	for i := 0; i < n; i++ {
+		l := src[i][0]
+		if math.IsNaN(l) {
+			l = 0
+		} else if l > 1.0 {
+			l = 1.0
+		} else if l < -1.0 {
+			l = -1.0
+		}
+		r := src[i][1]
+		if math.IsNaN(r) {
+			r = 0
+		} else if r > 1.0 {
+			r = 1.0
+		} else if r < -1.0 {
+			r = -1.0
+		}
+		dst[2*i] = float32(l)
+		dst[2*i+1] = float32(r)
+	}
+	return n
 }
 
 func (b *asyncPCMBuffer) DurationMs(fallback int64) int64 {

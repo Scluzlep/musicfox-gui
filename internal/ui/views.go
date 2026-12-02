@@ -3675,7 +3675,11 @@ func (a *App) layoutBottomBar(gtx layout.Context, v frameView) layout.Dimensions
 	h := gtx.Dp(unit.Dp(68))
 	gtx.Constraints.Min.Y = h
 	gtx.Constraints.Max.Y = h
-	paint.FillShape(gtx.Ops, v.pal.BottomBar, clip.Rect{Max: gtx.Constraints.Max}.Op())
+	botBleed := a.bottomInsetExtensionPx()
+	bleed := a.fullBleedRect(image.Pt(winW, h))
+	leftX := min(0, bleed.Min.X)
+	rightX := max(winW, bleed.Max.X)
+	paint.FillShape(gtx.Ops, v.pal.BottomBar, clip.Rect{Min: image.Pt(leftX, 0), Max: image.Pt(rightX, h+botBleed)}.Op())
 
 	outerInset := layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(4), Left: unit.Dp(18), Right: unit.Dp(18)}
 	coverDp := 44
@@ -5037,7 +5041,7 @@ func (a *App) centerLoginPrompt(gtx layout.Context, pal ThemePalette, txt string
 			}),
 			layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return a.pillButton(gtx, pal, &a.btnCenterLogin, "扫码登录", true, func() {
+				return a.pillButton(gtx, pal, &a.btnCenterLogin, "立即登录", true, func() {
 					a.startQRModal()
 				})
 			}),
@@ -5045,46 +5049,335 @@ func (a *App) centerLoginPrompt(gtx layout.Context, pal ThemePalette, txt string
 	})
 }
 
+func (a *App) layoutLoginTextField(gtx layout.Context, pal ThemePalette, ed *widget.Editor, hint string, prefix string) layout.Dimensions {
+	fieldH := gtx.Dp(unit.Dp(40))
+	borderCol := pal.Border
+	if gtx.Focused(ed) {
+		borderCol = pal.Accent
+	}
+	boxGtx := gtx
+	boxGtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, fieldH)
+	boxGtx.Constraints.Max.Y = fieldH
+	return drawBox(boxGtx, gtx.Dp(unit.Dp(10)), pal.InputBg, borderCol, 1, true, func(gtx layout.Context) layout.Dimensions {
+		return layoutFixedHeightRow(gtx, fieldH, layout.W, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if prefix == "" {
+							return layout.Dimensions{}
+						}
+						lbl := material.Label(a.th, unit.Sp(13.5), prefix)
+						lbl.Color = pal.Muted
+						lbl.Font.Weight = font.Medium
+						return layout.Inset{Right: unit.Dp(4)}.Layout(gtx, lbl.Layout)
+					}),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						e := material.Editor(a.th, ed, hint)
+						e.TextSize = unit.Sp(13.5)
+						e.Color = pal.Text
+						e.HintColor = pal.Muted
+						return e.Layout(gtx)
+					}),
+				)
+			})
+		})
+	})
+}
+
 func (a *App) layoutQRModal(gtx layout.Context, v frameView) layout.Dimensions {
+	a.initLoginModalWidgets()
+	for {
+		ev, ok := a.loginCaptchaEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub && v.loginTab == loginTabCaptcha {
+			a.submitDirectLogin()
+		}
+	}
+	for {
+		ev, ok := a.loginPasswordEd.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub && v.loginTab == loginTabPassword {
+			a.submitDirectLogin()
+		}
+	}
+
+	now := gtx.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cooldownSec := 0
+	if v.captchaCooldownUntil.After(now) {
+		cooldownSec = int(math.Ceil(v.captchaCooldownUntil.Sub(now).Seconds()))
+		if cooldownSec < 1 {
+			cooldownSec = 1
+		}
+		gtx.Execute(op.InvalidateCmd{At: now.Add(time.Second)})
+	}
+
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		modalW := clampModalDim(gtx, gtx.Dp(unit.Dp(380)), gtx.Constraints.Max.X, unit.Dp(260), unit.Dp(32))
+		maxH := gtx.Constraints.Max.Y - gtx.Dp(unit.Dp(24))
+		if maxH < gtx.Dp(unit.Dp(200)) {
+			maxH = gtx.Constraints.Max.Y
+		}
+		gtx.Constraints.Max.X = modalW
+		gtx.Constraints.Max.Y = maxH
+		padH := unit.Dp(22)
+		if modalW < gtx.Dp(unit.Dp(330)) {
+			padH = unit.Dp(16)
+		}
 		return a.withPointerBlocker(gtx, &a.modalCardBlockTag, func(gtx layout.Context) layout.Dimensions {
 			return drawBox(gtx, gtx.Dp(unit.Dp(16)), v.pal.Bg, v.pal.Border, 1, false, func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Top: unit.Dp(24), Bottom: unit.Dp(24), Left: unit.Dp(32), Right: unit.Dp(32)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(18), "扫码登录网易云音乐")
-							lbl.Font.Weight = font.Bold
-							lbl.Color = v.pal.Text
-							return lbl.Layout(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							sz := image.Pt(gtx.Dp(unit.Dp(210)), gtx.Dp(unit.Dp(210)))
-							gtx.Constraints = layout.Exact(sz)
-							if v.qrReady {
-								defer clip.UniformRRect(image.Rectangle{Max: sz}, gtx.Dp(unit.Dp(10))).Push(gtx.Ops).Pop()
-								return widget.Image{Src: v.qrOp, Fit: widget.Contain, Position: layout.Center}.Layout(gtx)
-							}
-							fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(10)), v.pal.Card)
-							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								lbl := material.Label(a.th, unit.Sp(13), "生成二维码中...")
-								lbl.Color = v.pal.Muted
+				return layout.Inset{Top: unit.Dp(20), Bottom: unit.Dp(20), Left: padH, Right: padH}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					ls := material.List(a.th, &a.loginModalList)
+					ls.AnchorStrategy = material.Overlay
+					ls.Track.Color = color.NRGBA{}
+					ls.Indicator.Color = color.NRGBA{}
+					ls.Indicator.HoverColor = color.NRGBA{}
+					return ls.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+						tabTitles := [3]string{"验证码登录", "密码登录", "扫码登录"}
+						tabH := gtx.Dp(unit.Dp(36))
+						return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Label(a.th, unit.Sp(17), "登录网易云音乐")
+								lbl.Font.Weight = font.Bold
+								lbl.Color = v.pal.Text
 								return lbl.Layout(gtx)
-							})
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							lbl := material.Label(a.th, unit.Sp(13), v.qrStatus)
-							lbl.Color = v.pal.Accent
-							return lbl.Layout(gtx)
-						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.pillButton(gtx, v.pal, &a.btnCloseQR, "关闭", false, func() {
-								a.closeQRModal()
-							})
-						}),
-					)
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								barGtx := gtx
+								barGtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, tabH)
+								barGtx.Constraints.Max.Y = tabH
+								return drawBox(barGtx, gtx.Dp(unit.Dp(10)), v.pal.Card, v.pal.Border, 1, true, func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(3), Right: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										innerH := max(1, tabH-gtx.Dp(unit.Dp(6)))
+										var tabChildren [3]layout.FlexChild
+										for i := 0; i < 3; i++ {
+											idx := i
+											active := v.loginTab == idx
+											clk := &a.btnLoginTabs[idx]
+											tabChildren[idx] = layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+												if clk.Clicked(gtx) {
+													a.switchLoginTab(idx)
+												}
+												return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+													bg := color.NRGBA{}
+													fg := v.pal.Muted
+													weight := font.Medium
+													if active {
+														bg = v.pal.Accent
+														fg = v.pal.AccentFg
+														weight = font.SemiBold
+													}
+													pillGtx := gtx
+													pillGtx.Constraints.Min = image.Pt(gtx.Constraints.Max.X, innerH)
+													pillGtx.Constraints.Max.Y = innerH
+													return drawBox(pillGtx, gtx.Dp(unit.Dp(7)), bg, color.NRGBA{}, 0, false, func(gtx layout.Context) layout.Dimensions {
+														return layoutFixedHeightRow(gtx, innerH, layout.Center, func(gtx layout.Context) layout.Dimensions {
+															lbl := material.Label(a.th, unit.Sp(12.5), tabTitles[idx])
+															lbl.Color = fg
+															lbl.Font.Weight = weight
+															lbl.MaxLines = 1
+															return lbl.Layout(gtx)
+														})
+													})
+												})
+											})
+										}
+										return layoutFixedHeightRow(gtx, innerH, layout.Center, func(gtx layout.Context) layout.Dimensions {
+											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, tabChildren[:]...)
+										})
+									})
+								})
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								switch v.loginTab {
+								case loginTabCaptcha:
+									sendText := "获取验证码"
+									sendEnabled := !v.captchaSending && cooldownSec == 0
+									if v.captchaSending {
+										sendText = "发送中..."
+									} else if cooldownSec > 0 {
+										sendText = fmt.Sprintf("%ds 后重试", cooldownSec)
+									}
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													ccGtx := gtx
+													ccW := gtx.Dp(unit.Dp(68))
+													ccGtx.Constraints.Min.X = ccW
+													ccGtx.Constraints.Max.X = ccW
+													return a.layoutLoginTextField(ccGtx, v.pal, &a.loginCountryEd, "86", "+")
+												}),
+												layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+												layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+													return a.layoutLoginTextField(gtx, v.pal, &a.loginPhoneEd, "输入手机号", "")
+												}),
+											)
+										}),
+										layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											btnH := gtx.Dp(unit.Dp(40))
+											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+												layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+													dims := a.layoutLoginTextField(gtx, v.pal, &a.loginCaptchaEd, "短信验证码", "")
+													a.lastLoginCaptchaFieldW = dims.Size.X
+													return dims
+												}),
+												layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													if sendEnabled && a.btnSendCaptcha.Clicked(gtx) {
+														a.sendLoginCaptcha()
+													}
+													return a.btnSendCaptcha.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+														bg := v.pal.AccentSoft
+														fg := v.pal.Accent
+														if !sendEnabled {
+															bg = v.pal.Card
+															fg = v.pal.Muted
+														}
+														btnGtx := gtx
+														btnGtx.Constraints.Min = image.Pt(0, btnH)
+														btnGtx.Constraints.Max.Y = btnH
+														return drawBox(btnGtx, gtx.Dp(unit.Dp(10)), bg, v.pal.Border, 1, false, func(gtx layout.Context) layout.Dimensions {
+															gtx.Constraints.Min = image.Pt(0, btnH)
+															return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																return layout.Inset{Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+																	lbl := material.Label(a.th, unit.Sp(12.5), sendText)
+																	lbl.Color = fg
+																	lbl.Font.Weight = font.Medium
+																	lbl.MaxLines = 1
+																	return lbl.Layout(gtx)
+																})
+															})
+														})
+													})
+												}),
+											)
+										}),
+									)
+								case loginTabPassword:
+									showCountry := !strings.Contains(a.loginAccountEd.Text(), "@")
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if !showCountry {
+												return a.layoutLoginTextField(gtx, v.pal, &a.loginAccountEd, "输入手机号或邮箱", "")
+											}
+											return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+												layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													ccGtx := gtx
+													ccW := gtx.Dp(unit.Dp(68))
+													ccGtx.Constraints.Min.X = ccW
+													ccGtx.Constraints.Max.X = ccW
+													return a.layoutLoginTextField(ccGtx, v.pal, &a.loginCountryEd, "86", "+")
+												}),
+												layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+												layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+													return a.layoutLoginTextField(gtx, v.pal, &a.loginAccountEd, "输入手机号或邮箱", "")
+												}),
+											)
+										}),
+										layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.layoutLoginTextField(gtx, v.pal, &a.loginPasswordEd, "输入登录密码", "")
+										}),
+									)
+								default: // loginTabQR
+									return layout.Flex{Axis: layout.Vertical, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											qrSide := gtx.Dp(unit.Dp(196))
+											sz := image.Pt(qrSide, qrSide)
+											gtx.Constraints = layout.Exact(sz)
+											if v.qrReady {
+												defer clip.UniformRRect(image.Rectangle{Max: sz}, gtx.Dp(unit.Dp(10))).Push(gtx.Ops).Pop()
+												return widget.Image{Src: v.qrOp, Fit: widget.Contain, Position: layout.Center}.Layout(gtx)
+											}
+											fillRoundRect(gtx.Ops, sz, gtx.Dp(unit.Dp(10)), v.pal.Card)
+											return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												lbl := material.Label(a.th, unit.Sp(13), "生成二维码中...")
+												lbl.Color = v.pal.Muted
+												return lbl.Layout(gtx)
+											})
+										}),
+										layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											lbl := material.Label(a.th, unit.Sp(12.5), v.qrStatus)
+											lbl.Color = v.pal.Accent
+											lbl.Alignment = text.Middle
+											return lbl.Layout(gtx)
+										}),
+									)
+								}
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if v.loginTab == loginTabQR {
+									return layout.Dimensions{}
+								}
+								msg := v.loginErrMsg
+								col := v.pal.Danger
+								if msg == "" && v.loginInfoMsg != "" {
+									msg = v.loginInfoMsg
+									col = v.pal.Accent
+								}
+								if msg == "" {
+									return layout.Spacer{Height: unit.Dp(14)}.Layout(gtx)
+								}
+								return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Label(a.th, unit.Sp(12), msg)
+									lbl.Color = col
+									return lbl.Layout(gtx)
+								})
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if v.loginTab == loginTabQR {
+									showRefresh := strings.Contains(v.qrStatus, "过期") || strings.Contains(v.qrStatus, "失败")
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.pillButton(gtx, v.pal, &a.btnCloseQR, "关闭", false, func() {
+												a.closeQRModal()
+											})
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if !showRefresh {
+												return layout.Dimensions{}
+											}
+											return layout.Inset{Left: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return a.pillButton(gtx, v.pal, &a.btnQRRefresh, "刷新二维码", true, func() {
+													a.startQRPolling()
+												})
+											})
+										}),
+									)
+								}
+								submitLabel := "登录"
+								if v.loginSubmitting {
+									submitLabel = "登录中..."
+								}
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceStart}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.pillButton(gtx, v.pal, &a.btnCloseQR, "关闭", false, func() {
+											a.closeQRModal()
+										})
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return a.pillButton(gtx, v.pal, &a.btnLoginSubmit, submitLabel, !v.loginSubmitting, func() {
+											if !v.loginSubmitting {
+												a.submitDirectLogin()
+											}
+										})
+									}),
+								)
+							}),
+						)
+					})
 				})
 			})
 		})

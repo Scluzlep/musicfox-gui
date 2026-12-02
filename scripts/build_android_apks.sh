@@ -187,7 +187,8 @@ DIST_DIR="${REPO_ROOT}/dist"
 APK_OUT_DIR="${REPO_ROOT}/android/app/build/outputs/apk/release"
 mkdir -p "$DIST_DIR"
 
-for variant in arm64-v8a armeabi-v7a x86 x86_64 universal; do
+VARIANTS=(arm64-v8a armeabi-v7a x86 x86_64 universal)
+for variant in "${VARIANTS[@]}"; do
   unsigned_apk="${APK_OUT_DIR}/app-${variant}-release-unsigned.apk"
   if [[ ! -f "$unsigned_apk" ]]; then
     echo "error: missing unsigned APK: $unsigned_apk" >&2

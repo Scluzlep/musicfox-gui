@@ -1,6 +1,13 @@
-# MusicFox v3.0.0
+# MusicFox v3.0.1
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.1 核心亮点
+
+- **Android 原生 AAudio 音乐低抖动音频链路**：绕过通用低延迟混音通道，改用 `AAUDIO_USAGE_MEDIA` + `AAUDIO_CONTENT_TYPE_MUSIC` + `AAUDIO_PERFORMANCE_MODE_NONE` 原生 `float32` 立体声输出与 C11 无锁 SPSC 环形缓冲（~500ms 抗抖动 + ~300ms 硬件缓冲），按 `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` 对齐硬件原生采样率并自动重建断连设备（蓝牙/USB-C 耳机切换）。
+- **Android 真正全屏 Edge-to-Edge 播放详情页与 `20:9` 竖屏比例优化**：配置完全透明状态栏与手势导航栏、`LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES`、自适应亮/暗系统图标亮度及物理屏幕 Full-Bleed 背景延展；优化竖屏封面尺寸与底部安全间距，移除播放页多余桌面歌词按钮，支持封面 ⇄ 全屏歌词双向轻点切换（滑动滚动不误触）。
+- **移动端排版对齐、加宽搜索栏与 140ms 顺滑抽屉收起**：修复多处 `Constraints.Min.Y` 透传造成的图标/文字纵轴错位；精简移动顶栏左侧文字，显著加宽搜索胶囊；将播放列表与底部弹层关闭动画加速至 140ms 并立即释放遮罩触控拦截。
+- **三合一原生登录体验（验证码 / 密码 / 扫码）**：新增手机号区号+短信验证码（60 秒冷却倒计时）与手机号/邮箱密码登录，移动端默认优先展示验证码登录，桌面端默认展示扫码登录，切换离场自动停止扫码轮询并清理敏感输入状态。
 
 ## v3.0.0 核心亮点
 
