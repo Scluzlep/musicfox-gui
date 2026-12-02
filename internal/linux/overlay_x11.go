@@ -3,7 +3,7 @@
 package linux
 
 /*
-#cgo linux pkg-config: x11 xfixes
+#cgo linux pkg-config: x11 xext xfixes
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>

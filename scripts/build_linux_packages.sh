@@ -141,7 +141,7 @@ Priority: optional
 Architecture: ${GOARCH}
 Maintainer: Scluzlep <https://github.com/Scluzlep/musicfox-gui>
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libasound2t64 | libasound2, libx11-6, libx11-xcb1, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxfixes3, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1
+Depends: libc6, libasound2t64 | libasound2, libx11-6, libx11-xcb1, libxext6, libxkbcommon0, libxkbcommon-x11-0, libxcursor1, libxfixes3, libwayland-client0, libwayland-cursor0, libwayland-egl1, libegl1
 Description: MusicFox NetEase Cloud Music client with desktop lyrics
  MusicFox GUI desktop music client and daemon built with Go and Gio,
  supporting X11, Wayland, MPRIS2, StatusNotifierItem tray, and desktop lyrics.

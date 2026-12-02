@@ -104,6 +104,7 @@ jobs:
           sudo apt-get install -y \
             pkg-config \
             libx11-dev \
+            libxext-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libx11-xcb-dev \
@@ -111,6 +112,7 @@ jobs:
             libxfixes-dev \
             libwayland-dev \
             libegl-dev \
+            libvulkan-dev \
             libasound2-dev \
             fonts-noto-cjk \
             dpkg
