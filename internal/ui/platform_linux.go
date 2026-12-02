@@ -2,20 +2,70 @@
 
 package ui
 
+/*
+#cgo LDFLAGS: -lX11
+#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+
+static void mf_set_net_wm_icon(void *dpy, unsigned long win, const unsigned long *data, int count) {
+	if (!dpy || !win || !data || count <= 0) {
+		return;
+	}
+	Display *d = (Display *)dpy;
+	Atom atom = XInternAtom(d, "_NET_WM_ICON", False);
+	if (atom == None) {
+		return;
+	}
+	XChangeProperty(d, (Window)win, atom, XA_CARDINAL, 32, PropModeReplace, (const unsigned char *)data, count);
+	XFlush(d);
+}
+*/
+import "C"
+
 import (
 	"context"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"gioui.org/app"
 	"gioui.org/io/event"
 	"gioui.org/unit"
+	"github.com/Scluzlep/musicfox-gui/assets"
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/win32"
 )
+
+var (
+	x11IconOnce sync.Once
+	x11IconData []C.ulong
+)
+
+func getX11NetWMIconData() []C.ulong {
+	x11IconOnce.Do(func() {
+		var buf []C.ulong
+		for _, sz := range []int{64, 32} {
+			rgba, err := assets.DecodeIconRGBA(sz)
+			if err != nil || rgba == nil {
+				continue
+			}
+			buf = append(buf, C.ulong(sz), C.ulong(sz))
+			for y := 0; y < sz; y++ {
+				for x := 0; x < sz; x++ {
+					c := rgba.RGBAAt(x, y)
+					argb := (uint32(c.A) << 24) | (uint32(c.R) << 16) | (uint32(c.G) << 8) | uint32(c.B)
+					buf = append(buf, C.ulong(argb))
+				}
+			}
+		}
+		x11IconData = buf
+	})
+	return x11IconData
+}
 
 var (
 	linuxDarkMu   sync.Mutex
@@ -112,7 +162,18 @@ func platformMinSizeOptions() []app.Option {
 	return []app.Option{app.MinSize(unit.Dp(860), unit.Dp(580))}
 }
 
-func platformHandleViewEvent(_ *App, _ event.Event) bool { return false }
+func platformHandleViewEvent(_ *App, ev event.Event) bool {
+	if e, ok := ev.(app.X11ViewEvent); ok {
+		if e.Valid() && e.Display != nil && e.Window != 0 {
+			if data := getX11NetWMIconData(); len(data) > 0 {
+				C.mf_set_net_wm_icon(e.Display, C.ulong(e.Window), &data[0], C.int(len(data)))
+				runtime.KeepAlive(data)
+			}
+		}
+		return true
+	}
+	return false
+}
 
 func platformQueryPlacement(_ uintptr) (x, y, w, h int, maximized, minimized, fullscreen, ok bool) {
 	return 0, 0, 0, 0, false, false, false, false

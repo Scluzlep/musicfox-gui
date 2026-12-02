@@ -12,11 +12,7 @@ import (
 	"github.com/tc-hib/winres/version"
 )
 
-const (
-	cloudMusicEXE = `D:\Program Files\Netease\CloudMusic\cloudmusic.exe`
-	cloudMusicICO = `D:\Program Files\Netease\CloudMusic\resource\format.ico`
-	outIconPath   = `assets/musicfox.ico`
-)
+const outIconPath = `assets/musicfox.ico`
 
 type targetSpec struct {
 	sysoPath     string
@@ -27,7 +23,7 @@ type targetSpec struct {
 }
 
 func main() {
-	verFlag := flag.String("version", "2.2.2", "application version (major.minor.patch)")
+	verFlag := flag.String("version", "3.0.0", "application version (major.minor.patch)")
 	flag.Parse()
 
 	verNums, verStr, err := parsePEVersion(*verFlag)
@@ -111,56 +107,12 @@ func parsePEVersion(raw string) ([4]uint16, string, error) {
 }
 
 func loadOrExtractIcon() (*winres.Icon, error) {
-	if icon, err := loadICOFile(outIconPath); err == nil {
-		fmt.Printf("loaded existing icon from %s\n", outIconPath)
-		return icon, nil
-	}
-
-	if icon, err := extractFromEXE(cloudMusicEXE); err == nil {
-		if saveErr := saveICO(outIconPath, icon); saveErr != nil {
-			return nil, saveErr
-		}
-		fmt.Printf("extracted icon from %s -> %s\n", cloudMusicEXE, outIconPath)
-		return icon, nil
-	}
-
-	if icon, err := loadICOFile(cloudMusicICO); err == nil {
-		if saveErr := saveICO(outIconPath, icon); saveErr != nil {
-			return nil, saveErr
-		}
-		fmt.Printf("copied icon from %s -> %s\n", cloudMusicICO, outIconPath)
-		return icon, nil
-	}
-
-	return nil, fmt.Errorf("no icon source available (%s / %s / %s)", outIconPath, cloudMusicEXE, cloudMusicICO)
-}
-
-func extractFromEXE(exePath string) (*winres.Icon, error) {
-	f, err := os.Open(exePath)
+	icon, err := loadICOFile(outIconPath)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("load %s failed (run `go run ./scripts/gen_brand_icons.go` first): %w", outIconPath, err)
 	}
-	defer f.Close()
-
-	rs, err := winres.LoadFromEXE(f)
-	if err != nil {
-		return nil, err
-	}
-
-	var firstID winres.Identifier
-	var firstLang uint16
-	var found bool
-	rs.WalkType(winres.RT_GROUP_ICON, func(resID winres.Identifier, langID uint16, _ []byte) bool {
-		firstID = resID
-		firstLang = langID
-		found = true
-		return false
-	})
-	if !found {
-		return nil, fmt.Errorf("no RT_GROUP_ICON in %s", exePath)
-	}
-
-	return rs.GetIconTranslation(firstID, firstLang)
+	fmt.Printf("loaded icon from %s\n", outIconPath)
+	return icon, nil
 }
 
 func loadICOFile(path string) (*winres.Icon, error) {

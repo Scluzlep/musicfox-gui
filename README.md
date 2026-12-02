@@ -1,6 +1,13 @@
-# MusicFox v2.2.2
+# MusicFox v3.0.0
 
-零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词。
+零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.0 核心亮点
+
+- **三端统一品牌视觉徽标**：全新「网易云红渐变底色 + 唱片音符旋涡 + Fox 几何狐狸耳尾」矢量标志，覆盖 Windows 多分辨率 `.ico` / PE `.syso` 资源、Linux `hicolor` PNG / `.desktop` / X11 `_NET_WM_ICON` / SNI 托盘、Android 自适应图标与通知栏纯白单色小图标，以及应用内顶栏与设置页品牌标识。
+- **Linux 桌面完整适配（`amd64` / `arm64`）**：原生 X11 / Wayland (`wlr-layer-shell` + XDG GlobalShortcuts Portal + X11 热键) 桌面歌词与全局快捷键、`MPRIS2` 媒体控制、`StatusNotifierItem` (SNI) 系统托盘菜单、ALSA/PulseAudio 音频输出，提供 `.deb` 安装包与绿色免安装 `.tar.gz`（支持安全自更新替换）。
+- **Android 全架构适配与系统集成（`com.scluzlep.musicfox`）**：提供 `arm64-v8a`、`armeabi-v7a`、`x86`、`x86_64` 与 `universal` 共 5 枚签名 APK（全部通过 NDK r28 `16KB` ELF 页对齐与 `zipalign -P 16` + APK v2/v3 签名校验）；内置 `MediaPlayback` 前台服务与 `MediaSessionCompat` 锁屏播控、`AudioFocus` 焦点与耳机拔出自动暂停、`WindowManager` 系统悬浮窗歌词，及 `FileProvider` 应用内安全更新安装。
+- **Android 手机竖屏 & 平板横屏响应式界面**：宽屏平板 (`>= 600dp`) 延续桌面级双栏沉浸播放与侧边歌单体验，窄屏手机 (`< 600dp`) 自动切换移动端五标签底栏、悬浮 MiniPlay 条（含实时进度线）、竖屏沉浸播放页（封面/全屏歌词一键切换）、触控友好底部弹窗与智能 `Back` 手势层级返回（根页面放行退至后台保活）。
 
 ## v2.2.2 修复亮点
 

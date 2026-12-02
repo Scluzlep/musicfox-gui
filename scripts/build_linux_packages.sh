@@ -9,7 +9,7 @@ GOARCH_ARG="${2:-$(go env GOARCH)}"
 
 if [[ -z "$VERSION" ]]; then
   APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
-  VERSION="v${APP_VER:-2.2.2}"
+  VERSION="v${APP_VER:-3.0.0}"
 fi
 if [[ "$VERSION" != v* ]]; then
   VERSION="v${VERSION}"
@@ -40,6 +40,7 @@ mkdir -p "$DIST_DIR" "$TAR_ROOT" \
   "$DEB_ROOT/usr/bin" \
   "$DEB_ROOT/usr/share/applications" \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
+  "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
   "$DEB_ROOT/usr/share/doc/musicfox"
 
 echo "Building MusicFox ${VERSION} for linux/${GOARCH}..."
@@ -49,12 +50,14 @@ export GOARCH="$GOARCH"
 
 for bin in musicfox musicfox-core musicfox-ui musicfox-ctl; do
   echo "  -> go build ./cmd/${bin}"
-  go build -trimpath -ldflags="-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=${VERSION#v}" -o "$TAR_ROOT/$bin" "./cmd/${bin}"
+  go build -trimpath -ldflags="-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=${VERSION#v} -X gioui.org/app.ID=musicfox" -o "$TAR_ROOT/$bin" "./cmd/${bin}"
   chmod 0755 "$TAR_ROOT/$bin"
 done
 
-echo "Extracting 256x256 PNG icon from assets/musicfox.ico..."
-python3 - "$ROOT_DIR/assets/musicfox.ico" "$TAR_ROOT/musicfox.png" <<'PY'
+echo "Writing Linux PNG icon and extracting 256x256 PNG entry from assets/musicfox.ico..."
+cp "$ROOT_DIR/assets/musicfox.png" "$TAR_ROOT/musicfox.png"
+chmod 0644 "$TAR_ROOT/musicfox.png"
+python3 - "$ROOT_DIR/assets/musicfox.ico" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/musicfox.png" <<'PY'
 import struct, sys
 
 ico_path, out_path = sys.argv[1], sys.argv[2]
@@ -82,7 +85,7 @@ if best is None:
 with open(out_path, "wb") as f:
     f.write(best)
 PY
-chmod 0644 "$TAR_ROOT/musicfox.png"
+chmod 0644 "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/musicfox.png"
 
 cat >"$TAR_ROOT/musicfox.desktop" <<'DESKTOP'
 [Desktop Entry]
@@ -96,7 +99,7 @@ Icon=musicfox
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 StartupNotify=true
-StartupWMClass=MusicFox
+StartupWMClass=musicfox
 DESKTOP
 chmod 0644 "$TAR_ROOT/musicfox.desktop"
 
@@ -125,11 +128,11 @@ Icon=musicfox
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 StartupNotify=true
-StartupWMClass=MusicFox
+StartupWMClass=musicfox
 DESKTOP
 chmod 0644 "$DEB_ROOT/usr/share/applications/musicfox.desktop"
 
-install -m 0644 "$TAR_ROOT/musicfox.png" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/musicfox.png"
+install -m 0644 "$ROOT_DIR/assets/musicfox.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/musicfox.png"
 install -m 0644 "$ROOT_DIR/README.md" "$DEB_ROOT/usr/share/doc/musicfox/README.md"
 
 INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"

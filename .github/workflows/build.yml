@@ -64,7 +64,7 @@ jobs:
           } elseif ((Get-Content internal/config/version.go -Raw) -match 'var\s+AppVersion\s*=\s*"([^"]+)"') {
             "v$($Matches[1])"
           } else {
-            "v2.2.2"
+            "v3.0.0"
           }
           ./scripts/build_release.ps1 -Version $ver
           Get-ChildItem dist | Select-Object Name, Length
@@ -147,7 +147,7 @@ jobs:
             VER="${{ github.ref_name }}"
           else
             APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
-            VER="v${APP_VER:-2.2.2}"
+            VER="v${APP_VER:-3.0.0}"
           fi
           bash scripts/build_linux_packages.sh "$VER" "${{ matrix.goarch }}"
           ls -lh dist/
@@ -161,9 +161,98 @@ jobs:
             dist/MusicFox-*-linux-${{ matrix.goarch }}.deb
           if-no-files-found: error
 
+  build-android:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: true
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK 37, Build-Tools & NDK 28
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER=""
+          for p in \
+            "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" \
+            "${SDK_ROOT}"/cmdline-tools/*/bin/sdkmanager; do
+            if [[ -x "$p" ]]; then
+              SDKMANAGER="$p"
+              break
+            fi
+          done
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "error: sdkmanager not found under ${SDK_ROOT}/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-37" "build-tools;36.0.0" "ndk;28.2.13676358"
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run go vet for Android
+        env:
+          CGO_ENABLED: '1'
+          GOOS: android
+          GOARCH: arm64
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          CC="$(ls -1 "${SDK_ROOT}"/ndk/28.2.13676358/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang | head -n1)" \
+            go vet ./cmd/musicfox-android
+
+      - name: Build and sign Android APKs
+        shell: bash
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          sed -i 's/\r$//' scripts/build_android_apks.sh android/gradlew
+          chmod +x scripts/build_android_apks.sh android/gradlew
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${{ github.ref_name }}"
+            ALLOW_EPHEMERAL_KEY=0
+          else
+            APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
+            VER="v${APP_VER:-3.0.0}"
+            if [[ -z "${SIGNING_KEYSTORE_BASE64}" ]]; then
+              ALLOW_EPHEMERAL_KEY=1
+            else
+              ALLOW_EPHEMERAL_KEY=0
+            fi
+          fi
+          export ALLOW_EPHEMERAL_KEY
+          bash scripts/build_android_apks.sh "$VER"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicFox-android
+          path: |
+            dist/MusicFox-*-android-*.apk
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-windows, build-linux]
+    needs: [build-windows, build-linux, build-android]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
@@ -172,10 +261,23 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify all 11 binary assets and generate SHA256SUMS.txt
         working-directory: release-artifacts
+        shell: bash
         run: |
+          set -euo pipefail
+          ls -lh
+          COUNT=$(find . -maxdepth 1 -type f -name 'MusicFox-*' | wc -l)
+          if [[ "$COUNT" -ne 11 ]]; then
+            echo "error: expected 11 binary assets (2 Windows + 4 Linux + 5 Android), got $COUNT" >&2
+            exit 1
+          fi
           sha256sum MusicFox-* | tee SHA256SUMS.txt
+          TOTAL=$(find . -maxdepth 1 -type f | wc -l)
+          if [[ "$TOTAL" -ne 12 ]]; then
+            echo "error: expected 12 total release files including SHA256SUMS.txt, got $TOTAL" >&2
+            exit 1
+          fi
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

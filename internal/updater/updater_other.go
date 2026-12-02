@@ -98,9 +98,6 @@ func selectPlatformReleaseAsset(assets []githubAsset, goos, goarch string, abis 
 	}
 
 	archTag := goarch
-	if archTag == "arm" {
-		archTag = "arm64"
-	}
 	debSuffix := "linux-" + archTag + ".deb"
 	tarSuffix := "linux-" + archTag + ".tar.gz"
 	order := []string{tarSuffix, debSuffix}
@@ -262,7 +259,7 @@ func launchLinuxTarReplacement(stagedDir, exeDir string) error {
 		srcDir = filepath.Join(stagedDir, entries[0].Name())
 	}
 	script := `sleep 1
-cp -af "$1"/. "$2"/
+cp -af --remove-destination "$1"/. "$2"/
 rm -rf "$3"
 exec "$2/musicfox" >/dev/null 2>&1 &`
 	cmd := exec.Command("/bin/sh", "-c", script, "sh", srcDir, exeDir, stagedDir)

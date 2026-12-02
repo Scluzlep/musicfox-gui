@@ -69,7 +69,7 @@ func dispatchCoreSeek(posMs int64) {
 	instMu.RUnlock()
 	if inst != nil {
 		go func() {
-			_ = inst.Control(protocol.ControlRequest{Action: "seek", PositionMs: posMs})
+			_ = inst.Control(protocol.ControlRequest{Action: "seek", Position: posMs})
 		}()
 	}
 }

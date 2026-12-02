@@ -274,6 +274,7 @@ import "C"
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"unicode/utf16"
 	"unsafe"
@@ -307,15 +308,15 @@ func goStringFromJString(env *C.JNIEnv, s C.jstring) string {
 	return string(utf16.Decode(u16))
 }
 
-func u16Args(s string) (*C.uint16_t, C.int) {
+func u16Args(s string) (*C.uint16_t, C.int, []uint16) {
 	if s == "" {
-		return nil, 0
+		return nil, 0, nil
 	}
 	u16 := utf16.Encode([]rune(s))
 	if len(u16) == 0 {
-		return nil, 0
+		return nil, 0, nil
 	}
-	return (*C.uint16_t)(unsafe.Pointer(&u16[0])), C.int(len(u16))
+	return (*C.uint16_t)(unsafe.Pointer(&u16[0])), C.int(len(u16)), u16
 }
 
 func cBool(b bool) C.int {
@@ -406,11 +407,15 @@ func Java_com_scluzlep_musicfox_MusicFoxBridge_nativeOnSeek(env *C.JNIEnv, cls C
 }
 
 func jniUpdateMedia(trackID int64, title, artist, album, picURL string, playing bool, posMs, durMs int64) {
-	tp, tl := u16Args(title)
-	ap, al := u16Args(artist)
-	bp, bl := u16Args(album)
-	pp, pl := u16Args(picURL)
+	tp, tl, tb := u16Args(title)
+	ap, al, ab := u16Args(artist)
+	bp, bl, bb := u16Args(album)
+	pp, pl, pb := u16Args(picURL)
 	C.mf_call_update_media(C.int64_t(trackID), tp, tl, ap, al, bp, bl, pp, pl, cBool(playing), C.int64_t(posMs), C.int64_t(durMs))
+	runtime.KeepAlive(tb)
+	runtime.KeepAlive(ab)
+	runtime.KeepAlive(bb)
+	runtime.KeepAlive(pb)
 }
 
 func jniStopService() {
@@ -424,12 +429,12 @@ func jniUpdateOverlayLyric(
 	hiHex, normHex, subHex, outHex string,
 	outlineEnabled bool,
 ) {
-	p1, l1 := u16Args(line1)
-	p2, l2 := u16Args(line2)
-	ph, lh := u16Args(hiHex)
-	pn, ln := u16Args(normHex)
-	ps, ls := u16Args(subHex)
-	po, lo := u16Args(outHex)
+	p1, l1, b1 := u16Args(line1)
+	p2, l2, b2 := u16Args(line2)
+	ph, lh, bh := u16Args(hiHex)
+	pn, ln, bn := u16Args(normHex)
+	ps, ls, bs := u16Args(subHex)
+	po, lo, bo := u16Args(outHex)
 	C.mf_call_update_overlay(
 		cBool(enabled), cBool(locked), cBool(doubleLine), cBool(playing),
 		p1, l1, p2, l2,
@@ -437,6 +442,12 @@ func jniUpdateOverlayLyric(
 		ph, lh, pn, ln, ps, ls, po, lo,
 		cBool(outlineEnabled),
 	)
+	runtime.KeepAlive(b1)
+	runtime.KeepAlive(b2)
+	runtime.KeepAlive(bh)
+	runtime.KeepAlive(bn)
+	runtime.KeepAlive(bs)
+	runtime.KeepAlive(bo)
 }
 
 func jniHasOverlayPermission() bool {
@@ -448,16 +459,20 @@ func jniRequestOverlayPermission() {
 }
 
 func jniInstallAPK(path string) error {
-	p, n := u16Args(path)
-	if C.mf_call_install_apk(p, n) == 0 {
+	p, n, b := u16Args(path)
+	ok := C.mf_call_install_apk(p, n)
+	runtime.KeepAlive(b)
+	if ok == 0 {
 		return fmt.Errorf("未授予安装未知应用权限或无法打开安装器，请在系统设置授权后重试")
 	}
 	return nil
 }
 
 func jniOpenURL(rawURL string) error {
-	p, n := u16Args(rawURL)
-	if C.mf_call_open_url(p, n) == 0 {
+	p, n, b := u16Args(rawURL)
+	ok := C.mf_call_open_url(p, n)
+	runtime.KeepAlive(b)
+	if ok == 0 {
 		return fmt.Errorf("无法打开链接: %s", rawURL)
 	}
 	return nil

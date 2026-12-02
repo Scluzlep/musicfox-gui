@@ -27,6 +27,7 @@ public final class MusicFoxBridge {
     private static volatile WeakReference<Activity> activityRef = new WeakReference<>(null);
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile boolean serviceRunning = false;
+    private static volatile boolean serviceStarting = false;
 
     private MusicFoxBridge() {}
 
@@ -65,6 +66,7 @@ public final class MusicFoxBridge {
 
     static void setServiceRunning(boolean running) {
         serviceRunning = running;
+        serviceStarting = false;
     }
 
     public static void updateMedia(
@@ -82,14 +84,16 @@ public final class MusicFoxBridge {
             return;
         }
         MusicFoxPlaybackService.updateState(trackId, title, artist, album, picUrl, playing, posMs, durMs);
-        if (playing && !serviceRunning) {
+        if (playing && !serviceRunning && !serviceStarting) {
+            serviceStarting = true;
             MAIN_HANDLER.post(() -> {
-                if (!serviceRunning) {
+                if (!serviceRunning && serviceStarting) {
                     Intent svc = new Intent(ctx, MusicFoxPlaybackService.class);
                     svc.setAction(MusicFoxPlaybackService.ACTION_SYNC);
                     try {
                         ContextCompat.startForegroundService(ctx, svc);
                     } catch (Throwable ignored) {
+                        serviceStarting = false;
                     }
                 }
             });
@@ -101,8 +105,10 @@ public final class MusicFoxBridge {
         if (ctx == null) {
             return;
         }
+        serviceStarting = false;
         MAIN_HANDLER.post(() -> {
             serviceRunning = false;
+            serviceStarting = false;
             try {
                 ctx.stopService(new Intent(ctx, MusicFoxPlaybackService.class));
             } catch (Throwable ignored) {

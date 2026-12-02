@@ -17,7 +17,9 @@ import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.support.v4.media.MediaMetadataCompat;
 import android.support.v4.media.session.MediaSessionCompat;
@@ -62,10 +64,19 @@ public final class MusicFoxPlaybackService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService artExec = Executors.newSingleThreadExecutor();
     private volatile String loadedArtUrl = "";
     private volatile Bitmap loadedArtBmp;
     private BroadcastReceiver noisyReceiver;
+
+    private void scheduleApplySnapshot() {
+        mainHandler.post(() -> {
+            if (sInstance == this) {
+                applySnapshot();
+            }
+        });
+    }
 
     public static void updateState(
         long trackId,
@@ -89,7 +100,7 @@ public final class MusicFoxPlaybackService extends Service {
         }
         MusicFoxPlaybackService inst = sInstance;
         if (inst != null) {
-            inst.applySnapshot();
+            inst.scheduleApplySnapshot();
         }
     }
 
@@ -317,7 +328,7 @@ public final class MusicFoxPlaybackService extends Service {
         PendingIntent nextPi = serviceActionPi(ACTION_NEXT, 3);
 
         NotificationCompat.Builder b = new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
+            .setSmallIcon(R.drawable.ic_stat_musicfox)
             .setContentTitle(title)
             .setContentText(artist)
             .setContentIntent(contentPi)
@@ -364,7 +375,7 @@ public final class MusicFoxPlaybackService extends Service {
                 Bitmap bmp = BitmapFactory.decodeStream(is);
                 if (bmp != null && rawKey.equals(loadedArtUrl)) {
                     loadedArtBmp = bmp;
-                    applySnapshot();
+                    scheduleApplySnapshot();
                 }
             }
         } catch (Throwable ignored) {

@@ -215,6 +215,9 @@ func (a *App) layoutNowPlaying(gtx layout.Context, v frameView) layout.Dimension
 			}
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if isMobileLayout(gtx) {
+				return a.layoutMobileNowPlayingStage(gtx, v, hero.Op, hero.Ready, fgPrimary, fgMuted, now, winWidthDp)
+			}
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return a.layoutNowPlayingTopBar(gtx, v, fgPrimary)

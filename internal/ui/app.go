@@ -33,6 +33,7 @@ import (
 	"gioui.org/widget"
 	"gioui.org/widget/material"
 
+	"github.com/Scluzlep/musicfox-gui/assets"
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 	"github.com/Scluzlep/musicfox-gui/internal/netease"
 	"github.com/Scluzlep/musicfox-gui/internal/pinyin"
@@ -224,6 +225,7 @@ type trackRowWidgets struct {
 	albumBtn  widget.Clickable
 	heartBtn  widget.Clickable
 	extraBtn  widget.Clickable
+	moreBtn   widget.Clickable
 	ctxTag    byte
 }
 
@@ -767,10 +769,47 @@ type App struct {
 	lastVolPopDown         bool
 
 	// Cross-platform insets / mobile state
-	frameRawSize  image.Point
-	frameInsetOff image.Point
-	lastBarColor  color.NRGBA
-	lastBarColSet bool
+	frameRawSize       image.Point
+	frameInsetOff      image.Point
+	lastBarColor       color.NRGBA
+	lastBarColSet      bool
+	btnSetOverlayPerm  widget.Clickable
+	mobileNavClicks    [5]widget.Clickable
+	btnMobMiniBar      widget.Clickable
+	btnMobMiniPlay     widget.Clickable
+	btnMobMiniQueue    widget.Clickable
+	btnMobSearchOpen   widget.Clickable
+	btnMobSearchClear  widget.Clickable
+	btnMobNpToggleView  widget.Clickable
+	btnMobNpCoverToggle widget.Clickable
+	btnMobNpMore        widget.Clickable
+	btnMobNpQueue       widget.Clickable
+	mobCtxClicks        [8]widget.Clickable
+	mobSheetBlockTags   [4]byte
+	mobNpShowLyrics     bool
+	brandLogoOnce       sync.Once
+	brandLogoImg        paint.ImageOp
+}
+
+func (a *App) brandIconOp() paint.ImageOp {
+	a.brandLogoOnce.Do(func() {
+		if rgba, err := assets.DecodeIconRGBA(128); err == nil && rgba != nil {
+			a.brandLogoImg = paint.NewImageOp(rgba)
+		}
+	})
+	return a.brandLogoImg
+}
+
+func (a *App) drawBrandBadge(gtx layout.Context, dpSize unit.Dp) layout.Dimensions {
+	opImg := a.brandIconOp()
+	if opImg.Size() == (image.Point{}) {
+		return layout.Dimensions{}
+	}
+	px := max(1, gtx.Dp(dpSize))
+	sz := image.Pt(px, px)
+	gtx.Constraints = layout.Exact(sz)
+	widget.Image{Src: opImg, Fit: widget.Contain, Position: layout.Center}.Layout(gtx)
+	return layout.Dimensions{Size: sz}
 }
 
 func parseInitialRoute(args []string) routeKind {
@@ -1185,6 +1224,13 @@ func (a *App) navigateTo(entry navEntry) {
 	a.loadRouteData(entry)
 }
 
+func (a *App) canGoBack() bool {
+	a.mu.Lock()
+	ok := a.navIdx > 0
+	a.mu.Unlock()
+	return ok
+}
+
 func (a *App) goBack() {
 	a.mu.Lock()
 	if a.navIdx <= 0 {
@@ -1511,9 +1557,10 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 	curKind := a.currentEntryLocked().kind
 	npOpen := a.showNowPlaying
 	qrOpen := a.qrVisible
+	canBack := a.navIdx > 0
 	a.mu.Unlock()
 
-	var filterBuf [16]event.Filter
+	var filterBuf [18]event.Filter
 	filters := filterBuf[:0]
 	filters = append(filters,
 		key.Filter{Name: key.NameEscape},
@@ -1539,6 +1586,12 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 	}
 	if curKind == routePlaylist && !npOpen && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !qrOpen {
 		filters = append(filters, key.Filter{Name: "F", Required: key.ModCtrl})
+	}
+	canConsumeBack := a.qualityMenuOpen || a.userMenuOpen || a.ctxMenu != nil || qrOpen ||
+		a.fontPickerVisible || a.addTargetTrack != nil || a.createPlVisible || a.queueOpen ||
+		npOpen || a.isAnyEditorFocused(gtx) || a.playlistSearchQuery != "" || canBack
+	if canConsumeBack {
+		filters = append(filters, key.Filter{Name: key.NameBack})
 	}
 	for {
 		ev, ok := gtx.Event(filters...)
@@ -1592,6 +1645,42 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.toggleFullscreen()
 			case npOpen:
 				a.setShowNowPlaying(false)
+			}
+		case key.NameBack:
+			a.mu.Lock()
+			qrOpenNow := a.qrVisible
+			npOpenNow := a.showNowPlaying
+			a.mu.Unlock()
+			switch {
+			case a.qualityMenuOpen:
+				a.qualityMenuOpen = false
+			case a.userMenuOpen:
+				a.userMenuOpen = false
+			case a.ctxMenu != nil:
+				a.ctxMenu = nil
+			case qrOpenNow:
+				a.closeQRModal()
+			case a.fontPickerVisible:
+				a.fontPickerVisible = false
+			case a.addTargetTrack != nil:
+				a.addTargetTrack = nil
+			case a.createPlVisible:
+				a.createPlVisible = false
+			case a.queueOpen:
+				a.queueOpen = false
+			case npOpenNow && a.mobNpShowLyrics:
+				a.mobNpShowLyrics = false
+			case npOpenNow:
+				a.setShowNowPlaying(false)
+			case gtx.Focused(&a.playlistSearchEditor) || a.playlistSearchQuery != "":
+				a.playlistSearchEditor.SetText("")
+				a.playlistSearchQuery = ""
+				a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+				gtx.Execute(key.FocusCmd{Tag: nil})
+			case a.isAnyEditorFocused(gtx):
+				gtx.Execute(key.FocusCmd{Tag: nil})
+			case a.canGoBack():
+				a.goBack()
 			}
 		case key.NameF1:
 			a.navigateTo(navEntry{kind: routeHome})
@@ -2139,7 +2228,7 @@ func (a *App) renderFrame(gtx layout.Context) {
 		}),
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			sz := gtx.Constraints.Max
-			if v.winMode != app.Maximized && v.winMode != app.Fullscreen && sz.X > 2 && sz.Y > 2 {
+			if platformShowDesktopWindowControls() && v.winMode != app.Maximized && v.winMode != app.Fullscreen && sz.X > 2 && sz.Y > 2 {
 				col := v.pal.Border
 				paint.FillShape(gtx.Ops, col, clip.Rect{Max: image.Pt(sz.X, 1)}.Op())
 				paint.FillShape(gtx.Ops, col, clip.Rect{Min: image.Pt(0, sz.Y-1), Max: sz}.Op())
