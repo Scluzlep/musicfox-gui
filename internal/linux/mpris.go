@@ -66,7 +66,7 @@ func NewMPRIS(cb ActionCallbacks) (*MPRISController, error) {
 		_ = conn.Close()
 		return nil, err
 	}
-	if err := conn.Export(player, mprisPath, mprisIfacePlayer); err != nil {
+	if err := conn.ExportWithMap(player, map[string]string{"DbusSeek": "Seek"}, mprisPath, mprisIfacePlayer); err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
@@ -413,7 +413,7 @@ func (p *mprisPlayer) Play() *dbus.Error {
 	return nil
 }
 
-func (p *mprisPlayer) Seek(offsetUs int64) *dbus.Error {
+func (p *mprisPlayer) DbusSeek(offsetUs int64) *dbus.Error {
 	p.ctrl.mu.Lock()
 	pos := p.ctrl.posMs + offsetUs/1000
 	if pos < 0 {

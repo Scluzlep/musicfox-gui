@@ -19,11 +19,12 @@ type InstallOptions struct {
 	StartMenuDir    string
 	DesktopDir      string
 	PayloadZip      []byte
-	CreateStartMenu bool
-	CreateDesktop   bool
-	RegisterWindows bool
-	SkipStopDaemon  bool
-	OnProgress      func(pct int, msg string)
+	CreateStartMenu     bool
+	CreateDesktop       bool
+	RegisterWindows     bool
+	RegisterSilentAdmin bool
+	SkipStopDaemon      bool
+	OnProgress          func(pct int, msg string)
 }
 
 type UninstallOptions struct {
