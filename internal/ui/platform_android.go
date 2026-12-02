@@ -83,5 +83,6 @@ func (a *App) platformSyncSystemBars(pal ThemePalette) {
 	a.mu.Unlock()
 	if changed {
 		a.win.Option(app.StatusColor(col), app.NavigationColor(col))
+		callAndroidSystemBarsSync(pal.Dark)
 	}
 }

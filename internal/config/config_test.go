@@ -240,6 +240,12 @@ func TestExeDirPortableAndMigration(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chdir(origWD) })
 
+	if err := os.MkdirAll(filepath.Join(relRoot, "rel-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(relRoot, "rel-exe", "portable.mode"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("MUSICFOX_EXE_DIR", "./rel-exe")
 	t.Setenv("MUSICFOX_DATA_DIR", "./rel-data")
 	gotRelExe := ExeDir()
