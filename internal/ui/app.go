@@ -159,11 +159,12 @@ type frameView struct {
 	subArtistsLoading   bool
 	subArtists          []protocol.Artist
 
-	cloudLoaded  bool
-	cloudLoading bool
-	cloudTotal   int
-	cloudHasMore bool
-	cloudTracks  []protocol.Track
+	cloudLoaded   bool
+	cloudLoading  bool
+	cloudTotal    int
+	cloudHasMore  bool
+	cloudTracks   []protocol.Track
+	cloudTrackIdx []pinyin.TrackIndex
 
 	searchQuery     string
 	searchType      int
@@ -444,17 +445,23 @@ type App struct {
 	searchTabClicks  [4]widget.Clickable
 
 	// Cloud state
-	cloudLoaded     bool
-	cloudLoading    bool
-	cloudTotal      int
-	cloudHasMore    bool
-	cloudTracks     []protocol.Track
-	cloudTrackList  widget.List
-	cloudRowState   []trackRowWidgets
-	btnCloudPlayAll widget.Clickable
-	btnRefreshCloud widget.Clickable
-	btnCloudMore    widget.Clickable
-	btnCloudLocate  widget.Clickable
+	cloudLoaded             bool
+	cloudLoading            bool
+	cloudTotal              int
+	cloudHasMore            bool
+	cloudLoadSeq            uint64
+	cloudTracks             []protocol.Track
+	cloudTrackIdx           []pinyin.TrackIndex
+	cloudSearchEditor       widget.Editor
+	cloudSearchQuery        string
+	btnCloudSearchClear     widget.Clickable
+	pendingCloudSearchClear bool
+	cloudTrackList          widget.List
+	cloudRowState           []trackRowWidgets
+	btnCloudPlayAll         widget.Clickable
+	btnRefreshCloud         widget.Clickable
+	btnCloudMore            widget.Clickable
+	btnCloudLocate          widget.Clickable
 
 	// Queue drawer state
 	queueList          widget.List
@@ -1001,6 +1008,7 @@ func Run(client *protocol.Client) {
 		a.searchEditor.SingleLine = true
 		a.searchEditor.Submit = true
 		a.playlistSearchEditor.SingleLine = true
+		a.cloudSearchEditor.SingleLine = true
 		a.createPlEditor.SingleLine = true
 		a.createPlEditor.Submit = true
 		a.cacheDirEditor.SingleLine = true
@@ -1542,6 +1550,7 @@ func (a *App) snapshotView() frameView {
 		cloudTotal:              a.cloudTotal,
 		cloudHasMore:            a.cloudHasMore,
 		cloudTracks:             a.cloudTracks,
+		cloudTrackIdx:           a.cloudTrackIdx,
 		searchQuery:             a.searchQuery,
 		searchType:              a.searchType,
 		searchLoading:           a.searchLoading,
@@ -1601,6 +1610,7 @@ func (a *App) snapshotView() frameView {
 func (a *App) isAnyEditorFocused(gtx layout.Context) bool {
 	return gtx.Focused(&a.searchEditor) ||
 		gtx.Focused(&a.playlistSearchEditor) ||
+		gtx.Focused(&a.cloudSearchEditor) ||
 		gtx.Focused(&a.cacheDirEditor) ||
 		gtx.Focused(&a.cacheMaxEditor) ||
 		gtx.Focused(&a.lyricColorEditor) ||
@@ -1682,12 +1692,15 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 			key.Filter{Name: key.NamePageUp},
 		)
 	}
-	if curKind == routePlaylist && !npOpen && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !qrOpen {
+	if (curKind == routePlaylist || curKind == routeCloud) && !npOpen && !a.fontPickerVisible && !a.createPlVisible && a.addTargetTrack == nil && !qrOpen {
 		filters = append(filters, key.Filter{Name: "F", Required: key.ModCtrl})
 	}
 	canConsumeBack := a.qualityMenuOpen || a.userMenuOpen || a.ctxMenu != nil || a.audioDeviceDropdownOpen || a.npBgDropdownOpen || qrOpen ||
 		a.fontPickerVisible || a.addTargetTrack != nil || a.createPlVisible || a.queueOpen ||
-		npOpen || a.isAnyEditorFocused(gtx) || (a.currentEntry().kind == routePlaylist && a.playlistSearchQuery != "") || canBack
+		npOpen || a.isAnyEditorFocused(gtx) ||
+		(curKind == routePlaylist && a.playlistSearchQuery != "") ||
+		(curKind == routeCloud && a.cloudSearchQuery != "") ||
+		canBack
 	if canConsumeBack {
 		filters = append(filters, key.Filter{Name: key.NameBack})
 	}
@@ -1702,8 +1715,13 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 		}
 		switch ke.Name {
 		case "F":
-			if ke.Modifiers.Contain(key.ModCtrl) && a.currentEntry().kind == routePlaylist && !a.isShowNowPlaying() {
-				gtx.Execute(key.FocusCmd{Tag: &a.playlistSearchEditor})
+			if ke.Modifiers.Contain(key.ModCtrl) && !a.isShowNowPlaying() {
+				switch a.currentEntry().kind {
+				case routePlaylist:
+					gtx.Execute(key.FocusCmd{Tag: &a.playlistSearchEditor})
+				case routeCloud:
+					gtx.Execute(key.FocusCmd{Tag: &a.cloudSearchEditor})
+				}
 			}
 		case key.NameSpace:
 			if !a.isAnyEditorFocused(gtx) {
@@ -1736,6 +1754,11 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.playlistSearchEditor.SetText("")
 				a.playlistSearchQuery = ""
 				a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+				gtx.Execute(key.FocusCmd{Tag: nil})
+			case gtx.Focused(&a.cloudSearchEditor):
+				a.cloudSearchEditor.SetText("")
+				a.cloudSearchQuery = ""
+				a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
 				gtx.Execute(key.FocusCmd{Tag: nil})
 			case a.queueOpen:
 				a.queueOpen = false
@@ -1778,6 +1801,11 @@ func (a *App) handleGlobalKeys(gtx layout.Context) {
 				a.playlistSearchEditor.SetText("")
 				a.playlistSearchQuery = ""
 				a.detailList.List.Position = layout.Position{First: 0, Offset: 0}
+				gtx.Execute(key.FocusCmd{Tag: nil})
+			case gtx.Focused(&a.cloudSearchEditor) || (a.currentEntry().kind == routeCloud && a.cloudSearchQuery != ""):
+				a.cloudSearchEditor.SetText("")
+				a.cloudSearchQuery = ""
+				a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
 				gtx.Execute(key.FocusCmd{Tag: nil})
 			case a.isAnyEditorFocused(gtx):
 				gtx.Execute(key.FocusCmd{Tag: nil})
@@ -2463,6 +2491,13 @@ func (a *App) applySnapshotInternal(s protocol.PlayerSnapshot, isFull bool) {
 		a.subAlbumsLoaded = false
 		a.subArtistsLoaded = false
 		a.cloudLoaded = false
+		a.cloudTracks = nil
+		a.cloudTrackIdx = nil
+		a.cloudTotal = 0
+		a.cloudHasMore = false
+		a.cloudLoading = false
+		a.cloudLoadSeq++
+		a.pendingCloudSearchClear = true
 		a.exploreLoadedCat = ""
 	}
 	openRouteTriggered := false
@@ -4155,10 +4190,14 @@ func (a *App) ensureCloudLoaded() {
 
 func (a *App) loadCloud(reset bool) {
 	a.mu.Lock()
-	if a.cloudLoading {
+	if !reset && a.cloudLoading {
 		a.mu.Unlock()
 		return
 	}
+	if reset {
+		a.cloudLoadSeq++
+	}
+	seq := a.cloudLoadSeq
 	a.cloudLoading = true
 	offset := 0
 	if !reset {
@@ -4167,27 +4206,57 @@ func (a *App) loadCloud(reset bool) {
 	a.mu.Unlock()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		res, err := a.client.Cloud(ctx, 100, offset)
-		if err != nil {
-			a.setError("加载云盘失败: " + err.Error())
-		}
-		a.mu.Lock()
-		if err == nil {
-			if reset {
+		const pageSize = 200
+		const maxAutoPages = 50
+		for page := 0; page < maxAutoPages; page++ {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			res, err := a.client.Cloud(ctx, pageSize, offset)
+			cancel()
+
+			a.mu.Lock()
+			if seq != a.cloudLoadSeq {
+				a.mu.Unlock()
+				return
+			}
+			if err != nil {
+				a.cloudLoading = false
+				a.mu.Unlock()
+				a.setError("加载云盘失败: " + err.Error())
+				a.invalidate()
+				return
+			}
+			if reset && page == 0 {
 				a.cloudTracks = res.Tracks
-			} else {
+				a.cloudTrackIdx = buildCloudTrackIndices(res.Tracks)
+			} else if len(res.Tracks) > 0 {
 				merged := make([]protocol.Track, len(a.cloudTracks)+len(res.Tracks))
 				copy(merged, a.cloudTracks)
 				copy(merged[len(a.cloudTracks):], res.Tracks)
 				a.cloudTracks = merged
+				mergedIdx := make([]pinyin.TrackIndex, len(a.cloudTrackIdx)+len(res.Tracks))
+				copy(mergedIdx, a.cloudTrackIdx)
+				copy(mergedIdx[len(a.cloudTrackIdx):], buildCloudTrackIndices(res.Tracks))
+				a.cloudTrackIdx = mergedIdx
 			}
 			a.cloudTotal = res.Total
-			a.cloudHasMore = res.HasMore
+			a.cloudHasMore = res.HasMore && len(res.Tracks) > 0
 			a.cloudLoaded = true
+			hasMore := a.cloudHasMore
+			offset = len(a.cloudTracks)
+			if !hasMore {
+				a.cloudLoading = false
+			}
+			a.mu.Unlock()
+			a.invalidate()
+
+			if !hasMore {
+				return
+			}
 		}
-		a.cloudLoading = false
+		a.mu.Lock()
+		if seq == a.cloudLoadSeq {
+			a.cloudLoading = false
+		}
 		a.mu.Unlock()
 		a.invalidate()
 	}()
@@ -4363,7 +4432,13 @@ func (a *App) doLogout() {
 		a.playlistTracks = nil
 		a.playlistTrackIdx = nil
 		a.cloudTracks = nil
+		a.cloudTrackIdx = nil
+		a.cloudTotal = 0
+		a.cloudHasMore = false
+		a.cloudLoading = false
 		a.cloudLoaded = false
+		a.cloudLoadSeq++
+		a.pendingCloudSearchClear = true
 		a.dailySongs = nil
 		a.lastLikeVer = 0
 		a.mu.Unlock()
@@ -4606,6 +4681,13 @@ func (a *App) completeLoginSuccess(prof *protocol.UserProfile) {
 	a.likedLoaded = false
 	a.playlistsLoaded = false
 	a.cloudLoaded = false
+	a.cloudTracks = nil
+	a.cloudTrackIdx = nil
+	a.cloudTotal = 0
+	a.cloudHasMore = false
+	a.cloudLoading = false
+	a.cloudLoadSeq++
+	a.pendingCloudSearchClear = true
 	a.homeLoaded = false
 	a.mu.Unlock()
 	if cancel != nil {
@@ -4955,6 +5037,25 @@ func buildPlaylistTrackIndices(tracks []protocol.Track) []pinyin.TrackIndex {
 	indices := make([]pinyin.TrackIndex, len(tracks))
 	for i, tr := range tracks {
 		indices[i] = pinyin.BuildTrackIndex(tr.Name, tr.Alias, tr.Artist, tr.Album)
+	}
+	return indices
+}
+
+func buildCloudTrackIndices(tracks []protocol.Track) []pinyin.TrackIndex {
+	if len(tracks) == 0 {
+		return nil
+	}
+	indices := make([]pinyin.TrackIndex, len(tracks))
+	for i, tr := range tracks {
+		alias := tr.Alias
+		if fn := strings.TrimSpace(tr.FileName); fn != "" && !strings.EqualFold(fn, tr.Name) {
+			if alias == "" {
+				alias = fn
+			} else {
+				alias = alias + " " + fn
+			}
+		}
+		indices[i] = pinyin.BuildTrackIndex(tr.Name, alias, tr.Artist, tr.Album)
 	}
 	return indices
 }

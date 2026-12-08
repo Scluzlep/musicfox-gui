@@ -3400,3 +3400,159 @@ func TestAutoLyricScrollNeverShowsScrollbarOrWakesFullscreenTopBar(t *testing.T)
 			posAfterScroll, a.lyricList.List.Position)
 	}
 }
+
+func TestCloudDiskSearchFilterShortcutsAndAutoLoad(t *testing.T) {
+	var (
+		reqCh      = make(chan protocol.ControlRequest, 8)
+		cloudMu    sync.Mutex
+		cloudCalls int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/control":
+			var cr protocol.ControlRequest
+			_ = json.NewDecoder(r.Body).Decode(&cr)
+			reqCh <- cr
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/api/cloud":
+			offset := r.URL.Query().Get("offset")
+			cloudMu.Lock()
+			cloudCalls++
+			cloudMu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			if offset == "" || offset == "0" {
+				_ = json.NewEncoder(w).Encode(protocol.CloudResponse{
+					Total:   3,
+					HasMore: true,
+					Tracks: []protocol.Track{
+						{ID: 301, Name: "晴天", Artist: "周杰伦", Album: "叶惠美", FileName: "JayChou - SunnyDay.flac", IsCloud: true},
+						{ID: 302, Name: "蓝色唱片机", Artist: "Tizzy Bac", Album: "如果看见地狱", FileName: "TizzyBac.mp3", IsCloud: true},
+					},
+				})
+			} else {
+				_ = json.NewEncoder(w).Encode(protocol.CloudResponse{
+					Total:   3,
+					HasMore: false,
+					Tracks: []protocol.Track{
+						{ID: 303, Name: "富士山下", Artist: "陈奕迅", Album: "What's Going On", FileName: "Eason_Fuji.flac", IsCloud: true},
+					},
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	a := newHeadlessTestApp()
+	a.client = protocol.NewClient(strings.TrimPrefix(srv.URL, "http://"), "test")
+	a.snap.User = &protocol.UserProfile{UserID: 99, Nickname: "CloudTester"}
+	a.navHistory = []navEntry{{kind: routeCloud}}
+	a.navIdx = 0
+
+	// Auto-pagination loads page 1 + page 2 (all 3 tracks).
+	a.loadCloud(true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		a.mu.Lock()
+		done := a.cloudLoaded && !a.cloudLoading && len(a.cloudTracks) == 3 && !a.cloudHasMore
+		a.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cloudMu.Lock()
+	calls := cloudCalls
+	cloudMu.Unlock()
+	if calls != 2 || len(a.cloudTracks) != 3 || a.cloudHasMore {
+		t.Fatalf("expected auto-pagination to load 2 pages (3 tracks), got calls=%d len=%d hasMore=%v", calls, len(a.cloudTracks), a.cloudHasMore)
+	}
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrame(a, &r, now)
+	if len(a.cloudRowState) != 3 {
+		t.Fatalf("expected 3 rendered cloud rows initially, got %d", len(a.cloudRowState))
+	}
+
+	// Ctrl+F focuses cloudSearchEditor on routeCloud.
+	r.Queue(key.Event{Name: "F", Modifiers: key.ModCtrl, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+
+	// Search by pinyin initials ("qt"), full pinyin ("qingtian"), and FileName ("Eason_Fuji").
+	a.cloudSearchEditor.SetText("qt")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.cloudRowState) != 1 || a.cloudSearchQuery != "qt" {
+		t.Fatalf("expected 1 row for cloud pinyin initials 'qt', got %d (query=%q)", len(a.cloudRowState), a.cloudSearchQuery)
+	}
+
+	a.cloudSearchEditor.SetText("Eason_Fuji")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if len(a.cloudRowState) != 1 {
+		t.Fatalf("expected 1 row matching uploaded FileName 'Eason_Fuji', got %d", len(a.cloudRowState))
+	}
+
+	// Clicking filtered row plays the filtered subset ([303]) at Index=0 (matching playlist search behavior).
+	a.cloudRowState[0].playBtn.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case cr := <-reqCh:
+		if cr.Action != "play_queue" || len(cr.Queue) != 1 || cr.Index != 0 || cr.Queue[0].ID != 303 {
+			t.Fatalf("expected filtered cloud click to play [303] at idx=0, got len=%d idx=%d queue=%+v", len(cr.Queue), cr.Index, cr.Queue)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for filtered cloud playBtn play_queue")
+	}
+
+	// Header "播放全部" while filtered plays the filtered subset ([303]).
+	a.btnCloudPlayAll.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	select {
+	case cr := <-reqCh:
+		if cr.Action != "play_queue" || len(cr.Queue) != 1 || cr.Queue[0].ID != 303 || cr.Index != -1 {
+			t.Fatalf("expected PlayAll while filtered to play [303] Index=-1, got len=%d idx=%d queue=%+v", len(cr.Queue), cr.Index, cr.Queue)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("timed out waiting for cloud PlayAll request")
+	}
+
+	// Clear button clears cloudSearchEditor & restores all 3 rows.
+	a.btnCloudSearchClear.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.cloudSearchQuery != "" || a.cloudSearchEditor.Text() != "" || len(a.cloudRowState) != 3 {
+		t.Fatalf("expected Clear button to restore all 3 cloud rows, got query=%q rows=%d", a.cloudSearchQuery, len(a.cloudRowState))
+	}
+
+	// Focus + Esc clears cloudSearchEditor.
+	r.Queue(key.Event{Name: "F", Modifiers: key.ModCtrl, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	a.cloudSearchEditor.SetText("tizzy")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	r.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.cloudSearchQuery != "" || a.cloudSearchEditor.Text() != "" {
+		t.Fatalf("expected Esc to clear cloudSearchQuery, got %q", a.cloudSearchQuery)
+	}
+
+	// Locate current clears active filter.
+	a.snap.Current = &a.cloudTracks[1]
+	a.cloudSearchEditor.SetText("Eason")
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	a.btnCloudLocate.Click()
+	now = now.Add(16 * time.Millisecond)
+	renderTestFrame(a, &r, now)
+	if a.cloudSearchQuery != "" || a.cloudSearchEditor.Text() != "" {
+		t.Fatalf("expected Locate button to clear cloudSearchQuery, got %q", a.cloudSearchQuery)
+	}
+}

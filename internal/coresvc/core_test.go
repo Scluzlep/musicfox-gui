@@ -1301,6 +1301,18 @@ func TestOpenRouteTransitionsAndLaunchArgs(t *testing.T) {
 
 func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
 	svc := newTestCoreService(t)
+	initPush := make(chan struct{}, 4)
+	svc.onOverlayPush = func(OverlayState) {
+		select {
+		case initPush <- struct{}{}:
+		default:
+		}
+	}
+	select {
+	case <-initPush:
+	case <-time.After(30 * time.Millisecond):
+	}
+	svc.onOverlayPush = nil
 	svc.mu.Lock()
 	svc.qm.Set([]protocol.Track{
 		{ID: 11, Name: "Track 11", Artist: "Art 11"},
@@ -1435,5 +1447,90 @@ func TestCoreServiceMultiMethodLoginIPCAndSnapshot(t *testing.T) {
 	snap2, err := client.State(ctx)
 	if err != nil || snap2.User == nil || snap2.User.Nickname != "MailVIP" {
 		t.Fatalf("expected snapshot user MailVIP, got (%+v, %v)", snap2.User, err)
+	}
+}
+
+func TestCoreServicePlaybackUsesCloudFallback(t *testing.T) {
+	svc := newTestCoreService(t)
+	config.SetRuntimeDirs(os.Getenv("MUSICFOX_DATA_DIR"), os.Getenv("MUSICFOX_EXE_DIR"))
+	jar, err := config.NewPersistentCookieJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.ncm = netease.NewClient(jar)
+	var cloudCalls int
+	svc.ncm.SetHTTPClient(&http.Client{
+		Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/weapi/login":
+				h := make(http.Header)
+				h.Add("Set-Cookie", "MUSIC_U=ipc_cloud_play; Path=/")
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     h,
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"profile":{"userId":1122,"nickname":"CloudUser"}}`)),
+					Request:    r,
+				}, nil
+			case "/weapi/v1/cloud/get":
+				cloudCalls++
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(`{
+						"code": 200,
+						"count": 1,
+						"hasMore": false,
+						"data": [{
+							"songId": 55001,
+							"songName": "NoCopyrightHit",
+							"artist": "SingerX",
+							"album": "AlbumX",
+							"fileName": "SingerX - NoCopyrightHit.mp3",
+							"simpleSong": {"id": 55001, "name": "NoCopyrightHit", "ar": [{"id": 1, "name": "SingerX"}]}
+						}]
+					}`)),
+					Request: r,
+				}, nil
+			case "/eapi/cloud/dowonload":
+				// Succeed only after /weapi/v1/cloud/get has been queried (so track ID 88888 fails and cloud track 55001 rescues it).
+				if cloudCalls == 0 {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":{}}`)),
+						Request:    r,
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":{"url":"https://127.0.0.1:1/cloud-55001.mp3","type":"mp3"}}`)),
+					Request:    r,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+					Request:    r,
+				}, nil
+			}
+		}),
+	})
+
+	ctx := context.Background()
+	if _, err := svc.ncm.LoginPassword(ctx, "user@example.com", "pw", "86"); err != nil {
+		t.Fatalf("LoginPassword failed: %v", err)
+	}
+	res, err := svc.ncm.ResolveTrackStream(ctx, protocol.Track{
+		ID:     88888,
+		Name:   "NoCopyrightHit",
+		Artist: "SingerX",
+	}, "exhigh")
+	if err != nil {
+		t.Fatalf("expected coresvc ncm ResolveTrackStream to rescue track via cloud disk, got err=%v", err)
+	}
+	if res.URL != "https://127.0.0.1:1/cloud-55001.mp3" || cloudCalls == 0 {
+		t.Fatalf("unexpected resolved cloud fallback result: %+v cloudCalls=%d", res, cloudCalls)
 	}
 }

@@ -12,7 +12,7 @@ on:
   workflow_call:
     inputs:
       version_tag:
-        description: 'Release version tag (e.g. v3.0.1)'
+        description: 'Release version tag (e.g. v3.0.2)'
         required: false
         type: string
 

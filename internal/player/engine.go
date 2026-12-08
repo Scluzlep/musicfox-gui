@@ -830,6 +830,8 @@ func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekClose
 		return vorbis.Decode(r)
 	case "wav":
 		return wav.Decode(r)
+	case "m4a", "aac":
+		return decodeM4A(r)
 	default:
 		return mp3.Decode(r)
 	}
@@ -1366,6 +1368,9 @@ func (e *Engine) cleanupDetached(d detachedState) {
 }
 
 func detectFormat(hdr []byte, extHint, rawURL string) string {
+	if len(hdr) >= 8 && bytes.Equal(hdr[4:8], []byte("ftyp")) {
+		return "m4a"
+	}
 	if len(hdr) >= 4 {
 		if bytes.HasPrefix(hdr, []byte("fLaC")) {
 			return "flac"
@@ -1380,14 +1385,24 @@ func detectFormat(hdr []byte, extHint, rawURL string) string {
 			return "mp3"
 		}
 	}
-	hint := strings.ToLower(extHint)
-	if hint == "flac" || hint == "ogg" || hint == "wav" || hint == "mp3" {
+	if len(hdr) >= 2 && hdr[0] == 0xFF && (hdr[1]&0xF6) == 0xF0 {
+		return "aac"
+	}
+	hint := strings.ToLower(strings.TrimSpace(extHint))
+	switch hint {
+	case "flac", "ogg", "wav", "mp3", "m4a", "aac":
 		return hint
+	case "mp4":
+		return "m4a"
 	}
 	lowerURL := strings.ToLower(rawURL)
 	switch {
 	case strings.Contains(lowerURL, ".flac"):
 		return "flac"
+	case strings.Contains(lowerURL, ".m4a"), strings.Contains(lowerURL, ".mp4"):
+		return "m4a"
+	case strings.Contains(lowerURL, ".aac"):
+		return "aac"
 	case strings.Contains(lowerURL, ".ogg"):
 		return "ogg"
 	case strings.Contains(lowerURL, ".wav"):

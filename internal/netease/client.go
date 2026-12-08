@@ -2,6 +2,7 @@ package netease
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"crypto/md5"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -95,6 +97,10 @@ type Client struct {
 	likedID      map[int64]bool
 	authEpoch    uint64
 	pendingLikes map[int64]pendingLike
+
+	cloudMu     sync.RWMutex
+	cloudSyncMu sync.Mutex
+	cloudCache  *cloudDiskIndex
 }
 
 func NewClient(jar *config.PersistentCookieJar) *Client {
@@ -143,6 +149,10 @@ func (c *Client) callWeapi(apiURL string, data map[string]any, cookies ...*http.
 
 func (c *Client) callWeapiCtx(ctx context.Context, apiURL string, data map[string]any, cookies ...*http.Cookie) (int, []byte, error) {
 	return callWeapiJSONWithClientCtx(ctx, c.httpClientOrDefault(), c.cookieJar(), apiURL, data, cookies)
+}
+
+func (c *Client) callEapiCtx(ctx context.Context, eapiPath, apiURL string, data map[string]any, cookies ...*http.Cookie) (int, []byte, error) {
+	return callEapiJSONWithClientCtx(ctx, c.httpClientOrDefault(), c.cookieJar(), eapiPath, apiURL, data, cookies)
 }
 
 func callWeapiJSON(apiURL string, data map[string]any) (int, []byte, error) {
@@ -272,6 +282,138 @@ func callWeapiJSONWithClientCtx(ctx context.Context, httpClient *http.Client, ja
 	return code, trimmed, nil
 }
 
+func decodeMaybeZlib(body []byte) []byte {
+	if len(body) >= 2 && body[0] == 0x78 {
+		if r, err := zlib.NewReader(bytes.NewReader(body)); err == nil {
+			var out bytes.Buffer
+			if _, err := io.Copy(&out, io.LimitReader(r, 32*1024*1024)); err == nil && out.Len() > 0 {
+				_ = r.Close()
+				return out.Bytes()
+			}
+			_ = r.Close()
+		}
+	}
+	return body
+}
+
+func cookieValueFromJar(jar http.CookieJar, targetURL *url.URL, name string) string {
+	if jar == nil || targetURL == nil {
+		return ""
+	}
+	for _, ck := range jar.Cookies(targetURL) {
+		if ck != nil && ck.Name == name && ck.Value != "" {
+			return ck.Value
+		}
+	}
+	return ""
+}
+
+func callEapiJSONWithClientCtx(ctx context.Context, httpClient *http.Client, jar http.CookieJar, eapiPath, apiURL string, data map[string]any, cookies []*http.Cookie) (int, []byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if httpClient == nil {
+		httpClient = neteaseHTTPClient
+	}
+	musicURL, _ := url.Parse("https://music.163.com")
+	csrfToken := util.GetCsrfToken(jar)
+	deviceID := cookieValueFromJar(jar, musicURL, "deviceId")
+	if deviceID == "" {
+		deviceID = util.CheckSDeviceId(jar)
+	}
+	if deviceID == "" {
+		deviceID = "0000000000000000000000000000000000000000000000000000"
+	}
+	now := time.Now()
+	header := map[string]string{
+		"osver":       "",
+		"deviceId":    deviceID,
+		"appver":      "8.10.90",
+		"versioncode": "140",
+		"mobilename":  "",
+		"buildver":    strconv.FormatInt(now.Unix(), 10),
+		"resolution":  "1920x1080",
+		"__csrf":      csrfToken,
+		"os":          "pc",
+		"channel":     "",
+		"requestId":   fmt.Sprintf("%d%03d", now.UnixMilli(), rand.IntN(1000)),
+	}
+	if musicU := cookieValueFromJar(jar, musicURL, "MUSIC_U"); musicU != "" {
+		header["MUSIC_U"] = musicU
+	}
+	if musicA := cookieValueFromJar(jar, musicURL, "MUSIC_A"); musicA != "" {
+		header["MUSIC_A"] = musicA
+	}
+
+	eapiData := make(map[string]any, len(data)+1)
+	for k, v := range data {
+		eapiData[k] = v
+	}
+	eapiData["header"] = header
+
+	encoded := util.Eapi(eapiPath, eapiData)
+	form := url.Values{}
+	for k, v := range encoded {
+		form.Set(k, v)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, apiURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Referer", "https://music.163.com")
+	req.Header.Set("Origin", "https://music.163.com")
+	req.Header.Set("User-Agent", defaultBrowserUA)
+
+	mergedCookies := make([]*http.Cookie, 0, len(cookies)+2)
+	mergedCookies = append(mergedCookies,
+		&http.Cookie{Name: "os", Value: "pc"},
+		&http.Cookie{Name: "appver", Value: "8.10.90"},
+	)
+	mergedCookies = append(mergedCookies, cookies...)
+	addMergedCookies(req, jar, mergedCookies)
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+
+	if jar != nil {
+		if rc := resp.Cookies(); len(rc) > 0 {
+			targetURL := req.URL
+			if resp.Request != nil && resp.Request.URL != nil {
+				targetURL = resp.Request.URL
+			}
+			jar.SetCookies(targetURL, rc)
+		}
+	}
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	body = decodeMaybeZlib(body)
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return resp.StatusCode, body, fmt.Errorf("netease returned non-JSON response (http %d): %s", resp.StatusCode, previewNonJSON(trimmed))
+	}
+
+	var env struct {
+		Code *int `json:"code"`
+	}
+	if err := json.Unmarshal(trimmed, &env); err != nil {
+		return resp.StatusCode, trimmed, fmt.Errorf("netease invalid JSON (http %d): %w", resp.StatusCode, err)
+	}
+	code := resp.StatusCode
+	if env.Code != nil {
+		code = *env.Code
+	}
+	return code, trimmed, nil
+}
+
 func previewNonJSON(trimmed []byte) string {
 	if len(trimmed) == 0 {
 		return "empty body"
@@ -308,6 +450,7 @@ func (c *Client) Logout() {
 	c.likedID = make(map[int64]bool)
 	c.pendingLikes = make(map[int64]pendingLike)
 	c.likeMu.Unlock()
+	c.invalidateCloudCache()
 }
 
 func (c *Client) StartQRLogin() (protocol.QRStartResponse, error) {
@@ -364,6 +507,10 @@ func (c *Client) CheckQRLogin(unikey string) (protocol.QRCheckResponse, error) {
 		if c.jar != nil {
 			c.jar.SaveNow()
 		}
+		c.likeMu.Lock()
+		c.authEpoch++
+		c.likeMu.Unlock()
+		c.invalidateCloudCache()
 		var accErr error
 		for attempt := 0; attempt < 3; attempt++ {
 			prof, err := c.AccountInfo()
@@ -579,6 +726,7 @@ func (c *Client) completeDirectLogin(ctx context.Context, op string, code int, b
 	c.likeMu.Lock()
 	c.authEpoch++
 	c.likeMu.Unlock()
+	c.invalidateCloudCache()
 
 	if prof := parseProfileFromLoginBody(body); prof != nil && prof.UserID != 0 {
 		return prof, nil
@@ -1024,16 +1172,24 @@ func (c *Client) PlaylistDetail(pid int64) (protocol.PlaylistDetailResponse, err
 }
 
 func (c *Client) CloudTracks(limit, offset int) (protocol.CloudResponse, error) {
+	return c.CloudTracksCtx(context.Background(), limit, offset)
+}
+
+func (c *Client) CloudTracksCtx(ctx context.Context, limit, offset int) (protocol.CloudResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if limit <= 0 {
-		limit = 100
+		limit = 200
 	}
 	if offset < 0 {
 		offset = 0
 	}
-	code, body, err := c.callWeapi("https://music.163.com/weapi/v1/cloud/get", map[string]any{
+	epoch := c.currentAuthEpoch()
+	code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/v1/cloud/get", map[string]any{
 		"limit":  limit,
 		"offset": offset,
-	}, &http.Cookie{Name: "os", Value: "pc"})
+	}, &http.Cookie{Name: "os", Value: "pc"}, &http.Cookie{Name: "appver", Value: "8.10.90"})
 	if err != nil {
 		return protocol.CloudResponse{}, err
 	}
@@ -1048,6 +1204,7 @@ func (c *Client) CloudTracks(limit, offset int) (protocol.CloudResponse, error) 
 			SongName   string    `json:"songName"`
 			Artist     string    `json:"artist"`
 			Album      string    `json:"album"`
+			FileName   string    `json:"fileName"`
 			SimpleSong *rawTrack `json:"simpleSong"`
 		} `json:"data"`
 	}
@@ -1060,17 +1217,37 @@ func (c *Client) CloudTracks(limit, offset int) (protocol.CloudResponse, error) 
 		if item.SimpleSong != nil {
 			t = item.SimpleSong.toDTO(c.IsLiked)
 		}
+		if item.SongID != 0 {
+			t.CloudSongID = item.SongID
+		}
 		if t.ID == 0 {
 			t.ID = item.SongID
 		}
-		if t.Name == "" {
-			t.Name = item.SongName
+		fileName := strings.TrimSpace(item.FileName)
+		t.FileName = fileName
+		if t.Name == "" || t.Name == "未知" {
+			if sn := strings.TrimSpace(item.SongName); sn != "" {
+				t.Name = sn
+			}
 		}
-		if t.Artist == "" {
-			t.Artist = item.Artist
+		if t.Artist == "" || t.Artist == "未知" {
+			if ar := strings.TrimSpace(item.Artist); ar != "" && ar != "未知" {
+				t.Artist = ar
+			}
 		}
-		if t.Album == "" {
-			t.Album = item.Album
+		if t.Album == "" || t.Album == "未知" {
+			if al := strings.TrimSpace(item.Album); al != "" && al != "未知" {
+				t.Album = al
+			}
+		}
+		if fileName != "" && (t.Name == "" || t.Name == "未知" || t.Artist == "" || t.Artist == "未知") {
+			fnArtist, fnTitle := parseArtistTitleFromFileName(fileName)
+			if (t.Name == "" || t.Name == "未知") && fnTitle != "" {
+				t.Name = fnTitle
+			}
+			if (t.Artist == "" || t.Artist == "未知") && fnArtist != "" {
+				t.Artist = fnArtist
+			}
 		}
 		t.IsCloud = true
 		t.Liked = c.IsLiked(t.ID)
@@ -1078,6 +1255,7 @@ func (c *Client) CloudTracks(limit, offset int) (protocol.CloudResponse, error) 
 			tracks = append(tracks, t)
 		}
 	}
+	c.ingestCloudTracks(epoch, tracks)
 	return protocol.CloudResponse{
 		Total:   payload.Count,
 		HasMore: payload.HasMore,
@@ -1738,8 +1916,10 @@ func buildQualityCascade(preferred string) []string {
 func isPlayableAudioType(typ, rawURL string) (string, bool) {
 	t := strings.ToLower(strings.TrimSpace(typ))
 	switch t {
-	case "mp3", "flac", "ogg", "wav":
+	case "mp3", "flac", "ogg", "wav", "m4a", "aac":
 		return t, true
+	case "mp4":
+		return "m4a", true
 	case "":
 		u := strings.ToLower(rawURL)
 		if idx := strings.IndexByte(u, '?'); idx >= 0 {
@@ -1754,6 +1934,10 @@ func isPlayableAudioType(typ, rawURL string) (string, bool) {
 			return "ogg", true
 		case strings.HasSuffix(u, ".wav"):
 			return "wav", true
+		case strings.HasSuffix(u, ".m4a"), strings.HasSuffix(u, ".mp4"):
+			return "m4a", true
+		case strings.HasSuffix(u, ".aac"):
+			return "aac", true
 		default:
 			return "", false
 		}
@@ -1762,119 +1946,249 @@ func isPlayableAudioType(typ, rawURL string) (string, bool) {
 	}
 }
 
+type rawResolvedStreamItem struct {
+	URL           string          `json:"url"`
+	Type          string          `json:"type"`
+	Level         string          `json:"level"`
+	FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
+	Gain          float64         `json:"gain"`
+	Peak          *float64        `json:"peak"`
+	ClosedGain    float64         `json:"closedGain"`
+	ClosedPeak    float64         `json:"closedPeak"`
+}
+
 func decodeResolvedStream(body []byte, fallbackQuality string) (protocol.ResolvedStream, bool) {
+	stream, _, ok := decodeResolvedStreamWithReason(body, fallbackQuality)
+	return stream, ok
+}
+
+func decodeResolvedStreamWithReason(body []byte, fallbackQuality string) (protocol.ResolvedStream, string, bool) {
 	var payload struct {
-		Data []struct {
-			URL           string          `json:"url"`
-			Type          string          `json:"type"`
-			Level         string          `json:"level"`
-			FreeTrialInfo json.RawMessage `json:"freeTrialInfo"`
-			Gain          float64         `json:"gain"`
-			Peak          *float64        `json:"peak"`
-			ClosedGain    float64         `json:"closedGain"`
-			ClosedPeak    float64         `json:"closedPeak"`
-		} `json:"data"`
+		Data json.RawMessage `json:"data"`
+		rawResolvedStreamItem
 	}
-	if err := json.Unmarshal(body, &payload); err != nil || len(payload.Data) == 0 || payload.Data[0].URL == "" {
-		return protocol.ResolvedStream{}, false
-	}
-	item := payload.Data[0]
-	ext, ok := isPlayableAudioType(item.Type, item.URL)
-	if !ok {
-		return protocol.ResolvedStream{}, false
-	}
-	actualQuality := strings.TrimSpace(item.Level)
-	if actualQuality == "" {
-		actualQuality = fallbackQuality
-	}
-	ft := bytes.TrimSpace(item.FreeTrialInfo)
-	isTrial := len(ft) > 0 && string(ft) != "null"
-
-	var (
-		gainDB      float64
-		peak        float64
-		hasLoudness bool
-	)
-	itemPeak := 0.0
-	if item.Peak != nil && *item.Peak > 0 {
-		itemPeak = *item.Peak
-	}
-	if math.Abs(item.Gain) > 1e-4 {
-		hasLoudness = true
-		gainDB = item.Gain
-		if itemPeak > 0 {
-			peak = itemPeak
-		} else if item.ClosedPeak > 0 {
-			peak = item.ClosedPeak
-		} else {
-			peak = 1.0
-		}
-	} else if math.Abs(item.ClosedGain) > 1e-4 {
-		hasLoudness = true
-		gainDB = item.ClosedGain
-		if item.ClosedPeak > 0 {
-			peak = item.ClosedPeak
-		} else if itemPeak > 0 {
-			peak = itemPeak
-		} else {
-			peak = 1.0
-		}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return protocol.ResolvedStream{}, "", false
 	}
 
-	return protocol.ResolvedStream{
-		URL:           item.URL,
-		Ext:           ext,
-		ActualQuality: actualQuality,
-		IsTrial:       isTrial,
-		GainDB:        gainDB,
-		Peak:          peak,
-		HasLoudness:   hasLoudness,
-	}, true
+	var candidates []rawResolvedStreamItem
+	rawData := bytes.TrimSpace(payload.Data)
+	switch {
+	case len(rawData) > 0 && rawData[0] == '[':
+		var arr []rawResolvedStreamItem
+		if err := json.Unmarshal(rawData, &arr); err == nil {
+			candidates = append(candidates, arr...)
+		}
+	case len(rawData) > 0 && rawData[0] == '{':
+		var single rawResolvedStreamItem
+		if err := json.Unmarshal(rawData, &single); err == nil {
+			candidates = append(candidates, single)
+		}
+	}
+	if len(candidates) == 0 && payload.URL != "" {
+		candidates = append(candidates, payload.rawResolvedStreamItem)
+	}
+
+	var rejectedType string
+	for _, item := range candidates {
+		if strings.TrimSpace(item.URL) == "" {
+			continue
+		}
+		ext, ok := isPlayableAudioType(item.Type, item.URL)
+		if !ok {
+			if rejectedType == "" {
+				rejectedType = strings.ToLower(strings.TrimSpace(item.Type))
+				if rejectedType == "" {
+					rejectedType = "unknown"
+				}
+			}
+			continue
+		}
+		actualQuality := strings.TrimSpace(item.Level)
+		if actualQuality == "" {
+			actualQuality = fallbackQuality
+		}
+		ft := bytes.TrimSpace(item.FreeTrialInfo)
+		isTrial := len(ft) > 0 && string(ft) != "null"
+
+		var (
+			gainDB      float64
+			peak        float64
+			hasLoudness bool
+		)
+		itemPeak := 0.0
+		if item.Peak != nil && *item.Peak > 0 {
+			itemPeak = *item.Peak
+		}
+		if math.Abs(item.Gain) > 1e-4 {
+			hasLoudness = true
+			gainDB = item.Gain
+			if itemPeak > 0 {
+				peak = itemPeak
+			} else if item.ClosedPeak > 0 {
+				peak = item.ClosedPeak
+			} else {
+				peak = 1.0
+			}
+		} else if math.Abs(item.ClosedGain) > 1e-4 {
+			hasLoudness = true
+			gainDB = item.ClosedGain
+			if item.ClosedPeak > 0 {
+				peak = item.ClosedPeak
+			} else if itemPeak > 0 {
+				peak = itemPeak
+			} else {
+				peak = 1.0
+			}
+		}
+
+		return protocol.ResolvedStream{
+			URL:           item.URL,
+			Ext:           ext,
+			ActualQuality: actualQuality,
+			IsTrial:       isTrial,
+			GainDB:        gainDB,
+			Peak:          peak,
+			HasLoudness:   hasLoudness,
+		}, "", true
+	}
+	return protocol.ResolvedStream{}, rejectedType, false
+}
+
+func isLosslessQualityTier(lvl string) bool {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
+	case "jymaster", "sky", "jyeffect", "hires", "lossless":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Client) ResolveSongStream(ctx context.Context, songID int64, preferred string) (protocol.ResolvedStream, error) {
+	return c.resolveSongStream(ctx, songID, preferred, false)
+}
+
+func (c *Client) resolveSongStream(ctx context.Context, songID int64, preferred string, isCloudHint bool) (protocol.ResolvedStream, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	levels := buildQualityCascade(preferred)
 	idsJSON := fmt.Sprintf("[%d]", songID)
+	pcCookies := []*http.Cookie{
+		{Name: "os", Value: "pc"},
+		{Name: "appver", Value: "8.10.90"},
+	}
 
+	var (
+		bestTrial       protocol.ResolvedStream
+		hasTrial        bool
+		unsupportedType string
+	)
+	recordCandidate := func(stream protocol.ResolvedStream, rejected string, ok bool) bool {
+		if ok {
+			if !stream.IsTrial {
+				return true
+			}
+			if !hasTrial {
+				bestTrial = stream
+				hasTrial = true
+			}
+			return false
+		}
+		if rejected != "" && unsupportedType == "" {
+			unsupportedType = rejected
+		}
+		return false
+	}
+
+	// 1. Primary weapi player/url/v1 with os=pc & appver cookies.
+	triedStandard := false
 	for _, lvl := range levels {
 		if err := ctx.Err(); err != nil {
 			return protocol.ResolvedStream{}, err
 		}
-		data := map[string]any{
-			"ids":        idsJSON,
-			"level":      lvl,
-			"encodeType": "flac",
+		if lvl == "standard" {
+			triedStandard = true
 		}
-		if lvl == "sky" {
-			data["immerseType"] = "c51"
+		encodeTypes := []string{"mp3"}
+		if isLosslessQualityTier(lvl) {
+			encodeTypes = []string{"flac", "mp3"}
 		}
-		code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url/v1", data)
-		if err != nil {
-			if ctx.Err() != nil {
-				return protocol.ResolvedStream{}, ctx.Err()
+		var tierTrialOrDone bool
+		for i, enc := range encodeTypes {
+			if err := ctx.Err(); err != nil {
+				return protocol.ResolvedStream{}, err
 			}
-			continue
+			data := map[string]any{
+				"ids":        idsJSON,
+				"level":      lvl,
+				"encodeType": enc,
+			}
+			if lvl == "sky" {
+				data["immerseType"] = "c51"
+			}
+			code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url/v1", data, pcCookies...)
+			if err != nil {
+				if ctx.Err() != nil {
+					return protocol.ResolvedStream{}, ctx.Err()
+				}
+				break
+			}
+			if code != 200 {
+				break
+			}
+			stream, rejected, ok := decodeResolvedStreamWithReason(body, lvl)
+			if recordCandidate(stream, rejected, ok) {
+				return stream, nil
+			}
+			if ok && stream.IsTrial {
+				tierTrialOrDone = true
+				break
+			}
+			// Only retry encodeType=mp3 within the same lossless tier if an unsupported format (e.g. m4a) was returned.
+			if rejected == "" && i == 0 {
+				break
+			}
 		}
-		if code != 200 {
-			continue
-		}
-		if stream, ok := decodeResolvedStream(body, lvl); ok {
-			return stream, nil
+		// If we hit a 30s trial stream on a higher tier, skip redundant intermediate tiers and jump to "standard" (then legacy/EAPI)
+		// to check if a non-trial stream exists without multiplying requests.
+		if tierTrialOrDone && hasTrial {
+			if !triedStandard && lvl != "standard" {
+				if err := ctx.Err(); err != nil {
+					return protocol.ResolvedStream{}, err
+				}
+				code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url/v1", map[string]any{
+					"ids":        idsJSON,
+					"level":      "standard",
+					"encodeType": "mp3",
+				}, pcCookies...)
+				if err != nil && ctx.Err() != nil {
+					return protocol.ResolvedStream{}, ctx.Err()
+				}
+				if err == nil && code == 200 {
+					stream, rejected, ok := decodeResolvedStreamWithReason(body, "standard")
+					if recordCandidate(stream, rejected, ok) {
+						return stream, nil
+					}
+				}
+			}
+			break
 		}
 	}
 
-	// Legacy endpoint fallback (often helpful for special cloud tracks).
-	for _, br := range []int{999000, 320000} {
+	// 2. Legacy weapi player/url fallback (includes 128000 for lower-bitrate cloud uploads).
+	brs := []int{320000, 128000}
+	if isCloudHint || isLosslessQualityTier(preferred) {
+		brs = []int{999000, 320000, 128000}
+	}
+	for _, br := range brs {
 		if err := ctx.Err(); err != nil {
 			return protocol.ResolvedStream{}, err
 		}
 		code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/song/enhance/player/url", map[string]any{
 			"ids": idsJSON,
 			"br":  br,
-		}, &http.Cookie{Name: "os", Value: "pc"})
+		}, pcCookies...)
 		if err != nil {
 			if ctx.Err() != nil {
 				return protocol.ResolvedStream{}, ctx.Err()
@@ -1887,13 +2201,86 @@ func (c *Client) ResolveSongStream(ctx context.Context, songID int64, preferred 
 		fallbackQuality := "exhigh"
 		if br >= 999000 {
 			fallbackQuality = "lossless"
+		} else if br <= 128000 {
+			fallbackQuality = "standard"
 		}
-		if stream, ok := decodeResolvedStream(body, fallbackQuality); ok {
+		stream, rejected, ok := decodeResolvedStreamWithReason(body, fallbackQuality)
+		if recordCandidate(stream, rejected, ok) {
 			return stream, nil
 		}
 	}
+
+	// 3. EAPI player/download/cloud fallbacks.
+	eapiLevel := strings.ToLower(strings.TrimSpace(preferred))
+	if eapiLevel == "" {
+		eapiLevel = "exhigh"
+	}
+	eapiEnc := "mp3"
+	if isLosslessQualityTier(eapiLevel) {
+		eapiEnc = "flac"
+	}
 	if err := ctx.Err(); err != nil {
 		return protocol.ResolvedStream{}, err
+	}
+	if code, body, err := c.callEapiCtx(ctx, "/api/song/enhance/player/url/v1", "https://music.163.com/eapi/song/enhance/player/url/v1", map[string]any{
+		"ids":        idsJSON,
+		"level":      eapiLevel,
+		"encodeType": eapiEnc,
+	}); err != nil {
+		if ctx.Err() != nil {
+			return protocol.ResolvedStream{}, ctx.Err()
+		}
+	} else if code == 200 {
+		stream, rejected, ok := decodeResolvedStreamWithReason(body, eapiLevel)
+		if recordCandidate(stream, rejected, ok) {
+			return stream, nil
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return protocol.ResolvedStream{}, err
+	}
+	if code, body, err := c.callEapiCtx(ctx, "/api/song/enhance/download/url/v1", "https://music.163.com/eapi/song/enhance/download/url/v1", map[string]any{
+		"id":          strconv.FormatInt(songID, 10),
+		"level":       eapiLevel,
+		"immerseType": "c51",
+	}); err != nil {
+		if ctx.Err() != nil {
+			return protocol.ResolvedStream{}, ctx.Err()
+		}
+	} else if code == 200 {
+		stream, rejected, ok := decodeResolvedStreamWithReason(body, eapiLevel)
+		if recordCandidate(stream, rejected, ok) {
+			return stream, nil
+		}
+	}
+
+	if isCloudHint || c.HasLoginCookie() {
+		if err := ctx.Err(); err != nil {
+			return protocol.ResolvedStream{}, err
+		}
+		if code, body, err := c.callEapiCtx(ctx, "/api/cloud/dowonload", "https://music.163.com/eapi/cloud/dowonload", map[string]any{
+			"songId": strconv.FormatInt(songID, 10),
+		}); err != nil {
+			if ctx.Err() != nil {
+				return protocol.ResolvedStream{}, ctx.Err()
+			}
+		} else if code == 200 {
+			stream, rejected, ok := decodeResolvedStreamWithReason(body, eapiLevel)
+			if recordCandidate(stream, rejected, ok) {
+				return stream, nil
+			}
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return protocol.ResolvedStream{}, err
+	}
+	if hasTrial {
+		return bestTrial, nil
+	}
+	if unsupportedType != "" {
+		return protocol.ResolvedStream{}, fmt.Errorf("song %d only returned unsupported audio format (%s)", songID, unsupportedType)
 	}
 	return protocol.ResolvedStream{}, fmt.Errorf("no playable URL returned for song %d", songID)
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/config"
 )
 
-var cachedAudioExts = []string{".flac", ".mp3", ".ogg", ".wav"}
+var cachedAudioExts = []string{".flac", ".mp3", ".ogg", ".wav", ".m4a", ".aac"}
 
 const (
 	resolvedTierTTL        = 30 * time.Minute

@@ -1167,17 +1167,172 @@ func filterPlaylists(all []protocol.Playlist, nickname string, mode int) ([]prot
 	return out, createdSet
 }
 
+func (a *App) layoutCloudSearchBox(gtx layout.Context, v frameView, hint string, maxW int) layout.Dimensions {
+	if maxW > 0 {
+		gtx.Constraints.Min.X = maxW
+		gtx.Constraints.Max.X = maxW
+	} else {
+		gtx.Constraints.Min.X = gtx.Constraints.Max.X
+	}
+	return drawBox(gtx, gtx.Dp(unit.Dp(16)), v.pal.InputBg, color.NRGBA{}, 0, true, func(gtx layout.Context) layout.Dimensions {
+		h := gtx.Dp(unit.Dp(34))
+		return layoutFixedHeightRow(gtx, h, layout.W, func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				row := []layout.FlexChild{
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return drawIcon(gtx, a.icons.Search, unit.Dp(15), v.pal.Muted)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						ed := material.Editor(a.th, &a.cloudSearchEditor, hint)
+						ed.Color = v.pal.Text
+						ed.HintColor = v.pal.Muted
+						ed.TextSize = unit.Sp(12)
+						return ed.Layout(gtx)
+					}),
+				}
+				if a.cloudSearchEditor.Text() != "" {
+					row = append(row, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if a.btnCloudSearchClear.Clicked(gtx) {
+							a.cloudSearchEditor.SetText("")
+							a.cloudSearchQuery = ""
+							a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
+						}
+						return a.btnCloudSearchClear.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return drawIcon(gtx, a.icons.Clear, unit.Dp(15), v.pal.Muted)
+							})
+						})
+					}))
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
+			})
+		})
+	})
+}
+
 func (a *App) layoutCloudView(gtx layout.Context, v frameView) layout.Dimensions {
 	if v.snap.User == nil || v.snap.User.UserID == 0 {
 		return a.centerLoginPrompt(gtx, v.pal, "登录后查看音乐云盘")
 	}
+	a.mu.Lock()
+	clearPending := a.pendingCloudSearchClear
+	a.pendingCloudSearchClear = false
+	a.mu.Unlock()
+	if clearPending {
+		a.cloudSearchEditor.SetText("")
+		a.cloudSearchQuery = ""
+		a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
+	}
+
 	if !v.cloudLoading {
 		a.applyPendingSourceLocate(gtx, &v, &a.cloudTrackList, v.cloudTracks)
 	}
+
+	for {
+		ev, ok := a.cloudSearchEditor.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isChg := ev.(widget.ChangeEvent); isChg {
+			txt := a.cloudSearchEditor.Text()
+			if txt != a.cloudSearchQuery {
+				a.cloudSearchQuery = txt
+				a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
+			}
+		}
+	}
+	if curTxt := a.cloudSearchEditor.Text(); curTxt != a.cloudSearchQuery {
+		a.cloudSearchQuery = curTxt
+		a.cloudTrackList.List.Position = layout.Position{First: 0, Offset: 0}
+	}
+
+	filtered, origIndices := filterPlaylistTracks(v.cloudTracks, v.cloudTrackIdx, a.cloudSearchQuery)
+	queryBeforeToolbar := a.cloudSearchQuery
+	hasQuery := strings.TrimSpace(a.cloudSearchQuery) != ""
+
+	totalCount := v.cloudTotal
+	if len(v.cloudTracks) > totalCount {
+		totalCount = len(v.cloudTracks)
+	}
+	var sub string
+	switch {
+	case v.cloudLoading && len(v.cloudTracks) > 0:
+		sub = fmt.Sprintf("同步中 %d / %d 首...", len(v.cloudTracks), totalCount)
+	case v.cloudHasMore:
+		sub = fmt.Sprintf("已加载 %d / %d 首", len(v.cloudTracks), totalCount)
+	default:
+		sub = fmt.Sprintf("共 %d 首", len(v.cloudTracks))
+	}
+
+	playTargets := v.cloudTracks
+	if hasQuery && len(filtered) > 0 {
+		playTargets = filtered
+	}
+
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return centerConstrainedX(gtx, unit.Dp(1520), func(gtx layout.Context) layout.Dimensions {
-				sub := fmt.Sprintf("已加载 %d / %d 首", len(v.cloudTracks), v.cloudTotal)
+				if isMobileLayout(gtx) {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Label(a.th, unit.Sp(20), "音乐云盘")
+									lbl.Font.Weight = font.Bold
+									lbl.Color = v.pal.Text
+									return lbl.Layout(gtx)
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									lbl := material.Label(a.th, unit.Sp(12), sub)
+									lbl.Color = v.pal.Muted
+									return lbl.Layout(gtx)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									if len(v.cloudTracks) == 0 {
+										return layout.Dimensions{}
+									}
+									return a.pillIconButton(gtx, v.pal, &a.btnCloudPlayAll, a.icons.Play, "播放全部", true, func() {
+										a.playQueue(playTargets, -1)
+									})
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if v.snap.Current == nil || findTrackByID(v.cloudTracks, v.snap.Current.ID) < 0 {
+												return layout.Dimensions{}
+											}
+											return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return a.layoutLocateButton(gtx, v, &a.btnCloudLocate, &a.cloudTrackList, v.cloudTracks, true)
+											})
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											if !v.cloudHasMore || v.cloudLoading {
+												return layout.Dimensions{}
+											}
+											return layout.Inset{Right: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return a.pillButton(gtx, v.pal, &a.btnCloudMore, "加载更多", false, func() {
+													a.loadCloud(false)
+												})
+											})
+										}),
+										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return a.pillIconButton(gtx, v.pal, &a.btnRefreshCloud, a.icons.Refresh, "刷新", false, func() {
+												a.loadCloud(true)
+											})
+										}),
+									)
+								}),
+							)
+						}),
+					)
+				}
+
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
@@ -1203,7 +1358,7 @@ func (a *App) layoutCloudView(gtx layout.Context, v frameView) layout.Dimensions
 								}
 								return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									return a.pillIconButton(gtx, v.pal, &a.btnCloudPlayAll, a.icons.Play, "播放全部", true, func() {
-										a.playQueue(v.cloudTracks, -1)
+										a.playQueue(playTargets, -1)
 									})
 								})
 							}),
@@ -1212,11 +1367,11 @@ func (a *App) layoutCloudView(gtx layout.Context, v frameView) layout.Dimensions
 									return layout.Dimensions{}
 								}
 								return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-									return a.layoutLocateButton(gtx, v, &a.btnCloudLocate, &a.cloudTrackList, v.cloudTracks, false)
+									return a.layoutLocateButton(gtx, v, &a.btnCloudLocate, &a.cloudTrackList, v.cloudTracks, true)
 								})
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								if !v.cloudHasMore {
+								if !v.cloudHasMore || v.cloudLoading {
 									return layout.Dimensions{}
 								}
 								return layout.Inset{Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1235,26 +1390,82 @@ func (a *App) layoutCloudView(gtx layout.Context, v frameView) layout.Dimensions
 				)
 			})
 		}),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if len(v.cloudTracks) == 0 {
+				return layout.Dimensions{}
+			}
+			return centerConstrainedX(gtx, unit.Dp(1520), func(gtx layout.Context) layout.Dimensions {
+				countTxt := fmt.Sprintf("全部 %d 首", len(v.cloudTracks))
+				if hasQuery {
+					countTxt = fmt.Sprintf("匹配 %d / %d 首", len(filtered), len(v.cloudTracks))
+				}
+				if isMobileLayout(gtx) {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return a.layoutCloudSearchBox(gtx, v, "搜索云盘歌曲 / 歌手 / 拼音", 0)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							if !hasQuery {
+								return layout.Dimensions{}
+							}
+							return layout.Inset{Top: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								lbl := material.Label(a.th, unit.Sp(12), countTxt)
+								lbl.Color = v.pal.Muted
+								lbl.MaxLines = 1
+								return lbl.Layout(gtx)
+							})
+						}),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						lbl := material.Label(a.th, unit.Sp(12), countTxt)
+						lbl.Color = v.pal.Muted
+						lbl.MaxLines = 1
+						return lbl.Layout(gtx)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return a.layoutCloudSearchBox(gtx, v, "搜索云盘歌曲 / 歌手 / 文件名 / 拼音", gtx.Dp(unit.Dp(260)))
+					}),
+				)
+			})
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			if a.cloudSearchQuery != queryBeforeToolbar {
+				filtered, origIndices = filterPlaylistTracks(v.cloudTracks, v.cloudTrackIdx, a.cloudSearchQuery)
+			}
 			if v.cloudLoading && len(v.cloudTracks) == 0 {
 				return a.centerMsg(gtx, v.pal, "正在加载云盘曲目...")
 			}
 			if len(v.cloudTracks) == 0 {
 				return a.centerMsg(gtx, v.pal, "云盘为空")
 			}
-			return a.layoutTrackTable(gtx, v, v.cloudTracks, &a.cloudTrackList, &a.cloudRowState, false, 0)
+			if len(filtered) == 0 {
+				if v.cloudLoading {
+					return a.centerMsg(gtx, v.pal, fmt.Sprintf("未找到匹配歌曲（仍在同步云盘 %d / %d 首...）", len(v.cloudTracks), totalCount))
+				}
+				return a.centerMsg(gtx, v.pal, "未找到匹配的云盘歌曲")
+			}
+			return a.layoutTrackTableWithContext(gtx, v, filtered, v.cloudTracks, origIndices, &a.cloudTrackList, &a.cloudRowState, false, 0)
 		}),
 	)
 }
 
-func (a *App) locateCurrentInList(list *widget.List, tracks []protocol.Track, cur *protocol.Track, clearPlaylistFilter bool) {
+func (a *App) locateCurrentInList(list *widget.List, tracks []protocol.Track, cur *protocol.Track, clearFilter bool) {
 	if cur == nil || list == nil {
 		return
 	}
-	if clearPlaylistFilter && (a.playlistSearchQuery != "" || a.playlistSearchEditor.Text() != "") {
-		a.playlistSearchEditor.SetText("")
-		a.playlistSearchQuery = ""
+	if clearFilter {
+		if list == &a.detailList && (a.playlistSearchQuery != "" || a.playlistSearchEditor.Text() != "") {
+			a.playlistSearchEditor.SetText("")
+			a.playlistSearchQuery = ""
+		}
+		if list == &a.cloudTrackList && (a.cloudSearchQuery != "" || a.cloudSearchEditor.Text() != "") {
+			a.cloudSearchEditor.SetText("")
+			a.cloudSearchQuery = ""
+		}
 	}
 	idx := findTrackByID(tracks, cur.ID)
 	if idx < 0 {

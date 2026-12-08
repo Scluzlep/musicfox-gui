@@ -43,17 +43,19 @@ func PlaySourceEqual(a, b *PlaySource) bool {
 }
 
 type Track struct {
-	ID         int64         `json:"id"`
-	Name       string        `json:"name"`
-	Alias      string        `json:"alias,omitempty"`
-	Artist     string        `json:"artist"`
-	Artists    []ArtistBrief `json:"artists,omitempty"`
-	Album      string        `json:"album"`
-	AlbumID    int64         `json:"album_id,omitempty"`
-	PicURL     string        `json:"pic_url"`
-	DurationMs int64         `json:"duration_ms"`
-	IsCloud    bool          `json:"is_cloud"`
-	Liked      bool          `json:"liked"`
+	ID          int64         `json:"id"`
+	CloudSongID int64         `json:"cloud_song_id,omitempty"`
+	Name        string        `json:"name"`
+	Alias       string        `json:"alias,omitempty"`
+	Artist      string        `json:"artist"`
+	Artists     []ArtistBrief `json:"artists,omitempty"`
+	Album       string        `json:"album"`
+	AlbumID     int64         `json:"album_id,omitempty"`
+	PicURL      string        `json:"pic_url"`
+	FileName    string        `json:"file_name,omitempty"`
+	DurationMs  int64         `json:"duration_ms"`
+	IsCloud     bool          `json:"is_cloud"`
+	Liked       bool          `json:"liked"`
 }
 
 type ResolvedStream struct {
@@ -69,12 +71,14 @@ type ResolvedStream struct {
 // TrackEqual compares two Tracks by value including their Artists slice.
 func TrackEqual(a, b Track) bool {
 	if a.ID != b.ID ||
+		a.CloudSongID != b.CloudSongID ||
 		a.Name != b.Name ||
 		a.Alias != b.Alias ||
 		a.Artist != b.Artist ||
 		a.Album != b.Album ||
 		a.AlbumID != b.AlbumID ||
 		a.PicURL != b.PicURL ||
+		a.FileName != b.FileName ||
 		a.DurationMs != b.DurationMs ||
 		a.IsCloud != b.IsCloud ||
 		a.Liked != b.Liked ||

@@ -478,3 +478,43 @@ func TestThreeTabLoginModalMobileAndDesktop(t *testing.T) {
 		t.Fatalf("expected password editor cleared after login")
 	}
 }
+
+func TestMobileCloudDiskSearchAndBackClear(t *testing.T) {
+	a := newHeadlessTestApp()
+	tracks := []protocol.Track{
+		{ID: 401, Name: "晴天", Artist: "周杰伦", Album: "叶惠美", FileName: "Jay_Qingtian.flac", IsCloud: true},
+		{ID: 402, Name: "七里香", Artist: "周杰伦", Album: "七里香", FileName: "Qilixiang.mp3", IsCloud: true},
+	}
+	a.snap.User = &protocol.UserProfile{UserID: 55, Nickname: "MobCloud"}
+	a.cloudLoaded = true
+	a.cloudTotal = 2
+	a.cloudTracks = tracks
+	a.cloudTrackIdx = buildCloudTrackIndices(tracks)
+	a.navHistory = []navEntry{{kind: routeHome}, {kind: routeCloud}}
+	a.navIdx = 1
+
+	var r input.Router
+	now := time.Now()
+	renderTestFrameSize(a, &r, now, 390, 844)
+	if len(a.cloudRowState) != 2 {
+		t.Fatalf("expected 2 mobile cloud rows initially, got %d", len(a.cloudRowState))
+	}
+
+	a.cloudSearchEditor.SetText("qlx")
+	now = now.Add(20 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 390, 844)
+	if len(a.cloudRowState) != 1 || a.cloudSearchQuery != "qlx" {
+		t.Fatalf("expected 1 filtered mobile cloud row for 'qlx', got %d (query=%q)", len(a.cloudRowState), a.cloudSearchQuery)
+	}
+
+	// Android Back clears cloud search before navigating away from routeCloud.
+	r.Queue(key.Event{Name: key.NameBack, State: key.Press})
+	now = now.Add(20 * time.Millisecond)
+	renderTestFrameSize(a, &r, now, 390, 844)
+	if a.cloudSearchQuery != "" || a.cloudSearchEditor.Text() != "" {
+		t.Fatalf("expected Back key to clear mobile cloudSearchQuery, got %q", a.cloudSearchQuery)
+	}
+	if a.currentEntry().kind != routeCloud {
+		t.Fatalf("expected Back while filtering cloud search to stay on routeCloud, got %v", a.currentEntry().kind)
+	}
+}

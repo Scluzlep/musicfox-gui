@@ -1189,7 +1189,7 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 
 	go func(gen uint64, track protocol.Track, qual string, initPos int64) {
 		err := s.player.PlayTrackWithGen(gen, track.ID, qual, track.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
-			return s.ncm.ResolveSongStream(ctx, track.ID, qual)
+			return s.ncm.ResolveTrackStream(ctx, track, qual)
 		})
 		if err != nil {
 			s.mu.Lock()
@@ -1229,7 +1229,7 @@ func (s *coreService) triggerPrefetchNext() {
 		return
 	}
 	s.player.PrefetchTrack(nextTrack.ID, qual, nextTrack.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
-		return s.ncm.ResolveSongStream(ctx, nextTrack.ID, qual)
+		return s.ncm.ResolveTrackStream(ctx, nextTrack, qual)
 	})
 }
 

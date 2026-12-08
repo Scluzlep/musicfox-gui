@@ -2,6 +2,9 @@ package netease
 
 import (
 	"context"
+	"crypto/aes"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +20,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
+	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 )
 
 func TestApplyProxyMode(t *testing.T) {
@@ -181,11 +185,20 @@ func TestQualityCascadeAndPlayableFormat(t *testing.T) {
 		}
 	}
 
-	if _, ok := isPlayableAudioType("m4a", "https://cdn.example.com/a.m4a"); ok {
-		t.Fatalf("expected m4a to be skipped as non-playable")
+	if ext, ok := isPlayableAudioType("m4a", "https://cdn.example.com/a.m4a"); !ok || ext != "m4a" {
+		t.Fatalf("expected m4a to be playable, got (%q, %v)", ext, ok)
 	}
-	if _, ok := isPlayableAudioType("mp4", "https://cdn.example.com/a.mp4"); ok {
-		t.Fatalf("expected mp4 to be skipped as non-playable")
+	if ext, ok := isPlayableAudioType("mp4", "https://cdn.example.com/a.mp4"); !ok || ext != "m4a" {
+		t.Fatalf("expected mp4 to normalize to playable m4a, got (%q, %v)", ext, ok)
+	}
+	if ext, ok := isPlayableAudioType("aac", "https://cdn.example.com/a.aac"); !ok || ext != "aac" {
+		t.Fatalf("expected aac to be playable, got (%q, %v)", ext, ok)
+	}
+	if _, ok := isPlayableAudioType("wma", "https://cdn.example.com/a.wma"); ok {
+		t.Fatalf("expected wma to be skipped as non-playable")
+	}
+	if ext, ok := isPlayableAudioType("", "https://cdn.example.com/a.m4a?token=1"); !ok || ext != "m4a" {
+		t.Fatalf("expected .m4a URL to be playable, got (%q, %v)", ext, ok)
 	}
 	if ext, ok := isPlayableAudioType("flac", "https://cdn.example.com/a.flac"); !ok || ext != "flac" {
 		t.Fatalf("expected flac to be playable, got (%q, %v)", ext, ok)
@@ -904,5 +917,332 @@ func TestDirectLoginMethodsAndErrorHandling(t *testing.T) {
 		!strings.Contains(err.Error(), "扫码登录") ||
 		strings.Contains(err.Error(), "super-secret-password") {
 		t.Fatalf("expected humanized risk-control error without password leak, got: %v", err)
+	}
+}
+
+func newLoggedInTestClient(t *testing.T, musicU string) *Client {
+	t.Helper()
+	config.SetRuntimeDirs(t.TempDir(), t.TempDir())
+	jar, err := config.NewPersistentCookieJar()
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse("https://music.163.com")
+	jar.SetCookies(u, []*http.Cookie{{Name: "MUSIC_U", Value: musicU, Path: "/"}})
+	return NewClient(jar)
+}
+
+func TestResolveSongStreamOSCookieNonTrialPreferenceAndEAPIFallbacks(t *testing.T) {
+	// 1. Verify os=pc cookie on player/url/v1 and non-trial stream preferred over earlier 30s trial.
+	c := newLoggedInTestClient(t, "u_pref")
+	var sawOSPC bool
+	c.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Path, "/weapi/song/enhance/player/url/v1") {
+				if ck, err := r.Cookie("os"); err == nil && ck.Value == "pc" {
+					sawOSPC = true
+				}
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": [{
+						"url": "https://cdn.example.com/trial.flac",
+						"type": "flac",
+						"level": "lossless",
+						"freeTrialInfo": {"start": 0, "end": 30}
+					}]
+				}`), nil
+			}
+			if strings.Contains(r.URL.Path, "/weapi/song/enhance/player/url") {
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": [{
+						"url": "https://cdn.example.com/full.mp3",
+						"type": "mp3",
+						"freeTrialInfo": null
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+		}),
+	})
+
+	res, err := c.ResolveSongStream(context.Background(), 2222, "lossless")
+	if err != nil {
+		t.Fatalf("ResolveSongStream failed: %v", err)
+	}
+	if !sawOSPC {
+		t.Fatalf("expected os=pc cookie on /weapi/song/enhance/player/url/v1")
+	}
+	if res.IsTrial || res.URL != "https://cdn.example.com/full.mp3" {
+		t.Fatalf("expected non-trial fallback over trial stream, got %+v", res)
+	}
+
+	// 2. Verify EAPI download/url/v1 single-object {"data": {...}} fallback.
+	c2 := newLoggedInTestClient(t, "u_dl")
+	c2.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/eapi/song/enhance/download/url/v1" {
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": {
+						"url": "https://cdn.example.com/eapi-dl.flac",
+						"type": "flac",
+						"level": "lossless"
+					}
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[]}`), nil
+		}),
+	})
+	resDL, err := c2.ResolveSongStream(context.Background(), 3333, "lossless")
+	if err != nil {
+		t.Fatalf("ResolveSongStream EAPI download fallback failed: %v", err)
+	}
+	if resDL.URL != "https://cdn.example.com/eapi-dl.flac" || resDL.Ext != "flac" {
+		t.Fatalf("unexpected EAPI download stream: %+v", resDL)
+	}
+
+	// 3. Verify /eapi/cloud/dowonload fallback & unsupported format error reporting.
+	c3 := newLoggedInTestClient(t, "u_cloud_dl")
+	c3.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/eapi/cloud/dowonload" {
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": {
+						"url": "https://cdn.example.com/cloud-file.flac",
+						"type": "flac"
+					}
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.wma","type":"wma"}]}`), nil
+		}),
+	})
+	resCloudDL, err := c3.ResolveSongStream(context.Background(), 4444, "exhigh")
+	if err != nil {
+		t.Fatalf("ResolveSongStream cloud download fallback failed: %v", err)
+	}
+	if resCloudDL.URL != "https://cdn.example.com/cloud-file.flac" {
+		t.Fatalf("unexpected cloud download stream: %+v", resCloudDL)
+	}
+
+	c4 := NewClient(nil)
+	c4.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.wma","type":"wma"}]}`), nil
+		}),
+	})
+	if _, err := c4.ResolveSongStream(context.Background(), 5555, "exhigh"); err == nil || !strings.Contains(err.Error(), "wma") {
+		t.Fatalf("expected unsupported wma error message, got: %v", err)
+	}
+
+	// 4. Verify .m4a stream resolves directly as playable Ext="m4a".
+	c5 := NewClient(nil)
+	c5.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/cloud.m4a","type":"m4a","level":"exhigh"}]}`), nil
+		}),
+	})
+	resM4A, err := c5.ResolveSongStream(context.Background(), 6666, "exhigh")
+	if err != nil {
+		t.Fatalf("ResolveSongStream m4a failed: %v", err)
+	}
+	if resM4A.URL != "https://cdn.example.com/cloud.m4a" || resM4A.Ext != "m4a" {
+		t.Fatalf("unexpected resolved m4a stream: %+v", resM4A)
+	}
+}
+
+func decodeTestEapiData(t *testing.T, r *http.Request) map[string]any {
+	t.Helper()
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vals, err := url.ParseQuery(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hexParams := vals.Get("params")
+	cipherBytes, err := hex.DecodeString(hexParams)
+	if err != nil {
+		t.Fatalf("invalid eapi params hex: %v", err)
+	}
+	block, err := aes.NewCipher([]byte("e82ckenh8dichen8"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := make([]byte, len(cipherBytes))
+	for i := 0; i < len(cipherBytes); i += block.BlockSize() {
+		block.Decrypt(plain[i:i+block.BlockSize()], cipherBytes[i:i+block.BlockSize()])
+	}
+	if len(plain) > 0 {
+		pad := int(plain[len(plain)-1])
+		if pad > 0 && pad <= block.BlockSize() && pad <= len(plain) {
+			plain = plain[:len(plain)-pad]
+		}
+	}
+	parts := strings.Split(string(plain), "-36cd479b6b5-")
+	if len(parts) < 2 {
+		t.Fatalf("unexpected eapi plaintext format: %q", string(plain))
+	}
+	var out map[string]any
+	if err := json.Unmarshal([]byte(parts[1]), &out); err != nil {
+		t.Fatalf("unmarshal eapi data %q: %v", parts[1], err)
+	}
+	return out
+}
+
+func TestCloudTracksMetadataAndResolveTrackStreamFallback(t *testing.T) {
+	c := newLoggedInTestClient(t, "u_cloud_fallback")
+	cloudGetCalls := 0
+	c.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/weapi/v1/cloud/get":
+				cloudGetCalls++
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"count": 3,
+					"hasMore": false,
+					"data": [
+						{
+							"songId": 9001,
+							"songName": "晴天",
+							"artist": "周杰伦",
+							"album": "叶惠美",
+							"fileName": "周杰伦 - 晴天 (Live).flac",
+							"simpleSong": {"id": 186016, "name": "晴天", "dt": 269000, "ar": [{"id": 6452, "name": "周杰伦"}], "al": {"id": 18905, "name": "叶惠美"}}
+						},
+						{
+							"songId": 9002,
+							"songName": "",
+							"artist": "未知",
+							"album": "未知",
+							"fileName": "陈奕迅 - 富士山下.mp3",
+							"simpleSong": null
+						},
+						{
+							"songId": 9003,
+							"songName": "夜曲 (伴奏)",
+							"artist": "周杰伦",
+							"album": "十一月的萧邦",
+							"fileName": "周杰伦 - 夜曲 (伴奏).mp3",
+							"simpleSong": {"id": 9003, "name": "夜曲 (伴奏)", "dt": 220000, "ar": [{"id": 6452, "name": "周杰伦"}]}
+						}
+					]
+				}`), nil
+			case "/weapi/song/enhance/player/url/v1":
+				return jsonResponse(http.StatusOK, `{"code":200,"data":[]}`), nil
+			case "/weapi/song/enhance/player/url":
+				return jsonResponse(http.StatusOK, `{"code":200,"data":[]}`), nil
+			case "/eapi/song/enhance/player/url/v1":
+				data := decodeTestEapiData(t, r)
+				// Official track ID 888888 only returns a 30s trial stream.
+				if data["ids"] == "[888888]" {
+					return jsonResponse(http.StatusOK, `{
+						"code": 200,
+						"data": [{"url":"https://cdn.example.com/888888-trial.mp3","type":"mp3","freeTrialInfo":{"start":0,"end":30}}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"code":200,"data":[]}`), nil
+			case "/eapi/song/enhance/download/url/v1":
+				return jsonResponse(http.StatusOK, `{"code":200,"data":[]}`), nil
+			case "/eapi/cloud/dowonload":
+				data := decodeTestEapiData(t, r)
+				sid, _ := data["songId"].(string)
+				switch sid {
+				case "9001":
+					return jsonResponse(http.StatusOK, `{"code":200,"data":{"url":"https://cdn.example.com/cloud-9001.flac","type":"flac"}}`), nil
+				case "9002":
+					return jsonResponse(http.StatusOK, `{"code":200,"data":{"url":"https://cdn.example.com/cloud-9002.mp3","type":"mp3"}}`), nil
+				case "9003":
+					return jsonResponse(http.StatusOK, `{"code":200,"data":{"url":"https://cdn.example.com/cloud-9003-inst.mp3","type":"mp3"}}`), nil
+				default:
+					return jsonResponse(http.StatusOK, `{"code":200,"data":{}}`), nil
+				}
+			case "/weapi/logout":
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			default:
+				return jsonResponse(http.StatusNotFound, `{"code":404}`), nil
+			}
+		}),
+	})
+
+	// 1. Verify CloudTracks preserves CloudSongID + FileName + filename title/artist fallback.
+	cloudRes, err := c.CloudTracks(100, 0)
+	if err != nil {
+		t.Fatalf("CloudTracks failed: %v", err)
+	}
+	if len(cloudRes.Tracks) != 3 {
+		t.Fatalf("expected 3 cloud tracks, got %d", len(cloudRes.Tracks))
+	}
+	if cloudRes.Tracks[0].ID != 186016 || cloudRes.Tracks[0].CloudSongID != 9001 || cloudRes.Tracks[0].FileName != "周杰伦 - 晴天 (Live).flac" {
+		t.Fatalf("unexpected track[0] metadata: %+v", cloudRes.Tracks[0])
+	}
+	if cloudRes.Tracks[1].ID != 9002 || cloudRes.Tracks[1].Name != "富士山下" || cloudRes.Tracks[1].Artist != "陈奕迅" {
+		t.Fatalf("expected filename fallback for track[1], got %+v", cloudRes.Tracks[1])
+	}
+
+	// 2. Direct Cloud track whose SimpleSong ID (186016) fails resolves cleanly via alternate CloudSongID (9001).
+	resDirectAlt, err := c.ResolveTrackStream(context.Background(), cloudRes.Tracks[0], "lossless")
+	if err != nil {
+		t.Fatalf("ResolveTrackStream alt CloudSongID failed: %v", err)
+	}
+	if resDirectAlt.URL != "https://cdn.example.com/cloud-9001.flac" || resDirectAlt.IsTrial {
+		t.Fatalf("unexpected resolved alt cloud stream: %+v", resDirectAlt)
+	}
+
+	// 3. Reset cloud cache and verify lazy cloud sync rescues a copyright-blocked playlist track (ID=777777) by normalized title+artist.
+	c.invalidateCloudCache()
+	cloudGetCalls = 0
+	playlistTrackNoCopyright := protocol.Track{
+		ID:     777777,
+		Name:   "　富士山下　", // full-width spaces around title
+		Artist: "陈奕迅",
+	}
+	resRescued, err := c.ResolveTrackStream(context.Background(), playlistTrackNoCopyright, "exhigh")
+	if err != nil {
+		t.Fatalf("ResolveTrackStream fallback by title+artist failed: %v", err)
+	}
+	if resRescued.URL != "https://cdn.example.com/cloud-9002.mp3" {
+		t.Fatalf("expected cloud track 9002 URL, got %+v", resRescued)
+	}
+	if cloudGetCalls != 1 {
+		t.Fatalf("expected 1 lazy cloud/get sync call, got %d", cloudGetCalls)
+	}
+
+	// 4. Trial-only playlist track (ID=888888) upgrades to full non-trial Cloud Disk track (cached index -> 0 extra cloud/get calls).
+	trialTrack := protocol.Track{
+		ID:     888888,
+		Name:   "晴天",
+		Artist: "周杰伦",
+	}
+	resUpgraded, err := c.ResolveTrackStream(context.Background(), trialTrack, "lossless")
+	if err != nil {
+		t.Fatalf("ResolveTrackStream upgrade trial failed: %v", err)
+	}
+	if resUpgraded.IsTrial || resUpgraded.URL != "https://cdn.example.com/cloud-9001.flac" {
+		t.Fatalf("expected non-trial cloud stream 9001, got %+v", resUpgraded)
+	}
+	if cloudGetCalls != 1 {
+		t.Fatalf("expected cached cloud index reuse (cloudGetCalls=1), got %d", cloudGetCalls)
+	}
+
+	// 5. Instrumental guard: regular song "夜曲" MUST NOT falsely match "夜曲 (伴奏)" in Cloud Disk.
+	if _, err := c.ResolveTrackStream(context.Background(), protocol.Track{
+		ID:     666666,
+		Name:   "夜曲",
+		Artist: "周杰伦",
+	}, "exhigh"); err == nil {
+		t.Fatalf("expected no match for vocal track against instrumental-only cloud track")
+	}
+
+	// 6. Logout invalidates cloudCache cleanly.
+	c.Logout()
+	c.cloudMu.RLock()
+	cacheAfterLogout := c.cloudCache
+	c.cloudMu.RUnlock()
+	if cacheAfterLogout != nil {
+		t.Fatalf("expected cloudCache cleared on Logout")
 	}
 }
