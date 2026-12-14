@@ -1916,10 +1916,12 @@ func buildQualityCascade(preferred string) []string {
 func isPlayableAudioType(typ, rawURL string) (string, bool) {
 	t := strings.ToLower(strings.TrimSpace(typ))
 	switch t {
-	case "mp3", "flac", "ogg", "wav", "m4a", "aac":
+	case "mp3", "flac", "ogg", "wav", "m4a", "aac", "wma", "opus", "ape":
 		return t, true
 	case "mp4":
 		return "m4a", true
+	case "asf":
+		return "wma", true
 	case "":
 		u := strings.ToLower(rawURL)
 		if idx := strings.IndexByte(u, '?'); idx >= 0 {
@@ -1938,6 +1940,12 @@ func isPlayableAudioType(typ, rawURL string) (string, bool) {
 			return "m4a", true
 		case strings.HasSuffix(u, ".aac"):
 			return "aac", true
+		case strings.HasSuffix(u, ".wma"), strings.HasSuffix(u, ".asf"):
+			return "wma", true
+		case strings.HasSuffix(u, ".opus"):
+			return "opus", true
+		case strings.HasSuffix(u, ".ape"):
+			return "ape", true
 		default:
 			return "", false
 		}

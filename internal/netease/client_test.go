@@ -194,8 +194,20 @@ func TestQualityCascadeAndPlayableFormat(t *testing.T) {
 	if ext, ok := isPlayableAudioType("aac", "https://cdn.example.com/a.aac"); !ok || ext != "aac" {
 		t.Fatalf("expected aac to be playable, got (%q, %v)", ext, ok)
 	}
-	if _, ok := isPlayableAudioType("wma", "https://cdn.example.com/a.wma"); ok {
-		t.Fatalf("expected wma to be skipped as non-playable")
+	if ext, ok := isPlayableAudioType("wma", "https://cdn.example.com/a.wma"); !ok || ext != "wma" {
+		t.Fatalf("expected wma to be playable, got (%q, %v)", ext, ok)
+	}
+	if ext, ok := isPlayableAudioType("asf", "https://cdn.example.com/a.asf"); !ok || ext != "wma" {
+		t.Fatalf("expected asf to normalize to playable wma, got (%q, %v)", ext, ok)
+	}
+	if ext, ok := isPlayableAudioType("ape", "https://cdn.example.com/a.ape"); !ok || ext != "ape" {
+		t.Fatalf("expected ape to be playable, got (%q, %v)", ext, ok)
+	}
+	if ext, ok := isPlayableAudioType("opus", "https://cdn.example.com/a.opus"); !ok || ext != "opus" {
+		t.Fatalf("expected opus to be playable, got (%q, %v)", ext, ok)
+	}
+	if _, ok := isPlayableAudioType("mid", "https://cdn.example.com/a.mid"); ok {
+		t.Fatalf("expected mid to be skipped as non-playable")
 	}
 	if ext, ok := isPlayableAudioType("", "https://cdn.example.com/a.m4a?token=1"); !ok || ext != "m4a" {
 		t.Fatalf("expected .m4a URL to be playable, got (%q, %v)", ext, ok)
@@ -1015,7 +1027,7 @@ func TestResolveSongStreamOSCookieNonTrialPreferenceAndEAPIFallbacks(t *testing.
 					}
 				}`), nil
 			}
-			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.wma","type":"wma"}]}`), nil
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.mid","type":"mid"}]}`), nil
 		}),
 	})
 	resCloudDL, err := c3.ResolveSongStream(context.Background(), 4444, "exhigh")
@@ -1029,11 +1041,11 @@ func TestResolveSongStreamOSCookieNonTrialPreferenceAndEAPIFallbacks(t *testing.
 	c4 := NewClient(nil)
 	c4.SetHTTPClient(&http.Client{
 		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.wma","type":"wma"}]}`), nil
+			return jsonResponse(http.StatusOK, `{"code":200,"data":[{"url":"https://cdn.example.com/only.mid","type":"mid"}]}`), nil
 		}),
 	})
-	if _, err := c4.ResolveSongStream(context.Background(), 5555, "exhigh"); err == nil || !strings.Contains(err.Error(), "wma") {
-		t.Fatalf("expected unsupported wma error message, got: %v", err)
+	if _, err := c4.ResolveSongStream(context.Background(), 5555, "exhigh"); err == nil || !strings.Contains(err.Error(), "mid") {
+		t.Fatalf("expected unsupported mid error message, got: %v", err)
 	}
 
 	// 4. Verify .m4a stream resolves directly as playable Ext="m4a".

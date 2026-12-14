@@ -834,9 +834,40 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 
 		var decoded beep.StreamSeekCloser
 		var format beep.Format
-		if (formatKind == "mp3" || formatKind == "ogg") && !pf.isEOF() {
+		useSeqView := (formatKind == "mp3" || formatKind == "ogg") && !pf.isEOF()
+		if useSeqView {
 			seqView := &progressiveSeqView{pf: pf}
 			dec, fmtInfo, decErr := decodeAudioReader(formatKind, seqView)
+			if decErr == nil {
+				decoded = &progressiveStreamWrapper{
+					formatKind:         formatKind,
+					pf:                 pf,
+					format:             fmtInfo,
+					fallbackDurationMs: fallbackDurationMs,
+					cur:                dec,
+				}
+				format = fmtInfo
+			} else if e.gen.Load() == myGen && ctx.Err() == nil {
+				// Retry with seekable pf (allows format re-detection and platform/FFmpeg fallback).
+				_, _ = pf.Seek(0, io.SeekStart)
+				detected, _ := detectFormatFromSeeker(pf, formatKind, stream.URL)
+				if detected == "" {
+					detected = formatKind
+				}
+				_, _ = pf.Seek(0, io.SeekStart)
+				fbDec, fbFmt, fbErr := decodeAudioReader(detected, pf)
+				if fbErr == nil {
+					formatKind = detected
+					if !stream.IsTrial && stem != "" && cacheDir != "" {
+						cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
+					}
+					decoded = fbDec
+					format = fbFmt
+					decErr = nil
+				} else {
+					decErr = fbErr
+				}
+			}
 			if decErr != nil {
 				pf.disableCommit()
 				cancel()
@@ -858,14 +889,6 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 				e.clearPendingIfGen(myGen)
 				return false, fmt.Errorf("decode %s failed: %w", formatKind, decErr)
 			}
-			decoded = &progressiveStreamWrapper{
-				formatKind:         formatKind,
-				pf:                 pf,
-				format:             fmtInfo,
-				fallbackDurationMs: fallbackDurationMs,
-				cur:                dec,
-			}
-			format = fmtInfo
 		} else {
 			_, _ = pf.Seek(0, io.SeekStart)
 			dec, fmtInfo, decErr := decodeAudioReader(formatKind, pf)
@@ -909,7 +932,18 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 	return err
 }
 
-func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
+const maxExternalDecodeBytes = 256 << 20
+
+func isPrimaryAudioFormat(formatKind string) bool {
+	switch formatKind {
+	case "flac", "ogg", "wav", "m4a", "aac", "mp3":
+		return true
+	default:
+		return false
+	}
+}
+
+func tryPrimaryDecode(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
 	switch formatKind {
 	case "flac":
 		clean, err := skipID3v2Reader(r)
@@ -942,6 +976,77 @@ func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekClose
 		}
 		return mp3.Decode(clean)
 	}
+}
+
+func decodeFallbackReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
+	if r == nil {
+		return nil, beep.Format{}, errors.New("nil audio reader")
+	}
+	clean, err := skipID3v2Reader(r)
+	if err != nil {
+		return nil, beep.Format{}, err
+	}
+	data, err := io.ReadAll(io.LimitReader(clean, maxExternalDecodeBytes+1))
+	if err != nil {
+		return nil, beep.Format{}, err
+	}
+	if len(data) > maxExternalDecodeBytes {
+		return nil, beep.Format{}, fmt.Errorf("audio stream exceeds %d bytes", maxExternalDecodeBytes)
+	}
+	if magicKind, ok := detectMagicFormat(data); ok {
+		formatKind = magicKind
+	}
+
+	var pfErr error
+	if st, fmtInfo, err := decodePlatformFallback(formatKind, data, r.Close); err == nil {
+		return st, fmtInfo, nil
+	} else {
+		pfErr = err
+	}
+	if st, fmtInfo, ffErr := decodeFFmpegFallback(formatKind, data, r.Close); ffErr == nil {
+		return st, fmtInfo, nil
+	} else {
+		return nil, beep.Format{}, fmt.Errorf("%w (ffmpeg fallback: %v)", pfErr, ffErr)
+	}
+}
+
+func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
+	switch formatKind {
+	case "wma", "opus", "ape":
+		return decodeFallbackReader(formatKind, r)
+	}
+
+	st, fmtInfo, primaryErr := tryPrimaryDecode(formatKind, r)
+	if primaryErr == nil {
+		return st, fmtInfo, nil
+	}
+
+	rs, ok := r.(io.ReadSeeker)
+	if !ok {
+		return nil, beep.Format{}, primaryErr
+	}
+
+	if _, serr := rs.Seek(0, io.SeekStart); serr != nil {
+		return nil, beep.Format{}, primaryErr
+	}
+	actualKind, _ := detectFormatFromSeeker(rs, formatKind, "")
+	if actualKind != "" && actualKind != formatKind && isPrimaryAudioFormat(actualKind) {
+		if _, serr := rs.Seek(0, io.SeekStart); serr == nil {
+			if st2, fmt2, err2 := tryPrimaryDecode(actualKind, r); err2 == nil {
+				return st2, fmt2, nil
+			}
+		}
+	}
+
+	if _, serr := rs.Seek(0, io.SeekStart); serr == nil {
+		if actualKind == "" {
+			actualKind = formatKind
+		}
+		if fbSt, fbFmt, fbErr := decodeFallbackReader(actualKind, r); fbErr == nil {
+			return fbSt, fbFmt, nil
+		}
+	}
+	return nil, beep.Format{}, primaryErr
 }
 
 func (e *Engine) startDecoded(cancel context.CancelFunc, myGen uint64, closer io.Closer, cachePath string, decoded beep.StreamSeekCloser, format beep.Format, volLevel float64) error {

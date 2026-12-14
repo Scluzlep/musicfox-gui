@@ -1,6 +1,12 @@
-# MusicFox v3.0.3
+# MusicFox v3.0.4
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.4 核心亮点
+
+- **识别 ID3v2 包裹的 ASF / WMAv2、Opus 与 APE 套壳音频**：穿透前置 `ID3v2` 标签精确匹配真实载荷魔数（包括酷我等来源伪装为 `.mp3` 扩展名的 ASF/WMAv2 文件，如云盘 `Liangmenpai`），避免误入 MP3 解码器触发 `is_pos was too big` 错误，并将 `.wma` / `.asf` / `.opus` / `.ape` 纳入可播放类型与缓存索引管理。
+- **Windows 原生 Media Foundation 解码引擎（纯 Go / `CGO_ENABLED=0`）**：零外部依赖调用 `mfplat.dll` 与 `mfreadwrite.dll` 对 WMAv2 等格式进行内存流解封装与 PCM 解码，完整支持进度条 `Seek`、时长解析及响应式响度分析。
+- **跨平台可选 `ffmpeg` 兜底与主备无缝衔接**：主解码器遇到伪装扩展名或非常规编码失败时自动在可回绕流上重新探测真实格式并切换至平台解码器或可选 `ffmpeg`（Windows 下隐藏控制台窗口），自动清理临时解码文件。
 
 ## v3.0.3 核心亮点
 

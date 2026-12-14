@@ -18,6 +18,8 @@ const (
 	mp3ProbeReadStep = 16 << 10
 )
 
+var asfHeaderMagic = []byte{0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62, 0xCE, 0x6C}
+
 func parseID3v2TagLen(hdr []byte) (int64, bool) {
 	if len(hdr) < 10 || hdr[0] != 'I' || hdr[1] != 'D' || hdr[2] != '3' {
 		return 0, false
@@ -410,6 +412,9 @@ func isValidADTSProbe(b []byte) bool {
 }
 
 func detectMagicFormat(payload []byte) (string, bool) {
+	if len(payload) >= len(asfHeaderMagic) && bytes.HasPrefix(payload, asfHeaderMagic) {
+		return "wma", true
+	}
 	if len(payload) >= 8 && bytes.Equal(payload[4:8], []byte("ftyp")) {
 		return "m4a", true
 	}
@@ -418,10 +423,20 @@ func detectMagicFormat(payload []byte) (string, bool) {
 			return "flac", true
 		}
 		if bytes.HasPrefix(payload, []byte("OggS")) {
+			head := payload
+			if len(head) > 64 {
+				head = head[:64]
+			}
+			if bytes.Contains(head, []byte("OpusHead")) {
+				return "opus", true
+			}
 			return "ogg", true
 		}
 		if bytes.HasPrefix(payload, []byte("RIFF")) {
 			return "wav", true
+		}
+		if bytes.HasPrefix(payload, []byte("MAC ")) {
+			return "ape", true
 		}
 	}
 	if isValidADTSProbe(payload) {
@@ -441,10 +456,12 @@ func detectMagicFormat(payload []byte) (string, bool) {
 func detectFormatHint(extHint, rawURL string) (string, bool) {
 	hint := strings.ToLower(strings.TrimSpace(extHint))
 	switch hint {
-	case "flac", "ogg", "wav", "mp3", "m4a", "aac":
+	case "flac", "ogg", "wav", "mp3", "m4a", "aac", "wma", "opus", "ape":
 		return hint, true
 	case "mp4":
 		return "m4a", true
+	case "asf":
+		return "wma", true
 	}
 	lowerURL := strings.ToLower(rawURL)
 	pathOnly := lowerURL
@@ -459,6 +476,12 @@ func detectFormatHint(extHint, rawURL string) (string, bool) {
 			return "m4a", true
 		case strings.Contains(candidate, ".aac"):
 			return "aac", true
+		case strings.Contains(candidate, ".wma"), strings.Contains(candidate, ".asf"):
+			return "wma", true
+		case strings.Contains(candidate, ".opus"):
+			return "opus", true
+		case strings.Contains(candidate, ".ape"):
+			return "ape", true
 		case strings.Contains(candidate, ".ogg"):
 			return "ogg", true
 		case strings.Contains(candidate, ".wav"):
