@@ -1,6 +1,13 @@
-# MusicFox v3.0.2
+# MusicFox v3.0.3
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.3 核心亮点
+
+- **彻底解决自动下一曲卡死与按钮切歌无响应**：将 `PreparePlayAtAsync` 的旧流与音频设备清理移出全局 `coreService.mu` 锁，并在 `SeekMs` 停环切换前接入 `seekHoldStreamer` 防止误触发结束回调；修复 `asyncPCMBuffer.fillLoop` 提前/异常退出时未置位 `eof` 导致无限输出静音的问题。
+- **Windows 游戏场景 WASAPI 假死自恢复**：`wasapiSink.runLoop` 新增播放态感知与连续 `WAIT_TIMEOUT` 超时检测恢复机制，扩展识别 `AUDCLNT_E_DEVICE_IN_USE` / `AUDCLNT_E_SERVICE_NOT_RUNNING` 错误并自动重建 WASAPI 流，避免全屏游戏、空间音效或音频设备抢占后播放停摆。
+- **坏源自动跳过与曲目尾部脏字节容错**：针对曲目播放至末尾（≥95% 或剩余 ≤3 秒）出现的尾部解码异常（如 `flac: invalid sync-code`）按正常播完顺畅衔接下一曲并清理异常缓存；对无法播放曲目新增带连续失败上限保护（最多连跳 5 首）的自动跳过与高音质解码失败自动降级 `standard` 重试。
+- **修复带 ID3v2 / 假同步头云盘曲目解码失败（`only layer3 (want 1; got 3)`）**：新增多层 `ID3v2` 剥离与真实负载魔数探测（兼容 ID3v2 包裹的 FLAC / M4A / AAC / OGG / WAV 及准确偏移 `Seek`），并对 MP3 引入真 Layer III 双帧同步定位器，跳过 `0xFF 0xFE` UTF-16 BOM 等假同步字节。
 
 ## v3.0.2 核心亮点
 

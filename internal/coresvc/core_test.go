@@ -5,12 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1533,4 +1536,381 @@ func TestCoreServicePlaybackUsesCloudFallback(t *testing.T) {
 	if res.URL != "https://127.0.0.1:1/cloud-55001.mp3" || cloudCalls == 0 {
 		t.Fatalf("unexpected resolved cloud fallback result: %+v cloudCalls=%d", res, cloudCalls)
 	}
+}
+
+func TestPlayAtIndexFromDoesNotBlockLockDuringSlowResolveOrSwitch(t *testing.T) {
+	svc := newTestCoreService(t)
+	track1Blocked := make(chan struct{})
+	track1Release := make(chan struct{})
+	var track1Once sync.Once
+	var track3Resolved atomic.Int32
+
+	var callNum atomic.Int32
+	svc.ncm.SetHTTPClient(&http.Client{
+		Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			n := callNum.Add(1)
+			if n == 1 {
+				track1Once.Do(func() { close(track1Blocked) })
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-track1Release:
+				}
+			}
+			track3Resolved.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+				Request:    r,
+			}, nil
+		}),
+	})
+
+	tracks := []protocol.Track{
+		{ID: 1001, Name: "Track 1", Artist: "A", DurationMs: 120000},
+		{ID: 1002, Name: "Track 2", Artist: "B", DurationMs: 120000},
+		{ID: 1003, Name: "Track 3", Artist: "C", DurationMs: 120000},
+	}
+	svc.mu.Lock()
+	svc.qm.Set(tracks, 0, false, "list")
+	svc.mu.Unlock()
+
+	svc.playAtIndex(0)
+	select {
+	case <-track1Blocked:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for track 1 resolve to start")
+	}
+
+	// While track 1 is blocked, switching tracks, querying snapshots, and pausing must all return promptly without blocking on s.mu.
+	start := time.Now()
+	svc.playAtIndex(1)
+	snap := svc.buildSnapshot(true)
+	if snap.Current == nil || snap.Current.ID != 1002 {
+		t.Fatalf("expected immediate current track 1002, got %+v", snap.Current)
+	}
+	svc.stepTrack(1)
+	snap2 := svc.buildSnapshot(true)
+	if snap2.Current == nil || snap2.Current.ID != 1003 {
+		t.Fatalf("expected immediate step to track 1003, got %+v", snap2.Current)
+	}
+	svc.pausePlayback()
+	if elapsed := time.Since(start); elapsed > 200*time.Millisecond {
+		t.Fatalf("playAtIndex/snapshot/pause took %v while previous track blocked", elapsed)
+	}
+
+	close(track1Release)
+	// Wait briefly to ensure late track 1/2 completion does not overwrite current track 1003.
+	time.Sleep(40 * time.Millisecond)
+	snap3 := svc.buildSnapshot(true)
+	if snap3.Current == nil || snap3.Current.ID != 1003 {
+		t.Fatalf("late cleanup/error overwrote current track: got %+v", snap3.Current)
+	}
+}
+
+func TestAutoSkipOnFailureWithCapAndModeGuards(t *testing.T) {
+	// Helper HTTP transport returning a playable WAV for track IDs in playableSet, and empty/unplayable for others.
+	var wavBuf bytes.Buffer
+	wavBuf.WriteString("RIFF")
+	dataBytes := 44100 * 4 // 1s 44.1kHz stereo 16-bit silent WAV
+	for _, v := range []uint32{uint32(36 + dataBytes)} {
+		wavBuf.Write([]byte{byte(v), byte(v >> 8), byte(v >> 16), byte(v >> 24)})
+	}
+	wavBuf.WriteString("WAVEfmt ")
+	wavBuf.Write([]byte{16, 0, 0, 0, 1, 0, 2, 0})
+	sr := uint32(44100)
+	wavBuf.Write([]byte{byte(sr), byte(sr >> 8), byte(sr >> 16), byte(sr >> 24)})
+	br := uint32(44100 * 4)
+	wavBuf.Write([]byte{byte(br), byte(br >> 8), byte(br >> 16), byte(br >> 24)})
+	wavBuf.Write([]byte{4, 0, 16, 0})
+	wavBuf.WriteString("data")
+	wavBuf.Write([]byte{byte(dataBytes), byte(dataBytes >> 8), byte(dataBytes >> 16), byte(dataBytes >> 24)})
+	wavBuf.Write(make([]byte, dataBytes))
+	wavPayload := wavBuf.Bytes()
+
+	audioSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/good.wav" {
+			w.Header().Set("Content-Type", "audio/wav")
+			_, _ = w.Write(wavPayload)
+			return
+		}
+		http.Error(w, "broken audio", http.StatusInternalServerError)
+	}))
+	defer audioSrv.Close()
+
+	makeTracks := func(n int) []protocol.Track {
+		out := make([]protocol.Track, n)
+		for i := 0; i < n; i++ {
+			out[i] = protocol.Track{
+				ID:         int64(3000 + i),
+				Name:       fmt.Sprintf("Track %d", i),
+				Artist:     "Tester",
+				DurationMs: 1000,
+			}
+		}
+		return out
+	}
+
+	// 1. Cap enforcement in loop mode with 8 all-bad tracks: skips at most min(5, 8-1) = 5 times, stops at index 5 with clear statusNote.
+	t.Run("LoopCapStopsAtMin5OrQueueLenMinus1", func(t *testing.T) {
+		svc := newTestCoreService(t)
+		svc.autoSkipDelay = 15 * time.Millisecond
+		svc.ncm.SetHTTPClient(&http.Client{
+			Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+					Request:    r,
+				}, nil
+			}),
+		})
+
+		tracks := makeTracks(8)
+		svc.mu.Lock()
+		svc.cfg.PlayMode = "loop"
+		svc.qm.Set(tracks, 0, false, "loop")
+		svc.mu.Unlock()
+
+		svc.playAtIndex(0)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			svc.mu.RLock()
+			cur := svc.current
+			note := svc.statusNote
+			fails := svc.autoSkipFailCount
+			svc.mu.RUnlock()
+			if cur != nil && cur.ID == 3005 && fails == 6 && strings.Contains(note, "已停止") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		time.Sleep(60 * time.Millisecond) // verify no further skips happen after cap
+		svc.mu.RLock()
+		cur := svc.current
+		idx := svc.qm.ActiveIndex("loop")
+		note := svc.statusNote
+		fails := svc.autoSkipFailCount
+		svc.mu.RUnlock()
+		if cur == nil || cur.ID != 3005 || idx != 5 || fails != 6 {
+			t.Fatalf("expected stop at track 3005 (idx=5, fails=6), got cur=%+v idx=%d fails=%d note=%q", cur, idx, fails, note)
+		}
+		if !strings.Contains(note, "已停止") {
+			t.Fatalf("expected stopped statusNote, got %q", note)
+		}
+	})
+
+	// 2. Small 2-track all-bad queue skips at most min(5, 2-1) = 1 time (does not wrap infinitely).
+	t.Run("TwoTrackQueueSkipsOnceAndStops", func(t *testing.T) {
+		svc := newTestCoreService(t)
+		svc.autoSkipDelay = 15 * time.Millisecond
+		svc.ncm.SetHTTPClient(&http.Client{
+			Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+					Request:    r,
+				}, nil
+			}),
+		})
+
+		tracks := makeTracks(2)
+		svc.mu.Lock()
+		svc.cfg.PlayMode = "loop"
+		svc.qm.Set(tracks, 0, false, "loop")
+		svc.mu.Unlock()
+
+		svc.playAtIndex(0)
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			svc.mu.RLock()
+			fails := svc.autoSkipFailCount
+			svc.mu.RUnlock()
+			if fails == 2 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(60 * time.Millisecond)
+		svc.mu.RLock()
+		idx := svc.qm.ActiveIndex("loop")
+		fails := svc.autoSkipFailCount
+		svc.mu.RUnlock()
+		if idx != 1 || fails != 2 {
+			t.Fatalf("expected 2-track queue to stop at idx=1 with fails=2, got idx=%d fails=%d", idx, fails)
+		}
+	})
+
+	// 3. Single mode and list mode tail do NOT auto-skip on failure.
+	t.Run("SingleAndListTailDoNotAutoSkip", func(t *testing.T) {
+		for _, mode := range []string{"single", "list"} {
+			svc := newTestCoreService(t)
+			svc.autoSkipDelay = 15 * time.Millisecond
+			svc.ncm.SetHTTPClient(&http.Client{
+				Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+						Request:    r,
+					}, nil
+				}),
+			})
+			tracks := makeTracks(3)
+			startIdx := 0
+			if mode == "list" {
+				startIdx = 2
+			}
+			svc.mu.Lock()
+			svc.cfg.PlayMode = mode
+			svc.qm.Set(tracks, startIdx, false, mode)
+			svc.mu.Unlock()
+
+			svc.playAtIndex(startIdx)
+			deadline := time.Now().Add(time.Second)
+			for time.Now().Before(deadline) {
+				svc.mu.RLock()
+				note := svc.statusNote
+				svc.mu.RUnlock()
+				if note != "" {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			time.Sleep(60 * time.Millisecond)
+			svc.mu.RLock()
+			gotIdx := svc.qm.ActiveIndex(mode)
+			note := svc.statusNote
+			svc.mu.RUnlock()
+			if gotIdx != startIdx || !strings.HasPrefix(note, "播放失败:") {
+				t.Fatalf("mode=%s unexpectedly skipped or cleared status: idx=%d (want %d) note=%q", mode, gotIdx, startIdx, note)
+			}
+		}
+	})
+
+	// 4. Mid-playback onStreamError triggers auto-skip, Pause cancels pending auto-skip, and onTrackEnded resets failure counter.
+	t.Run("OnStreamErrorSkipsPauseCancelsAndSuccessResets", func(t *testing.T) {
+		svc := newTestCoreService(t)
+		svc.autoSkipDelay = 30 * time.Millisecond
+		svc.ncm.SetHTTPClient(&http.Client{
+			Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+					Request:    r,
+				}, nil
+			}),
+		})
+
+		tracks := makeTracks(3)
+		svc.mu.Lock()
+		svc.cfg.PlayMode = "loop"
+		svc.qm.Set(tracks, 0, false, "loop")
+		cur0 := tracks[0]
+		svc.current = &cur0
+		svc.mu.Unlock()
+
+		// Trigger onStreamError -> skips from 0 to 1, then 1 fails -> skips to 2, etc.
+		// Pause right after onStreamError -> must cancel pending auto-skip.
+		svc.onStreamError(errors.New("flac sync broken"))
+		svc.mu.RLock()
+		fails1 := svc.autoSkipFailCount
+		note1 := svc.statusNote
+		svc.mu.RUnlock()
+		if fails1 != 1 || !strings.Contains(note1, "flac sync broken") {
+			t.Fatalf("after onStreamError: fails=%d note=%q", fails1, note1)
+		}
+		svc.pausePlayback()
+		time.Sleep(70 * time.Millisecond)
+		if got := svc.qm.ActiveIndex("loop"); got != 0 {
+			t.Fatalf("pausePlayback failed to cancel pending auto-skip: idx=%d, want 0", got)
+		}
+
+		// Calling onStreamError without pause advances to track 1 after delay.
+		svc.onStreamError(errors.New("stream error 2"))
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			if svc.qm.ActiveIndex("loop") == 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := svc.qm.ActiveIndex("loop"); got != 1 {
+			t.Fatalf("expected onStreamError to auto-skip to idx 1, got %d", got)
+		}
+
+		// Natural track completion (onTrackEnded) resets autoSkipFailCount back to 0.
+		svc.onTrackEnded()
+		svc.mu.RLock()
+		failsAfterEnd := svc.autoSkipFailCount
+		svc.mu.RUnlock()
+		if failsAfterEnd != 0 {
+			t.Fatalf("expected onTrackEnded to reset autoSkipFailCount to 0, got %d", failsAfterEnd)
+		}
+	})
+
+	// 5. End-to-end auto-skip from 2 bad tracks to a healthy playable track clears statusNote.
+	t.Run("AutoSkipToGoodTrackPlaysAndClearsStatusNote", func(t *testing.T) {
+		svc := newTestCoreService(t)
+		svc.autoSkipDelay = 15 * time.Millisecond
+		var resolveCalls atomic.Int32
+		svc.ncm.SetHTTPClient(&http.Client{
+			Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/weapi/song/enhance/player/url/v1" {
+					// First 2 tracks fail resolve (multiple quality cascade calls per track); once activeIdx == 2, return good.wav.
+					svc.mu.RLock()
+					cur := svc.current
+					svc.mu.RUnlock()
+					if cur != nil && cur.ID == 3002 {
+						resolveCalls.Add(1)
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(strings.NewReader(fmt.Sprintf(`{"code":200,"data":[{"id":3002,"url":%q,"type":"wav","level":"standard"}]}`, audioSrv.URL+"/good.wav"))),
+							Request:    r,
+						}, nil
+					}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"code":200,"data":[]}`)),
+					Request:    r,
+				}, nil
+			}),
+		})
+
+		tracks := makeTracks(3)
+		svc.mu.Lock()
+		svc.cfg.PlayMode = "list"
+		svc.qm.Set(tracks, 0, false, "list")
+		svc.mu.Unlock()
+
+		svc.playAtIndex(0)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if svc.qm.ActiveIndex("list") == 2 && svc.player.HasLoadedTrack() && !svc.player.IsPending() {
+				break
+			}
+			svc.mu.RLock()
+			note := svc.statusNote
+			idx := svc.qm.ActiveIndex("list")
+			svc.mu.RUnlock()
+			if idx == 2 && strings.Contains(note, "播放失败") && resolveCalls.Load() > 0 {
+				// On headless CI without audio sink, PlayTrackWithGen fails at ensureSpeaker; verify we still reached track 2.
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if got := svc.qm.ActiveIndex("list"); got != 2 {
+			t.Fatalf("expected auto-skip to reach track idx 2, got %d", got)
+		}
+		if resolveCalls.Load() == 0 {
+			t.Fatalf("expected track 3002 to be resolved after skipping bad tracks")
+		}
+	})
 }

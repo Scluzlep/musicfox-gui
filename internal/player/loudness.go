@@ -202,13 +202,8 @@ func analyzeFileLoudnessCtx(ctx context.Context, path, ext string) (gainDB, peak
 	}
 	defer f.Close()
 
-	hdr := make([]byte, 64)
-	n, _ := f.Read(hdr)
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return 0, 0, false
-	}
 	hint := strings.TrimPrefix(strings.TrimSpace(ext), ".")
-	formatKind := detectFormat(hdr[:n], hint, path)
+	formatKind, _ := detectFormatFromSeeker(f, hint, path)
 
 	gainDB, peak, _, ok = analyzeReaderLoudnessCtx(ctx, f, formatKind)
 	return gainDB, peak, ok

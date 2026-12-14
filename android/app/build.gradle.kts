@@ -8,11 +8,11 @@ val appVersionName = System.getenv("MUSICFOX_VERSION_NAME")
     ?.trim()
     ?.removePrefix("v")
     ?.takeIf { it.isNotEmpty() }
-    ?: "3.0.2"
+    ?: "3.0.3"
 
 val baseVersionCode = System.getenv("MUSICFOX_VERSION_CODE")
     ?.toIntOrNull()
-    ?: 30002000
+    ?: 30003000
 
 val abiCodeOffsets = mapOf(
     "armeabi-v7a" to 1,

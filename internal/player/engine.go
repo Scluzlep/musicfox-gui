@@ -1,7 +1,6 @@
 package player
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -64,6 +63,10 @@ type audioSink interface {
 	ActiveDeviceID() string
 }
 
+type playbackStateSink interface {
+	SetPlaybackActive(active bool)
+}
+
 type speakerSink struct {
 	deviceID string
 }
@@ -122,6 +125,7 @@ type Engine struct {
 	analyzeCtx      context.Context
 	analyzeCancel   context.CancelFunc
 	analyzeWg       sync.WaitGroup
+	cleanupWg       sync.WaitGroup
 
 	pending       bool
 	pendingPaused bool
@@ -476,6 +480,15 @@ func (e *Engine) PreparePlay(fallbackDurationMs int64) uint64 {
 
 // PreparePlayAt behaves like PreparePlay and records an initial seek offset (in ms) applied before decoding starts.
 func (e *Engine) PreparePlayAt(fallbackDurationMs, initialSeekMs int64) uint64 {
+	myGen, cleanup := e.PreparePlayAtAsync(fallbackDurationMs, initialSeekMs)
+	cleanup()
+	return myGen
+}
+
+// PreparePlayAtAsync increments the playback generation and detaches any previous track
+// without blocking on slow stream/sink cleanup. Callers must run the returned cleanup
+// function outside any outer service locks.
+func (e *Engine) PreparePlayAtAsync(fallbackDurationMs, initialSeekMs int64) (uint64, func()) {
 	if initialSeekMs < 0 {
 		initialSeekMs = 0
 	}
@@ -489,8 +502,22 @@ func (e *Engine) PreparePlayAt(fallbackDurationMs, initialSeekMs int64) uint64 {
 	e.durationMs = fallbackDurationMs
 	e.mu.Unlock()
 
-	e.cleanupDetached(prev)
-	return myGen
+	if prev.cancelDL != nil {
+		prev.cancelDL()
+	}
+	if prev.pendingCancel != nil {
+		prev.pendingCancel()
+	}
+	if prev.pcmBuf != nil {
+		prev.pcmBuf.SignalStop()
+	}
+
+	var once sync.Once
+	return myGen, func() {
+		once.Do(func() {
+			e.cleanupDetached(prev)
+		})
+	}
 }
 
 // HasLoadedTrack reports whether a track is buffering or actively loaded into the player.
@@ -520,15 +547,27 @@ func (e *Engine) PlayTrack(trackID int64, quality string, fallbackDurationMs int
 
 // PlayTrackWithGen plays an audio track bound to a generation prepared by PreparePlay.
 func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, fallbackDurationMs int64, resolve func(ctx context.Context) (protocol.ResolvedStream, error)) error {
-	ctx, cancel := context.WithCancel(context.Background())
+	return e.playTrackWithGen(myGen, trackID, quality, fallbackDurationMs, false, func(ctx context.Context, _ string) (protocol.ResolvedStream, error) {
+		return resolve(ctx)
+	})
+}
 
+// PlayTrackWithGenAndFallback plays an audio track bound to myGen and falls back
+// once to "standard" quality if decoding a higher-quality online stream fails.
+func (e *Engine) PlayTrackWithGenAndFallback(myGen uint64, trackID int64, quality string, fallbackDurationMs int64, resolve func(ctx context.Context, quality string) (protocol.ResolvedStream, error)) error {
+	return e.playTrackWithGen(myGen, trackID, quality, fallbackDurationMs, true, resolve)
+}
+
+func isStandardQuality(q string) bool {
+	return strings.EqualFold(strings.TrimSpace(q), "standard")
+}
+
+func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, fallbackDurationMs int64, allowFallback bool, resolve func(ctx context.Context, quality string) (protocol.ResolvedStream, error)) error {
 	e.mu.Lock()
-	if myGen == 0 || e.gen.Load() != myGen {
+	if myGen == 0 || e.closed || e.gen.Load() != myGen {
 		e.mu.Unlock()
-		cancel()
 		return nil
 	}
-	e.pendingCancel = cancel
 	volLevel := e.volumeLevel
 	if e.durationMs <= 0 && fallbackDurationMs > 0 {
 		e.durationMs = fallbackDurationMs
@@ -536,304 +575,372 @@ func (e *Engine) PlayTrackWithGen(myGen uint64, trackID int64, quality string, f
 	e.mu.Unlock()
 
 	if err := e.ensureSpeaker(); err != nil {
-		cancel()
 		e.clearPendingIfGen(myGen)
 		return err
 	}
 
-	tryCached := func(cachedPath string) (bool, error) {
-		if e.gen.Load() != myGen {
+	attemptPlay := func(targetQuality string, isFallback bool) (retryStandard bool, err error) {
+		ctx, cancel := context.WithCancel(context.Background())
+
+		e.mu.Lock()
+		if e.closed || e.gen.Load() != myGen {
+			e.mu.Unlock()
 			cancel()
-			e.clearPendingIfGen(myGen)
-			return true, nil
-		}
-		f, err := os.Open(cachedPath)
-		if err != nil {
 			return false, nil
 		}
-		e.cache.AcquireActive(cachedPath)
-		hdr := make([]byte, 64)
-		n, _ := f.Read(hdr)
-		_, _ = f.Seek(0, io.SeekStart)
-		formatKind := detectFormat(hdr[:n], strings.TrimPrefix(filepath.Ext(cachedPath), "."), cachedPath)
-		decoded, format, decErr := decodeAudioReader(formatKind, f)
-		if decErr == nil {
-			cancel()
-			initLoud, hasInitLoud := e.cache.GetLoudness(trackID)
-			if startErr := e.startDecodedWithLoudness(nil, myGen, f, nil, cachedPath, decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); startErr != nil {
-				return true, startErr
-			}
-			if !hasInitLoud && trackID > 0 {
-				e.startAnalyzeCachedTrack(myGen, trackID, cachedPath, formatKind)
-			}
-			return true, nil
-		}
-		_ = f.Close()
-		e.cache.ReleaseActive(cachedPath)
-		e.cache.Invalidate(cachedPath)
-		return false, nil
-	}
+		e.pendingCancel = cancel
+		e.mu.Unlock()
 
-	if cachedPath, ok := e.cache.Lookup(trackID, quality); ok {
-		if handled, err := tryCached(cachedPath); handled {
-			if err == nil {
-				e.notifyDownloadComplete(myGen)
+		tryCached := func(cachedPath string) (bool, error) {
+			if e.gen.Load() != myGen {
+				cancel()
+				e.clearPendingIfGen(myGen)
+				return true, nil
 			}
-			return err
-		}
-	}
-	if cachedPath, ok := e.cache.LookupResolved(trackID, quality); ok {
-		if handled, err := tryCached(cachedPath); handled {
-			if err == nil {
-				e.notifyDownloadComplete(myGen)
+			f, err := os.Open(cachedPath)
+			if err != nil {
+				return false, nil
 			}
-			return err
+			e.cache.AcquireActive(cachedPath)
+			formatKind, _ := detectFormatFromSeeker(f, strings.TrimPrefix(filepath.Ext(cachedPath), "."), cachedPath)
+			decoded, format, decErr := decodeAudioReader(formatKind, f)
+			if decErr == nil {
+				cancel()
+				initLoud, hasInitLoud := e.cache.GetLoudness(trackID)
+				if startErr := e.startDecodedWithLoudness(nil, myGen, f, nil, cachedPath, decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); startErr != nil {
+					return true, startErr
+				}
+				if !hasInitLoud && trackID > 0 {
+					e.startAnalyzeCachedTrack(myGen, trackID, cachedPath, formatKind)
+				}
+				return true, nil
+			}
+			_ = f.Close()
+			e.cache.ReleaseActive(cachedPath)
+			e.cache.Invalidate(cachedPath)
+			return false, nil
 		}
-	}
 
-	if e.gen.Load() != myGen {
-		cancel()
-		e.clearPendingIfGen(myGen)
-		return nil
-	}
-
-	stream, err := resolve(ctx)
-	if err != nil {
-		cancel()
-		e.clearPendingIfGen(myGen)
-		if e.gen.Load() != myGen {
-			return nil
-		}
-		return err
-	}
-	if e.gen.Load() != myGen {
-		cancel()
-		e.clearPendingIfGen(myGen)
-		return nil
-	}
-
-	cacheQuality := strings.TrimSpace(stream.ActualQuality)
-	if cacheQuality == "" {
-		cacheQuality = quality
-	}
-	var initLoud LoudnessInfo
-	var hasInitLoud bool
-	if stream.HasLoudness {
-		initLoud = LoudnessInfo{GainDB: stream.GainDB, Peak: stream.Peak}
-		hasInitLoud = true
-		e.cache.SaveLoudness(trackID, stream.GainDB, stream.Peak)
-	} else if trackID > 0 {
-		if info, ok := e.cache.GetLoudness(trackID); ok {
-			initLoud = info
-			hasInitLoud = true
-		}
-	}
-	if !stream.IsTrial {
-		e.cache.RememberTier(trackID, quality, cacheQuality)
-	}
-	if !stream.IsTrial && cacheQuality != quality {
-		if cachedPath, ok := e.cache.Lookup(trackID, cacheQuality); ok {
+		if cachedPath, ok := e.cache.Lookup(trackID, targetQuality); ok {
 			if handled, err := tryCached(cachedPath); handled {
 				if err == nil {
 					e.notifyDownloadComplete(myGen)
 				}
-				return err
+				return false, err
 			}
 		}
-	}
+		if cachedPath, ok := e.cache.LookupResolved(trackID, targetQuality); ok {
+			if handled, err := tryCached(cachedPath); handled {
+				if err == nil {
+					e.notifyDownloadComplete(myGen)
+				}
+				return false, err
+			}
+		}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, stream.URL, nil)
-	if err != nil {
-		cancel()
-		e.clearPendingIfGen(myGen)
-		return err
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
-	resp, err := e.httpClient.Do(req)
-	if err != nil {
-		cancel()
-		e.clearPendingIfGen(myGen)
 		if e.gen.Load() != myGen {
-			return nil
-		}
-		return err
-	}
-	if resp.StatusCode >= 400 {
-		resp.Body.Close()
-		cancel()
-		e.clearPendingIfGen(myGen)
-		return fmt.Errorf("audio download http %d", resp.StatusCode)
-	}
-
-	tmpFile, cacheDir, stem, err := e.cache.PrepareTemp(trackID, cacheQuality)
-	if err != nil {
-		resp.Body.Close()
-		cancel()
-		e.clearPendingIfGen(myGen)
-		return err
-	}
-	pf := newProgressiveFileFromFile(tmpFile, resp.ContentLength)
-	pf.fallbackDurationMs = fallbackDurationMs
-	pf.deferComplete = true
-	if stem != "" {
-		pf.onAbort = e.cache.ReleaseActive
-	}
-	pf.onComplete = func() {
-		e.notifyDownloadComplete(myGen)
-		if hasInitLoud {
-			return
-		}
-		fmtKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
-		e.analyzeDownloadedPF(myGen, trackID, pf, fmtKind, fallbackDurationMs, !stream.IsTrial)
-	}
-
-	e.mu.Lock()
-	if e.gen.Load() != myGen {
-		e.mu.Unlock()
-		resp.Body.Close()
-		cancel()
-		_ = pf.Close()
-		return nil
-	}
-	e.pendingFile = pf
-	e.mu.Unlock()
-
-	go func() {
-		defer resp.Body.Close()
-		pf.consumeWithCancel(ctx, cancel, resp.Body)
-	}()
-
-	// Wait until enough header bytes are buffered or EOF/error occurs.
-	if err := pf.waitForBytes(ctx, 96*1024); err != nil {
-		cancel()
-		_ = pf.Close()
-		e.clearPendingIfGen(myGen)
-		if e.gen.Load() != myGen {
-			return nil
-		}
-		return err
-	}
-
-	if e.gen.Load() != myGen {
-		cancel()
-		_ = pf.Close()
-		return nil
-	}
-
-	// Give high-bitrate lossless/Hi-Res streams up to 1.5s to accumulate a 512 KB initial cushion.
-	if isHighBitrateQuality(cacheQuality) && !pf.isEOF() {
-		if err := pf.waitForBytesTimeout(ctx, 512*1024, 1500*time.Millisecond); err != nil && ctx.Err() != nil {
 			cancel()
-			_ = pf.Close()
+			e.clearPendingIfGen(myGen)
+			return false, nil
+		}
+
+		stream, err := resolve(ctx, targetQuality)
+		if err != nil {
+			cancel()
 			e.clearPendingIfGen(myGen)
 			if e.gen.Load() != myGen {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
 		if e.gen.Load() != myGen {
 			cancel()
-			_ = pf.Close()
-			return nil
+			e.clearPendingIfGen(myGen)
+			return false, nil
 		}
-	}
 
-	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
-	var cacheTarget string
-	var onCommit func(tmpPath, targetDir, targetPath string)
-	if !stream.IsTrial && stem != "" && cacheDir != "" {
-		cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
-		onCommit = e.cache.CommitTemp
-	}
-	pf.markHeaderConfigured(formatKind, cacheDir, cacheTarget, onCommit)
-
-	e.mu.Lock()
-	initSeekMs := e.pendingSeekMs
-	waitDur := e.seekWaitTimeout
-	e.mu.Unlock()
-	if waitDur <= 0 {
-		waitDur = 8 * time.Second
-	}
-	if initSeekMs > 0 && !pf.isEOF() {
-		if formatKind == "mp3" || formatKind == "ogg" {
-			pf.waitForSeek(waitDur, 0, true, func() bool {
-				return e.gen.Load() == myGen && ctx.Err() == nil
-			})
-		} else {
-			total, _, _, _, _ := pf.progress()
-			needEOF := total <= 0 || fallbackDurationMs <= 0
-			var targetBytes int64
-			if !needEOF {
-				targetBytes = (total*initSeekMs)/fallbackDurationMs + 128*1024
-				if targetBytes > total {
-					targetBytes = total
+		cacheQuality := strings.TrimSpace(stream.ActualQuality)
+		if cacheQuality == "" {
+			cacheQuality = targetQuality
+		}
+		var initLoud LoudnessInfo
+		var hasInitLoud bool
+		if stream.HasLoudness {
+			initLoud = LoudnessInfo{GainDB: stream.GainDB, Peak: stream.Peak}
+			hasInitLoud = true
+			e.cache.SaveLoudness(trackID, stream.GainDB, stream.Peak)
+		} else if trackID > 0 {
+			if info, ok := e.cache.GetLoudness(trackID); ok {
+				initLoud = info
+				hasInitLoud = true
+			}
+		}
+		if !stream.IsTrial && cacheQuality != targetQuality {
+			if cachedPath, ok := e.cache.Lookup(trackID, cacheQuality); ok {
+				if handled, err := tryCached(cachedPath); handled {
+					if err == nil {
+						if !stream.IsTrial {
+							e.cache.RememberTier(trackID, quality, cacheQuality)
+						}
+						e.notifyDownloadComplete(myGen)
+					}
+					return false, err
 				}
 			}
-			pf.waitForSeek(waitDur, targetBytes, needEOF, func() bool {
-				return e.gen.Load() == myGen && ctx.Err() == nil
-			})
 		}
-		if e.gen.Load() != myGen || ctx.Err() != nil {
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, stream.URL, nil)
+		if err != nil {
+			cancel()
+			e.clearPendingIfGen(myGen)
+			return false, err
+		}
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+		resp, err := e.httpClient.Do(req)
+		if err != nil {
+			cancel()
+			e.clearPendingIfGen(myGen)
+			if e.gen.Load() != myGen {
+				return false, nil
+			}
+			return false, err
+		}
+		if resp.StatusCode >= 400 {
+			resp.Body.Close()
+			cancel()
+			e.clearPendingIfGen(myGen)
+			return false, fmt.Errorf("audio download http %d", resp.StatusCode)
+		}
+
+		tmpFile, cacheDir, stem, err := e.cache.PrepareTemp(trackID, cacheQuality)
+		if err != nil {
+			resp.Body.Close()
+			cancel()
+			e.clearPendingIfGen(myGen)
+			return false, err
+		}
+		pf := newProgressiveFileFromFile(tmpFile, resp.ContentLength)
+		pf.fallbackDurationMs = fallbackDurationMs
+		pf.deferComplete = true
+		if stem != "" {
+			pf.onAbort = e.cache.ReleaseActive
+		}
+		pf.onComplete = func() {
+			e.notifyDownloadComplete(myGen)
+			if hasInitLoud {
+				return
+			}
+			pf.mu.Lock()
+			fmtKind := pf.formatKind
+			pf.mu.Unlock()
+			if fmtKind == "" {
+				fmtKind = detectFormatFromPF(e.analyzeCtx, pf, stream.Ext, stream.URL)
+			}
+			e.analyzeDownloadedPF(myGen, trackID, pf, fmtKind, fallbackDurationMs, !stream.IsTrial)
+		}
+
+		e.mu.Lock()
+		if e.gen.Load() != myGen {
+			e.mu.Unlock()
+			resp.Body.Close()
 			cancel()
 			_ = pf.Close()
-			e.clearPendingIfGen(myGen)
-			return nil
+			return false, nil
 		}
-	}
+		e.pendingFile = pf
+		e.mu.Unlock()
 
-	var decoded beep.StreamSeekCloser
-	var format beep.Format
-	if (formatKind == "mp3" || formatKind == "ogg") && !pf.isEOF() {
-		seqView := &progressiveSeqView{pf: pf}
-		dec, fmtInfo, decErr := decodeAudioReader(formatKind, seqView)
-		if decErr != nil {
+		go func() {
+			defer resp.Body.Close()
+			pf.consumeWithCancel(ctx, cancel, resp.Body)
+		}()
+
+		// Wait until enough header bytes are buffered or EOF/error occurs.
+		if err := pf.waitForBytes(ctx, 96*1024); err != nil {
 			cancel()
 			_ = pf.Close()
 			e.clearPendingIfGen(myGen)
 			if e.gen.Load() != myGen {
-				return nil
+				return false, nil
 			}
-			return fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+			return false, err
 		}
-		decoded = &progressiveStreamWrapper{
-			formatKind:         formatKind,
-			pf:                 pf,
-			format:             fmtInfo,
-			fallbackDurationMs: fallbackDurationMs,
-			cur:                dec,
-		}
-		format = fmtInfo
-	} else {
-		_, _ = pf.Seek(0, io.SeekStart)
-		dec, fmtInfo, decErr := decodeAudioReader(formatKind, pf)
-		if decErr != nil {
+
+		if e.gen.Load() != myGen {
 			cancel()
 			_ = pf.Close()
-			e.clearPendingIfGen(myGen)
-			if e.gen.Load() != myGen {
-				return nil
-			}
-			return fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+			return false, nil
 		}
-		decoded = dec
-		format = fmtInfo
+
+		// Give high-bitrate lossless/Hi-Res streams up to 1.5s to accumulate a 512 KB initial cushion.
+		if isHighBitrateQuality(cacheQuality) && !pf.isEOF() {
+			if err := pf.waitForBytesTimeout(ctx, 512*1024, 1500*time.Millisecond); err != nil && ctx.Err() != nil {
+				cancel()
+				_ = pf.Close()
+				e.clearPendingIfGen(myGen)
+				if e.gen.Load() != myGen {
+					return false, nil
+				}
+				return false, err
+			}
+			if e.gen.Load() != myGen {
+				cancel()
+				_ = pf.Close()
+				return false, nil
+			}
+		}
+
+		formatKind := detectFormatFromPF(ctx, pf, stream.Ext, stream.URL)
+		var cacheTarget string
+		var onCommit func(tmpPath, targetDir, targetPath string)
+		if !stream.IsTrial && stem != "" && cacheDir != "" {
+			cacheTarget = filepath.Join(cacheDir, stem+"."+formatKind)
+			onCommit = e.cache.CommitTemp
+		}
+
+		e.mu.Lock()
+		initSeekMs := e.pendingSeekMs
+		waitDur := e.seekWaitTimeout
+		e.mu.Unlock()
+		if waitDur <= 0 {
+			waitDur = 8 * time.Second
+		}
+		if initSeekMs > 0 && !pf.isEOF() {
+			if formatKind == "mp3" || formatKind == "ogg" {
+				pf.waitForSeek(waitDur, 0, true, func() bool {
+					return e.gen.Load() == myGen && ctx.Err() == nil
+				})
+			} else {
+				total, _, _, _, _ := pf.progress()
+				needEOF := total <= 0 || fallbackDurationMs <= 0
+				var targetBytes int64
+				if !needEOF {
+					targetBytes = (total*initSeekMs)/fallbackDurationMs + 128*1024
+					if targetBytes > total {
+						targetBytes = total
+					}
+				}
+				pf.waitForSeek(waitDur, targetBytes, needEOF, func() bool {
+					return e.gen.Load() == myGen && ctx.Err() == nil
+				})
+			}
+			if e.gen.Load() != myGen || ctx.Err() != nil {
+				cancel()
+				_ = pf.Close()
+				e.clearPendingIfGen(myGen)
+				return false, nil
+			}
+		}
+
+		var decoded beep.StreamSeekCloser
+		var format beep.Format
+		if (formatKind == "mp3" || formatKind == "ogg") && !pf.isEOF() {
+			seqView := &progressiveSeqView{pf: pf}
+			dec, fmtInfo, decErr := decodeAudioReader(formatKind, seqView)
+			if decErr != nil {
+				pf.disableCommit()
+				cancel()
+				_ = pf.Close()
+				if e.gen.Load() != myGen {
+					e.clearPendingIfGen(myGen)
+					return false, nil
+				}
+				canFallback := allowFallback && !isFallback && !isStandardQuality(targetQuality) && !isStandardQuality(cacheQuality)
+				if canFallback {
+					e.mu.Lock()
+					if e.gen.Load() == myGen {
+						e.pendingFile = nil
+						e.pendingCancel = nil
+					}
+					e.mu.Unlock()
+					return true, fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+				}
+				e.clearPendingIfGen(myGen)
+				return false, fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+			}
+			decoded = &progressiveStreamWrapper{
+				formatKind:         formatKind,
+				pf:                 pf,
+				format:             fmtInfo,
+				fallbackDurationMs: fallbackDurationMs,
+				cur:                dec,
+			}
+			format = fmtInfo
+		} else {
+			_, _ = pf.Seek(0, io.SeekStart)
+			dec, fmtInfo, decErr := decodeAudioReader(formatKind, pf)
+			if decErr != nil {
+				pf.disableCommit()
+				cancel()
+				_ = pf.Close()
+				if e.gen.Load() != myGen {
+					e.clearPendingIfGen(myGen)
+					return false, nil
+				}
+				canFallback := allowFallback && !isFallback && !isStandardQuality(targetQuality) && !isStandardQuality(cacheQuality)
+				if canFallback {
+					e.mu.Lock()
+					if e.gen.Load() == myGen {
+						e.pendingFile = nil
+						e.pendingCancel = nil
+					}
+					e.mu.Unlock()
+					return true, fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+				}
+				e.clearPendingIfGen(myGen)
+				return false, fmt.Errorf("decode %s failed: %w", formatKind, decErr)
+			}
+			decoded = dec
+			format = fmtInfo
+		}
+
+		if !stream.IsTrial {
+			e.cache.RememberTier(trackID, quality, cacheQuality)
+		}
+		pf.markHeaderConfigured(formatKind, cacheDir, cacheTarget, onCommit)
+		return false, e.startDecodedWithLoudness(cancel, myGen, pf, pf, "", decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud)
 	}
 
-	return e.startDecodedWithLoudness(cancel, myGen, pf, pf, "", decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud)
+	retryStd, err := attemptPlay(quality, false)
+	if retryStd && e.gen.Load() == myGen {
+		_, fbErr := attemptPlay("standard", true)
+		return fbErr
+	}
+	return err
 }
 
 func decodeAudioReader(formatKind string, r io.ReadCloser) (beep.StreamSeekCloser, beep.Format, error) {
 	switch formatKind {
 	case "flac":
-		return flac.Decode(r)
+		clean, err := skipID3v2Reader(r)
+		if err != nil {
+			return nil, beep.Format{}, err
+		}
+		return flac.Decode(clean)
 	case "ogg":
-		return vorbis.Decode(r)
+		clean, err := skipID3v2Reader(r)
+		if err != nil {
+			return nil, beep.Format{}, err
+		}
+		return vorbis.Decode(clean)
 	case "wav":
-		return wav.Decode(r)
+		clean, err := skipID3v2Reader(r)
+		if err != nil {
+			return nil, beep.Format{}, err
+		}
+		return wav.Decode(clean)
 	case "m4a", "aac":
-		return decodeM4A(r)
+		clean, err := skipID3v2Reader(r)
+		if err != nil {
+			return nil, beep.Format{}, err
+		}
+		return decodeM4A(clean)
 	default:
-		return mp3.Decode(r)
+		clean, err := alignMP3Reader(r)
+		if err != nil {
+			return nil, beep.Format{}, err
+		}
+		return mp3.Decode(clean)
 	}
 }
 
@@ -908,7 +1015,7 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 	defer e.speakerOpMu.Unlock()
 
 	e.mu.Lock()
-	if e.gen.Load() != myGen || e.sink == nil {
+	if e.closed || e.gen.Load() != myGen || e.sink == nil {
 		e.mu.Unlock()
 		pcmBuf.SignalStop()
 		if cancel != nil {
@@ -968,17 +1075,41 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 	errCb := e.onStreamError
 	e.mu.Unlock()
 
+	sink.Clear()
+	if ps, ok := sink.(playbackStateSink); ok {
+		ps.SetPlaybackActive(!paused)
+	}
 	sink.Play(beep.Seq(ctrl, beep.Callback(func() {
 		if e.gen.Load() != myGen {
 			return
 		}
 		e.playing.Store(false)
-		streamErr := decoded.Err()
-		if streamErr == nil && pf != nil {
-			streamErr = pf.streamErr()
+		if ps, ok := sink.(playbackStateSink); ok {
+			ps.SetPlaybackActive(false)
+		}
+		decErr := decoded.Err()
+		var dlErr error
+		if pf != nil {
+			dlErr = pf.streamErr()
+		}
+		streamErr := decErr
+		if streamErr == nil {
+			streamErr = dlErr
 		}
 		if streamErr != nil {
+			playedMs := pcmBuf.PlayedMs()
+			e.mu.Lock()
+			eDurMs := e.durationMs
+			e.mu.Unlock()
+			if eDurMs <= 0 {
+				eDurMs = fallbackDurationMs
+			}
+			durMs := pcmBuf.DurationMs(eDurMs)
+			nearEnd := isNearEndDecodeError(playedMs, durMs, decErr, dlErr)
 			go func() {
+				if nearEnd && pf != nil {
+					pf.disableCommit()
+				}
 				e.mu.Lock()
 				var d detachedState
 				hasDetached := false
@@ -993,6 +1124,12 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 				if cachePath != "" {
 					e.cache.Invalidate(cachePath)
 				}
+				if nearEnd {
+					if hasDetached && cb != nil {
+						cb()
+					}
+					return
+				}
 				if errCb != nil {
 					errCb(streamErr)
 				}
@@ -1005,6 +1142,16 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 	})))
 
 	return nil
+}
+
+func isNearEndDecodeError(playedMs, durMs int64, decErr, dlErr error) bool {
+	if decErr == nil || dlErr != nil || durMs <= 0 || playedMs <= 0 {
+		return false
+	}
+	if playedMs*100 >= durMs*95 {
+		return true
+	}
+	return durMs >= 10_000 && playedMs >= durMs-3000
 }
 
 func pfClosedByCloser(pf *progressiveFile, closer io.Closer) bool {
@@ -1045,6 +1192,9 @@ func (e *Engine) Pause() {
 		sink.Lock()
 		if e.gen.Load() == curGen {
 			ctrl.Paused = true
+			if ps, ok := sink.(playbackStateSink); ok {
+				ps.SetPlaybackActive(false)
+			}
 		}
 		sink.Unlock()
 	}
@@ -1066,6 +1216,9 @@ func (e *Engine) Resume() {
 		sink.Lock()
 		if e.gen.Load() == curGen {
 			ctrl.Paused = false
+			if ps, ok := sink.(playbackStateSink); ok {
+				ps.SetPlaybackActive(true)
+			}
 		}
 		sink.Unlock()
 	}
@@ -1174,6 +1327,15 @@ func (e *Engine) SeekMs(ms int64) error {
 	}
 
 	if oldBuf != nil {
+		if vol != nil {
+			sink.Lock()
+			if e.gen.Load() != curGen {
+				sink.Unlock()
+				return nil
+			}
+			vol.Streamer = seekHoldStreamer{}
+			sink.Unlock()
+		}
 		oldBuf.StopLoop()
 	}
 
@@ -1288,6 +1450,7 @@ func (e *Engine) Close() {
 		cancelAnalyze()
 	}
 	e.analyzeWg.Wait()
+	e.cleanupWg.Wait()
 	e.speakerOpMu.Lock()
 	e.mu.Lock()
 	sink := e.sink
@@ -1332,6 +1495,9 @@ func (e *Engine) detachLocked() detachedState {
 }
 
 func (e *Engine) cleanupDetached(d detachedState) {
+	e.cleanupWg.Add(1)
+	defer e.cleanupWg.Done()
+
 	if d.cancelDL != nil {
 		d.cancelDL()
 	}
@@ -1359,7 +1525,15 @@ func (e *Engine) cleanupDetached(d detachedState) {
 	}
 	if d.sink != nil {
 		e.speakerOpMu.Lock()
-		d.sink.Clear()
+		e.mu.Lock()
+		clearSink := !e.closed && e.sink == d.sink && e.ctrl == nil
+		e.mu.Unlock()
+		if clearSink {
+			d.sink.Clear()
+			if ps, ok := d.sink.(playbackStateSink); ok {
+				ps.SetPlaybackActive(false)
+			}
+		}
 		e.speakerOpMu.Unlock()
 	}
 	if d.streamer != nil {
@@ -1367,50 +1541,14 @@ func (e *Engine) cleanupDetached(d detachedState) {
 	}
 }
 
-func detectFormat(hdr []byte, extHint, rawURL string) string {
-	if len(hdr) >= 8 && bytes.Equal(hdr[4:8], []byte("ftyp")) {
-		return "m4a"
-	}
-	if len(hdr) >= 4 {
-		if bytes.HasPrefix(hdr, []byte("fLaC")) {
-			return "flac"
-		}
-		if bytes.HasPrefix(hdr, []byte("OggS")) {
-			return "ogg"
-		}
-		if bytes.HasPrefix(hdr, []byte("RIFF")) {
-			return "wav"
-		}
-		if bytes.HasPrefix(hdr, []byte("ID3")) {
-			return "mp3"
-		}
-	}
-	if len(hdr) >= 2 && hdr[0] == 0xFF && (hdr[1]&0xF6) == 0xF0 {
-		return "aac"
-	}
-	hint := strings.ToLower(strings.TrimSpace(extHint))
-	switch hint {
-	case "flac", "ogg", "wav", "mp3", "m4a", "aac":
-		return hint
-	case "mp4":
-		return "m4a"
-	}
-	lowerURL := strings.ToLower(rawURL)
-	switch {
-	case strings.Contains(lowerURL, ".flac"):
-		return "flac"
-	case strings.Contains(lowerURL, ".m4a"), strings.Contains(lowerURL, ".mp4"):
-		return "m4a"
-	case strings.Contains(lowerURL, ".aac"):
-		return "aac"
-	case strings.Contains(lowerURL, ".ogg"):
-		return "ogg"
-	case strings.Contains(lowerURL, ".wav"):
-		return "wav"
-	default:
-		return "mp3"
-	}
+type seekHoldStreamer struct{}
+
+func (seekHoldStreamer) Stream(samples [][2]float64) (int, bool) {
+	clear(samples)
+	return len(samples), true
 }
+
+func (seekHoldStreamer) Err() error { return nil }
 
 var errStreamBuffering = errors.New("stream still buffering")
 
@@ -2096,6 +2234,48 @@ func (p *progressiveFile) waitForSeek(timeout time.Duration, minBytes int64, nee
 	}
 }
 
+func (p *progressiveFile) writtenBytes() int64 {
+	p.mu.Lock()
+	w := p.written
+	p.mu.Unlock()
+	return w
+}
+
+func (p *progressiveFile) readAtNonBlocking(dst []byte, off int64) (int, error) {
+	if off < 0 || len(dst) == 0 {
+		return 0, nil
+	}
+	p.mu.Lock()
+	rf := p.readFile
+	if rf == nil {
+		rf = p.file
+	}
+	if p.closed || rf == nil || off >= p.written {
+		p.mu.Unlock()
+		return 0, io.EOF
+	}
+	avail := p.written - off
+	toRead := len(dst)
+	if int64(toRead) > avail {
+		toRead = int(avail)
+	}
+	p.activeIO++
+	p.mu.Unlock()
+
+	n, err := rf.ReadAt(dst[:toRead], off)
+
+	p.mu.Lock()
+	p.activeIO--
+	if p.closed && p.activeIO == 0 {
+		p.cond.Broadcast()
+	}
+	p.mu.Unlock()
+	if n > 0 && err == io.EOF {
+		err = nil
+	}
+	return n, err
+}
+
 func (p *progressiveFile) peekHeader() []byte {
 	p.mu.Lock()
 	rf := p.readFile
@@ -2434,7 +2614,15 @@ func (b *asyncPCMBuffer) pushFramesLocked(frames [][2]float64) {
 }
 
 func (b *asyncPCMBuffer) fillLoop() {
-	defer close(b.doneCh)
+	defer func() {
+		b.mu.Lock()
+		if !b.stopped && !b.eof {
+			b.eof = true
+			b.cond.Broadcast()
+		}
+		b.mu.Unlock()
+		close(b.doneCh)
+	}()
 	var chunk [asyncPCMChunkFrames][2]float64
 	for {
 		b.mu.Lock()
@@ -2447,6 +2635,12 @@ func (b *asyncPCMBuffer) fillLoop() {
 			return
 		}
 		if b.pf != nil && !b.pf.waitReadableOrStop(b.stopCh, asyncPCMMinAheadBytes) {
+			b.mu.Lock()
+			if !b.stopped && !b.eof {
+				b.eof = true
+				b.cond.Broadcast()
+			}
+			b.mu.Unlock()
 			return
 		}
 		n, ok := b.src.Stream(chunk[:])
@@ -2470,10 +2664,15 @@ func (b *asyncPCMBuffer) fillLoop() {
 }
 
 func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
+	b.mu.Lock()
+	if b.stopped {
+		b.mu.Unlock()
+		return 0, false
+	}
 	if len(samples) == 0 {
+		b.mu.Unlock()
 		return 0, true
 	}
-	b.mu.Lock()
 	if b.rebuffering {
 		rebuffTarget := b.rebufferFrames
 		if rebuffTarget <= 0 {
@@ -2488,14 +2687,12 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 		b.rebuffering = false
 	}
 	if b.count == 0 {
-		if b.eof {
+		if b.eof || b.stopped {
 			b.mu.Unlock()
 			return 0, false
 		}
-		if !b.stopped {
-			b.rebuffering = true
-			b.cond.Signal()
-		}
+		b.rebuffering = true
+		b.cond.Signal()
 		b.mu.Unlock()
 		clear(samples)
 		return len(samples), true
@@ -2758,7 +2955,7 @@ func (e *Engine) runPrefetch(
 		return
 	}
 
-	formatKind := detectFormat(pf.peekHeader(), stream.Ext, stream.URL)
+	formatKind := detectFormatFromPF(ctx, pf, stream.Ext, stream.URL)
 	pf.markHeaderConfigured(formatKind, cacheDir, filepath.Join(cacheDir, stem+"."+formatKind), e.cache.CommitTemp)
 
 	<-consumeDone

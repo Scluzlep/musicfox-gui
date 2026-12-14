@@ -45,7 +45,12 @@ const (
 	audioCategoryMedia       = 11
 
 	audclntEDeviceInvalidated    = 0x88890004
+	audclntEDeviceInUse          = 0x8889000a
+	audclntEServiceNotRunning    = 0x88890010
 	audclntEResourcesInvalidated = 0x88890026
+
+	wasapiStalledTimeoutThreshold = 2
+	wasapiEventTimeoutThreshold   = 3
 
 	speakerFrontLeft  = 0x1
 	speakerFrontRight = 0x2
@@ -139,6 +144,7 @@ type wasapiSink struct {
 	switchWaiters    []chan error
 	closing          bool
 	activeDeviceID   atomic.Value
+	pausedHint       atomic.Bool
 
 	sampleReadyEvent windows.Handle
 	controlEvent     windows.Handle
@@ -209,6 +215,18 @@ func (s *wasapiSink) Clear() {
 	s.mu.Lock()
 	s.mixer.Clear()
 	s.mu.Unlock()
+	s.pausedHint.Store(false)
+}
+
+func (s *wasapiSink) SetPlaybackActive(active bool) {
+	s.pausedHint.Store(!active)
+}
+
+func (s *wasapiSink) hasActivePlayback() bool {
+	s.mu.Lock()
+	hasStreams := s.mixer.Len() > 0
+	s.mu.Unlock()
+	return hasStreams && !s.pausedHint.Load()
 }
 
 func (s *wasapiSink) ActiveDeviceID() string {
@@ -283,116 +301,213 @@ func (s *wasapiSink) Close() error {
 	return nil
 }
 
+type wasapiTimeoutTracker struct {
+	consecutiveTimeouts  int
+	stalledWriteTimeouts int
+}
+
+func (t *wasapiTimeoutTracker) reset() {
+	t.consecutiveTimeouts = 0
+	t.stalledWriteTimeouts = 0
+}
+
+func (t *wasapiTimeoutTracker) onTimeout(active bool, writeErr error, wroteFrames int) (reopen, release bool) {
+	if !active {
+		t.reset()
+		return false, false
+	}
+	if writeErr != nil {
+		t.reset()
+		if isInvalidatedErr(writeErr) {
+			return true, false
+		}
+		return false, true
+	}
+	t.consecutiveTimeouts++
+	if wroteFrames <= 0 {
+		t.stalledWriteTimeouts++
+	} else {
+		t.stalledWriteTimeouts = 0
+	}
+	if t.stalledWriteTimeouts >= wasapiStalledTimeoutThreshold || t.consecutiveTimeouts >= wasapiEventTimeoutThreshold {
+		t.reset()
+		return true, false
+	}
+	return false, false
+}
+
+type wasapiLoopDriver interface {
+	initThread() error
+	uninitThread()
+	openStream(wantDev string, wantEnh bool) error
+	releaseStream()
+	closeAll()
+	hasStream() bool
+	writeFrames() (int, error)
+	waitActive(timeoutMs uint32) (uint32, error)
+	waitIdle(timeoutMs uint32) (uint32, error)
+	defaultDeviceChanged() bool
+}
+
+type realWASAPILoopDriver struct {
+	sink           *wasapiSink
+	enum           *wasapiIMMDeviceEnumerator
+	client         *wasapiIAudioClient2
+	renderClient   *wasapiIAudioRenderClient
+	bufferFrames   uint32
+	openedDeviceID string
+	handles        []windows.Handle
+}
+
+func (d *realWASAPILoopDriver) initThread() error {
+	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && !errors.Is(err, syscall.Errno(windows.S_FALSE)) {
+		return err
+	}
+	d.handles = []windows.Handle{d.sink.sampleReadyEvent, d.sink.controlEvent}
+	return nil
+}
+
+func (d *realWASAPILoopDriver) uninitThread() {
+	windows.CoUninitialize()
+}
+
+func (d *realWASAPILoopDriver) hasStream() bool {
+	return d.client != nil && d.renderClient != nil
+}
+
+func (d *realWASAPILoopDriver) releaseStream() {
+	if d.client != nil {
+		_ = d.client.Stop()
+	}
+	if d.renderClient != nil {
+		d.renderClient.Release()
+		d.renderClient = nil
+	}
+	if d.client != nil {
+		d.client.Release()
+		d.client = nil
+	}
+	d.bufferFrames = 0
+	d.openedDeviceID = ""
+}
+
+func (d *realWASAPILoopDriver) closeAll() {
+	d.releaseStream()
+	if d.enum != nil {
+		d.enum.Release()
+		d.enum = nil
+	}
+}
+
+func (d *realWASAPILoopDriver) openStream(wantDev string, wantEnh bool) error {
+	d.releaseStream()
+	if d.enum == nil {
+		var err error
+		d.enum, err = createDeviceEnumerator()
+		if err != nil {
+			return err
+		}
+	}
+
+	var dev *wasapiIMMDevice
+	var err error
+	usedExplicit := false
+	if wantDev != "" && wantDev != "default" {
+		dev, err = d.enum.GetDevice(wantDev)
+		if err != nil {
+			dev = nil
+		} else {
+			usedExplicit = true
+		}
+	}
+	if dev == nil {
+		dev, err = d.enum.GetDefaultAudioEndpoint(eRender, eConsole)
+		if err != nil {
+			return err
+		}
+	}
+
+	actualID, _ := dev.GetId()
+
+	cl, frames, rc, err := activateAndInitClient(dev, wantEnh, d.sink.sampleReadyEvent)
+	if err != nil && usedExplicit {
+		dev.Release()
+		dev, err = d.enum.GetDefaultAudioEndpoint(eRender, eConsole)
+		if err != nil {
+			return err
+		}
+		actualID, _ = dev.GetId()
+		cl, frames, rc, err = activateAndInitClient(dev, wantEnh, d.sink.sampleReadyEvent)
+	}
+	dev.Release()
+	if err != nil {
+		return err
+	}
+	d.client = cl
+	d.renderClient = rc
+	d.bufferFrames = frames
+	d.openedDeviceID = actualID
+	if actualID != "" {
+		d.sink.activeDeviceID.Store(actualID)
+	} else {
+		d.sink.activeDeviceID.Store("default")
+	}
+	return nil
+}
+
+func (d *realWASAPILoopDriver) writeFrames() (int, error) {
+	return d.sink.writeAvailableFrames(d.client, d.renderClient, d.bufferFrames)
+}
+
+func (d *realWASAPILoopDriver) waitActive(timeoutMs uint32) (uint32, error) {
+	return windows.WaitForMultipleObjects(d.handles, false, timeoutMs)
+}
+
+func (d *realWASAPILoopDriver) waitIdle(timeoutMs uint32) (uint32, error) {
+	return windows.WaitForMultipleObjects([]windows.Handle{d.sink.controlEvent}, false, timeoutMs)
+}
+
+func (d *realWASAPILoopDriver) defaultDeviceChanged() bool {
+	if d.enum == nil {
+		return false
+	}
+	defDev, err := d.enum.GetDefaultAudioEndpoint(eRender, eConsole)
+	if err != nil || defDev == nil {
+		return false
+	}
+	defID, idErr := defDev.GetId()
+	defDev.Release()
+	return idErr == nil && defID != "" && !strings.EqualFold(defID, d.openedDeviceID)
+}
+
 func (s *wasapiSink) runLoop(readyCh chan<- error) {
+	s.runLoopWithDriver(readyCh, &realWASAPILoopDriver{sink: s})
+}
+
+func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDriver) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	defer close(s.doneCh)
 
-	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && !errors.Is(err, syscall.Errno(windows.S_FALSE)) {
+	if err := drv.initThread(); err != nil {
 		readyCh <- err
 		return
 	}
-	defer windows.CoUninitialize()
-
-	var (
-		enum           *wasapiIMMDeviceEnumerator
-		client         *wasapiIAudioClient2
-		renderClient   *wasapiIAudioRenderClient
-		bufferFrames   uint32
-		openedDeviceID string
-	)
-
-	releaseStream := func() {
-		if client != nil {
-			_ = client.Stop()
-		}
-		if renderClient != nil {
-			renderClient.Release()
-			renderClient = nil
-		}
-		if client != nil {
-			client.Release()
-			client = nil
-		}
-		bufferFrames = 0
-		openedDeviceID = ""
-	}
-	defer func() {
-		releaseStream()
-		if enum != nil {
-			enum.Release()
-			enum = nil
-		}
-	}()
-
-	openStream := func(wantDev string, wantEnh bool) error {
-		releaseStream()
-		if enum == nil {
-			var err error
-			enum, err = createDeviceEnumerator()
-			if err != nil {
-				return err
-			}
-		}
-
-		var dev *wasapiIMMDevice
-		var err error
-		usedExplicit := false
-		if wantDev != "" && wantDev != "default" {
-			dev, err = enum.GetDevice(wantDev)
-			if err != nil {
-				dev = nil
-			} else {
-				usedExplicit = true
-			}
-		}
-		if dev == nil {
-			dev, err = enum.GetDefaultAudioEndpoint(eRender, eConsole)
-			if err != nil {
-				return err
-			}
-		}
-
-		actualID, _ := dev.GetId()
-
-		cl, frames, rc, err := activateAndInitClient(dev, wantEnh, s.sampleReadyEvent)
-		if err != nil && usedExplicit {
-			dev.Release()
-			dev, err = enum.GetDefaultAudioEndpoint(eRender, eConsole)
-			if err != nil {
-				return err
-			}
-			actualID, _ = dev.GetId()
-			cl, frames, rc, err = activateAndInitClient(dev, wantEnh, s.sampleReadyEvent)
-		}
-		dev.Release()
-		if err != nil {
-			return err
-		}
-		client = cl
-		renderClient = rc
-		bufferFrames = frames
-		openedDeviceID = actualID
-		if actualID != "" {
-			s.activeDeviceID.Store(actualID)
-		} else {
-			s.activeDeviceID.Store("default")
-		}
-		return nil
-	}
+	defer drv.uninitThread()
+	defer drv.closeAll()
 
 	s.cfgMu.Lock()
 	initDev := s.wantDeviceID
 	initEnh := s.wantEnhancements
 	s.cfgMu.Unlock()
 
-	if err := openStream(initDev, initEnh); err != nil {
+	if err := drv.openStream(initDev, initEnh); err != nil {
 		readyCh <- err
 		return
 	}
 	readyCh <- nil
 
-	handles := []windows.Handle{s.sampleReadyEvent, s.controlEvent}
+	var tracker wasapiTimeoutTracker
 	lastDefaultCheck := time.Now()
 
 	for {
@@ -417,25 +532,32 @@ func (s *wasapiSink) runLoop(readyCh chan<- error) {
 		}
 
 		if dirty {
-			err := openStream(wantDev, wantEnh)
+			err := drv.openStream(wantDev, wantEnh)
+			if err == nil {
+				tracker.reset()
+			}
 			for _, w := range waiters {
 				w <- err
 			}
 			lastDefaultCheck = time.Now()
 		}
 
-		if client == nil || renderClient == nil {
-			ev, _ := windows.WaitForMultipleObjects([]windows.Handle{s.controlEvent}, false, 500)
+		if !drv.hasStream() {
+			ev, _ := drv.waitIdle(500)
 			if ev == windows.WAIT_OBJECT_0 {
 				continue
 			}
-			_ = openStream(wantDev, wantEnh)
+			if err := drv.openStream(wantDev, wantEnh); err == nil {
+				tracker.reset()
+			}
 			continue
 		}
 
-		ev, waitErr := windows.WaitForMultipleObjects(handles, false, 1000)
-		if waitErr != nil && !errors.Is(waitErr, windows.WAIT_TIMEOUT) {
-			releaseStream()
+		ev, waitErr := drv.waitActive(1000)
+		isTimeout := errors.Is(waitErr, windows.WAIT_TIMEOUT) || (waitErr == nil && ev == uint32(windows.WAIT_TIMEOUT))
+		if waitErr != nil && !isTimeout {
+			drv.releaseStream()
+			tracker.reset()
 			continue
 		}
 
@@ -444,49 +566,62 @@ func (s *wasapiSink) runLoop(readyCh chan<- error) {
 		}
 
 		if ev == windows.WAIT_OBJECT_0 {
-			if err := s.writeAvailableFrames(client, renderClient, bufferFrames); err != nil {
+			if _, err := drv.writeFrames(); err != nil {
+				tracker.reset()
 				if isInvalidatedErr(err) {
-					_ = openStream(wantDev, wantEnh)
+					_ = drv.openStream(wantDev, wantEnh)
 					lastDefaultCheck = time.Now()
 					continue
 				}
-				releaseStream()
+				drv.releaseStream()
 				continue
+			}
+			tracker.reset()
+		} else if isTimeout {
+			if s.hasActivePlayback() {
+				wrote, err := drv.writeFrames()
+				reopen, release := tracker.onTimeout(true, err, wrote)
+				if reopen {
+					_ = drv.openStream(wantDev, wantEnh)
+					lastDefaultCheck = time.Now()
+					continue
+				}
+				if release {
+					drv.releaseStream()
+					continue
+				}
+			} else {
+				tracker.reset()
 			}
 		}
 
 		if wantDev == "default" && time.Since(lastDefaultCheck) >= time.Second {
 			lastDefaultCheck = time.Now()
-			if enum != nil {
-				defDev, err := enum.GetDefaultAudioEndpoint(eRender, eConsole)
-				if err == nil && defDev != nil {
-					defID, idErr := defDev.GetId()
-					defDev.Release()
-					if idErr == nil && defID != "" && !strings.EqualFold(defID, openedDeviceID) {
-						_ = openStream(wantDev, wantEnh)
-					}
+			if drv.defaultDeviceChanged() {
+				if err := drv.openStream(wantDev, wantEnh); err == nil {
+					tracker.reset()
 				}
 			}
 		}
 	}
 }
 
-func (s *wasapiSink) writeAvailableFrames(client *wasapiIAudioClient2, renderClient *wasapiIAudioRenderClient, bufferFrames uint32) error {
+func (s *wasapiSink) writeAvailableFrames(client *wasapiIAudioClient2, renderClient *wasapiIAudioRenderClient, bufferFrames uint32) (int, error) {
 	padding, err := client.GetCurrentPadding()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if padding >= bufferFrames {
-		return nil
+		return 0, nil
 	}
 	frames := int(bufferFrames - padding)
 	if frames <= 0 {
-		return nil
+		return 0, nil
 	}
 
 	dstPtr, err := renderClient.GetBuffer(uint32(frames))
 	if err != nil {
-		return err
+		return 0, err
 	}
 
 	if cap(s.sampleBuf) < frames {
@@ -524,7 +659,10 @@ func (s *wasapiSink) writeAvailableFrames(client *wasapiIAudioClient2, renderCli
 	}
 
 	copy(unsafe.Slice((*float32)(unsafe.Pointer(dstPtr)), neededFloats), pcm)
-	return renderClient.ReleaseBuffer(uint32(frames), 0)
+	if err := renderClient.ReleaseBuffer(uint32(frames), 0); err != nil {
+		return 0, err
+	}
+	return frames, nil
 }
 
 func activateAndInitClient(dev *wasapiIMMDevice, enhancements bool, eventHandle windows.Handle) (*wasapiIAudioClient2, uint32, *wasapiIAudioRenderClient, error) {
@@ -621,7 +759,13 @@ func isInvalidatedErr(err error) bool {
 	}
 	var hr hresultError
 	if errors.As(err, &hr) {
-		return hr.code == audclntEDeviceInvalidated || hr.code == audclntEResourcesInvalidated
+		switch hr.code {
+		case audclntEDeviceInvalidated,
+			audclntEResourcesInvalidated,
+			audclntEServiceNotRunning,
+			audclntEDeviceInUse:
+			return true
+		}
 	}
 	return false
 }

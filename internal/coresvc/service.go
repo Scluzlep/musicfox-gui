@@ -126,6 +126,13 @@ type coreService struct {
 	cachedQueueVer   uint64
 	cachedMiniQueue  []MiniTrackItem
 
+	playGen           uint64
+	playLoadedAt      time.Time
+	autoSkipSeq       uint64
+	autoSkipFailCount int
+	hasAutoSkipFails  atomic.Bool
+	autoSkipDelay     time.Duration
+
 	audioMu         sync.RWMutex
 	audioDevices    []protocol.AudioDevice
 	sysVolPct       int
@@ -784,6 +791,9 @@ func (s *coreService) tickerLoop() {
 			idleTicks = 0
 			lastBroadcastLine = s.tickPlaying(playTick, lastBroadcastLine)
 			playTick++
+			if playTick >= 50 && s.hasAutoSkipFails.Load() {
+				s.resetAutoSkipFailures()
+			}
 			if playTick%250 == 0 {
 				s.saveQueueAsync()
 			}
@@ -1176,7 +1186,10 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 	}
 	s.statusNote = ""
 	quality := s.cfg.Quality
-	myGen := s.player.PreparePlayAt(tr.DurationMs, startPosMs)
+	s.autoSkipSeq++
+	myGen, cleanupPrev := s.player.PreparePlayAtAsync(tr.DurationMs, startPosMs)
+	s.playGen = myGen
+	s.playLoadedAt = time.Time{}
 	s.mu.Unlock()
 
 	s.saveQueueAsync()
@@ -1187,30 +1200,130 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 		s.fetchLyricsAsync(tr.ID)
 	}
 
-	go func(gen uint64, track protocol.Track, qual string, initPos int64) {
-		err := s.player.PlayTrackWithGen(gen, track.ID, qual, track.DurationMs, func(ctx context.Context) (protocol.ResolvedStream, error) {
-			return s.ncm.ResolveTrackStream(ctx, track, qual)
+	go func(gen uint64, cleanup func(), track protocol.Track, qual string, initPos int64) {
+		if cleanup != nil {
+			cleanup()
+		}
+		err := s.player.PlayTrackWithGenAndFallback(gen, track.ID, qual, track.DurationMs, func(ctx context.Context, q string) (protocol.ResolvedStream, error) {
+			return s.ncm.ResolveTrackStream(ctx, track, q)
 		})
-		if err != nil {
+		if err == nil {
 			s.mu.Lock()
-			if s.current != nil && s.current.ID == track.ID {
-				s.statusNote = "播放失败: " + err.Error()
-				if initPos > 0 && !s.player.HasLoadedTrack() {
-					s.resumePosMs = initPos
-				}
+			if s.playGen == gen && s.current != nil && s.current.ID == track.ID {
+				s.playLoadedAt = time.Now()
 			}
 			s.mu.Unlock()
+			s.broadcastSnapshot()
+			return
 		}
+		s.mu.Lock()
+		if s.playGen != gen || s.current == nil || s.current.ID != track.ID {
+			s.mu.Unlock()
+			return
+		}
+		s.playLoadedAt = time.Time{}
+		s.statusNote = "播放失败: " + err.Error()
+		if initPos > 0 && !s.player.HasLoadedTrack() {
+			s.resumePosMs = initPos
+		}
+		s.onPlaybackFailedLocked(err)
+		s.mu.Unlock()
 		s.broadcastSnapshot()
-	}(myGen, tr, quality, startPosMs)
+	}(myGen, cleanupPrev, tr, quality, startPosMs)
+}
+
+func (s *coreService) resetAutoSkipFailuresLocked() {
+	s.autoSkipFailCount = 0
+	s.hasAutoSkipFails.Store(false)
+}
+
+func (s *coreService) resetAutoSkipFailures() {
+	s.mu.Lock()
+	s.resetAutoSkipFailuresLocked()
+	s.mu.Unlock()
+}
+
+func (s *coreService) onPlaybackFailedLocked(err error) {
+	if err == nil {
+		return
+	}
+	select {
+	case <-s.quitCh:
+		return
+	default:
+	}
+	mode := s.cfg.PlayMode
+	act := s.qm.Active(mode)
+	qLen := len(act)
+	curIdx := s.qm.ActiveIndex(mode)
+	if qLen <= 1 || mode == "single" {
+		return
+	}
+	if mode == "list" && (curIdx < 0 || curIdx+1 >= qLen) {
+		return
+	}
+	s.autoSkipFailCount++
+	s.hasAutoSkipFails.Store(true)
+	maxSkips := min(5, qLen-1)
+	if s.autoSkipFailCount > maxSkips {
+		s.statusNote = "连续多首播放失败，已停止: " + err.Error()
+		return
+	}
+	s.autoSkipSeq++
+	seq := s.autoSkipSeq
+	delay := s.autoSkipDelay
+	if delay <= 0 {
+		delay = 300 * time.Millisecond
+	}
+	time.AfterFunc(delay, func() {
+		s.runAutoSkip(seq)
+	})
+}
+
+func (s *coreService) runAutoSkip(seq uint64) {
+	select {
+	case <-s.quitCh:
+		return
+	default:
+	}
+	s.mu.Lock()
+	if s.autoSkipSeq != seq {
+		s.mu.Unlock()
+		return
+	}
+	mode := s.cfg.PlayMode
+	act := s.qm.Active(mode)
+	if len(act) <= 1 || mode == "single" {
+		s.mu.Unlock()
+		return
+	}
+	next, ok := s.qm.Step(1, true, mode)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.playAtIndex(next)
 }
 
 func (s *coreService) onStreamError(err error) {
 	if err == nil {
 		return
 	}
+	if s.player != nil && s.player.HasLoadedTrack() {
+		return
+	}
 	s.mu.Lock()
+	if s.current == nil || s.endedAtQueueTail || (s.player != nil && s.player.HasLoadedTrack()) {
+		s.mu.Unlock()
+		return
+	}
+	if !s.playLoadedAt.IsZero() && time.Since(s.playLoadedAt) >= 2*time.Second {
+		s.resetAutoSkipFailuresLocked()
+	}
+	s.playLoadedAt = time.Time{}
 	s.statusNote = "播放失败: " + err.Error()
+	s.onPlaybackFailedLocked(err)
 	s.mu.Unlock()
 	s.broadcastSnapshot()
 }
@@ -1260,20 +1373,29 @@ func (s *coreService) playOrResume() {
 		return
 	}
 	if endedTail && actLen > 0 {
+		s.resetAutoSkipFailures()
 		s.playAtIndex(0)
 		return
 	}
 	if cur != nil && idx >= 0 {
+		s.resetAutoSkipFailures()
 		s.playAtIndexFrom(idx, resumePos)
 	}
+}
+
+func (s *coreService) pausePlayback() {
+	s.mu.Lock()
+	s.autoSkipSeq++
+	s.mu.Unlock()
+	s.player.Pause()
+	s.saveQueueAsync()
+	s.broadcastSnapshot()
 }
 
 func (s *coreService) togglePlay() {
 	_, _, playing := s.player.PositionMs()
 	if playing {
-		s.player.Pause()
-		s.saveQueueAsync()
-		s.broadcastSnapshot()
+		s.pausePlayback()
 		return
 	}
 	s.playOrResume()
@@ -1281,6 +1403,8 @@ func (s *coreService) togglePlay() {
 
 func (s *coreService) stepTrack(delta int) {
 	s.mu.Lock()
+	s.resetAutoSkipFailuresLocked()
+	s.autoSkipSeq++
 	next, ok := s.qm.Step(delta, false, s.cfg.PlayMode)
 	s.mu.Unlock()
 	if !ok {
@@ -1291,10 +1415,14 @@ func (s *coreService) stepTrack(delta int) {
 
 func (s *coreService) onTrackEnded() {
 	s.mu.Lock()
+	s.resetAutoSkipFailuresLocked()
+	s.autoSkipSeq++
+	s.playLoadedAt = time.Time{}
 	next, ok := s.qm.Step(1, true, s.cfg.PlayMode)
 	if !ok {
 		s.endedAtQueueTail = true
 		s.resumePosMs = 0
+		s.playGen = 0
 		s.mu.Unlock()
 		s.player.Stop()
 		s.saveQueueAsync()
@@ -1409,7 +1537,7 @@ func uiLaunchArgs(route string) []string {
 func (s *coreService) actionCallbacks() ActionCallbacks {
 	return ActionCallbacks{
 		OnPlay:            s.playOrResume,
-		OnPause:           func() { s.player.Pause(); s.saveQueueAsync(); s.broadcastSnapshot() },
+		OnPause:           s.pausePlayback,
 		OnSeek:            func(posMs int64) { _ = s.handleControl(protocol.ControlRequest{Action: "seek", Position: posMs}) },
 		OnToggle:          s.togglePlay,
 		OnNext:            func() { s.stepTrack(1) },
@@ -1673,6 +1801,10 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.lyrics = nil
 		s.lyricsVer++
 		s.statusNote = ""
+		s.playGen = 0
+		s.playLoadedAt = time.Time{}
+		s.autoSkipSeq++
+		s.resetAutoSkipFailuresLocked()
 		s.mu.Unlock()
 		s.player.Stop()
 		s.saveQueueAsync()
@@ -1682,6 +1814,8 @@ func (s *coreService) removeQueueIndex(idx int) {
 	}
 
 	if wasCurrent {
+		s.autoSkipSeq++
+		s.resetAutoSkipFailuresLocked()
 		if wasPlaying {
 			s.mu.Unlock()
 			s.playAtIndex(nextIdx)
@@ -1696,6 +1830,8 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.lyrics = nil
 		s.lyricsVer++
 		s.statusNote = ""
+		s.playGen = 0
+		s.playLoadedAt = time.Time{}
 		s.mu.Unlock()
 		s.player.Stop()
 		s.saveQueueAsync()
@@ -1723,6 +1859,10 @@ func (s *coreService) clearQueue() {
 	s.lyricsVer++
 	s.queueVer++
 	s.statusNote = ""
+	s.playGen = 0
+	s.playLoadedAt = time.Time{}
+	s.autoSkipSeq++
+	s.resetAutoSkipFailuresLocked()
 	s.mu.Unlock()
 	s.player.Stop()
 	s.saveQueueAsync()

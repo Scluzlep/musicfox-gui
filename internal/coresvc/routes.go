@@ -532,9 +532,7 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 	case "play":
 		s.playOrResume()
 	case "pause":
-		s.player.Pause()
-		s.saveQueueAsync()
-		s.broadcastSnapshot()
+		s.pausePlayback()
 	case "toggle":
 		s.togglePlay()
 	case "next":
@@ -587,6 +585,8 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Lock()
 			s.playSource = clonePlaySource(req.Source)
 			s.endedAtQueueTail = false
+			s.resetAutoSkipFailuresLocked()
+			s.autoSkipSeq++
 			startIdx := s.qm.Set(req.Queue, req.Index, req.RandomStart || req.Index < 0, s.cfg.PlayMode)
 			s.queueVer++
 			s.mu.Unlock()
@@ -595,9 +595,12 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			}
 		}
 	case "play_index":
+		s.resetAutoSkipFailures()
 		s.playAtIndex(req.Index)
 	case "play_orig_index":
 		s.mu.Lock()
+		s.resetAutoSkipFailuresLocked()
+		s.autoSkipSeq++
 		resolved, ok := s.qm.ResolveOrigIndex(req.OrigIndex, s.cfg.PlayMode)
 		s.mu.Unlock()
 		if ok {
@@ -610,6 +613,10 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			s.mu.Lock()
 			needPlay, idx := s.qm.PlayNext(tr, s.cfg.PlayMode)
 			s.queueVer++
+			if needPlay {
+				s.resetAutoSkipFailuresLocked()
+				s.autoSkipSeq++
+			}
 			s.mu.Unlock()
 			if needPlay {
 				s.playAtIndex(idx)

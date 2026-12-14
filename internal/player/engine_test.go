@@ -18,6 +18,9 @@ import (
 
 	"github.com/Scluzlep/musicfox-gui/internal/protocol"
 	"github.com/gopxl/beep/v2"
+	mewkizflac "github.com/mewkiz/flac"
+	"github.com/mewkiz/flac/frame"
+	"github.com/mewkiz/flac/meta"
 )
 
 type mockSink struct {
@@ -1490,3 +1493,506 @@ func (st *seekableTestStreamer) Len() int        { return st.total }
 func (st *seekableTestStreamer) Position() int   { return st.pos }
 func (st *seekableTestStreamer) Seek(p int) error { st.pos = p; return nil }
 func (st *seekableTestStreamer) Close() error    { return nil }
+
+func buildID3v2Tag(body []byte, version byte, footer bool) []byte {
+	var flags byte
+	if version == 4 && footer {
+		flags = 0x10
+	}
+	sz := len(body)
+	out := make([]byte, 0, 10+sz+10)
+	out = append(out, 'I', 'D', '3', version, 0x00, flags,
+		byte((sz>>21)&0x7F), byte((sz>>14)&0x7F), byte((sz>>7)&0x7F), byte(sz&0x7F))
+	out = append(out, body...)
+	if version == 4 && footer {
+		out = append(out, '3', 'D', 'I', version, 0x00, flags,
+			byte((sz>>21)&0x7F), byte((sz>>14)&0x7F), byte((sz>>7)&0x7F), byte(sz&0x7F))
+	}
+	return out
+}
+
+func buildTestFLAC(t *testing.T, sampleRate, numFrames int) []byte {
+	t.Helper()
+	const blockSize = 1024
+	p := filepath.Join(t.TempDir(), "test.flac")
+	f, err := os.Create(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &meta.StreamInfo{
+		BlockSizeMin:  blockSize,
+		BlockSizeMax:  blockSize,
+		SampleRate:    uint32(sampleRate),
+		NChannels:     2,
+		BitsPerSample: 16,
+	}
+	enc, err := mewkizflac.NewEncoder(f, info)
+	if err != nil {
+		_ = f.Close()
+		t.Fatalf("flac.NewEncoder failed: %v", err)
+	}
+	written := 0
+	for written < numFrames {
+		bs := blockSize
+		if numFrames-written < bs {
+			bs = numFrames - written
+		}
+		left := make([]int32, bs)
+		right := make([]int32, bs)
+		for i := 0; i < bs; i++ {
+			v := int32(math.Sin(2*math.Pi*440*float64(written+i)/float64(sampleRate)) * 8000)
+			left[i] = v
+			right[i] = -v
+		}
+		fr := &frame.Frame{
+			Header: frame.Header{
+				HasFixedBlockSize: bs == blockSize,
+				BlockSize:         uint16(bs),
+				SampleRate:        uint32(sampleRate),
+				Channels:          frame.ChannelsLR,
+				BitsPerSample:     16,
+			},
+			Subframes: []*frame.Subframe{
+				{SubHeader: frame.SubHeader{Pred: frame.PredVerbatim}, Samples: left, NSamples: bs},
+				{SubHeader: frame.SubHeader{Pred: frame.PredVerbatim}, Samples: right, NSamples: bs},
+			},
+		}
+		if err := enc.WriteFrame(fr); err != nil {
+			_ = enc.Close()
+			_ = f.Close()
+			t.Fatalf("flac.WriteFrame failed: %v", err)
+		}
+		written += bs
+	}
+	if err := enc.Close(); err != nil {
+		_ = f.Close()
+		t.Fatalf("flac.Encoder.Close failed: %v", err)
+	}
+	_ = f.Close()
+	data, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+type blockingCloser struct {
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *blockingCloser) Close() error {
+	c.once.Do(func() { close(c.started) })
+	<-c.release
+	return nil
+}
+
+func TestPreparePlayAtAsyncNonBlockingAndSingleStreamExclusivity(t *testing.T) {
+	eng := NewEngine(1.0, nil)
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Track 1 has a slow streamCloser; also leave an extra stale streamer in sink to verify Clear() before Play().
+	bc := &blockingCloser{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	gen1 := eng.PreparePlay(5000)
+	st1 := &non44100TestStreamer{len: 44100 * 2}
+	if err := eng.startDecodedWithMeta(nil, gen1, bc, nil, "", st1, beep.Format{SampleRate: 44100, NumChannels: 2, Precision: 2}, 1.0, 5000); err != nil {
+		t.Fatal(err)
+	}
+
+	// PreparePlayAtAsync for gen2 must return immediately without waiting for bc.Close().
+	start := time.Now()
+	gen2, cleanup2 := eng.PreparePlayAtAsync(5000, 0)
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("PreparePlayAtAsync blocked for %v, expected immediate return", elapsed)
+	}
+	cleanupDone := make(chan struct{})
+	go func() {
+		cleanup2()
+		close(cleanupDone)
+	}()
+	select {
+	case <-bc.started:
+	case <-time.After(time.Second):
+		t.Fatal("expected delayed cleanup2 to reach blockingCloser.Close()")
+	}
+
+	// Rapidly switch to gen3 and start playing Track 3 BEFORE gen1's cleanup finishes.
+	gen3, cleanup3 := eng.PreparePlayAtAsync(5000, 0)
+	cleanup3()
+	// Inject a stale stream directly into sink to verify startDecodedWithLoudness enforces single-stream exclusivity.
+	sink.Play(beep.Silence(44100))
+	st3 := &non44100TestStreamer{len: 44100 * 2}
+	if err := eng.startDecodedWithMeta(nil, gen3, nil, nil, "", st3, beep.Format{SampleRate: 44100, NumChannels: 2, Precision: 2}, 1.0, 5000); err != nil {
+		t.Fatal(err)
+	}
+
+	// Release Track 1's blocked cleanup: must NOT wipe Track 3 from sink!
+	close(bc.release)
+	select {
+	case <-cleanupDone:
+	case <-time.After(time.Second):
+		t.Fatal("cleanup2 did not finish after release")
+	}
+
+	// gen2 is stale and must be a no-op if PlayTrackWithGen runs late.
+	if err := eng.PlayTrackWithGen(gen2, 123, "standard", 1000, func(context.Context) (protocol.ResolvedStream, error) {
+		t.Fatal("stale gen2 resolve must not be invoked")
+		return protocol.ResolvedStream{}, nil
+	}); err != nil {
+		t.Fatalf("stale gen2 PlayTrackWithGen returned err=%v", err)
+	}
+
+	sink.mu.Lock()
+	mixerLen := sink.mixer.Len()
+	sink.mu.Unlock()
+	if mixerLen != 1 {
+		t.Fatalf("expected exactly 1 active stream in sink (single-stream exclusivity), got %d", mixerLen)
+	}
+	n, ok := sink.drainFrames(512)
+	if !ok || n != 512 {
+		t.Fatalf("expected Track 3 to keep streaming after old cleanup completed, got (%d, %v)", n, ok)
+	}
+}
+
+func TestAsyncPCMBufferEarlyPFCloseSetsEOFAndStoppedReturnsFalse(t *testing.T) {
+	// 1. Closing pf early (without SignalStop) makes fillLoop exit and set b.eof = true instead of infinite silence.
+	f, err := os.CreateTemp(t.TempDir(), "early-pf-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := newProgressiveFileFromFile(f, 1024*1024)
+	// Write a tiny amount (< asyncPCMMinAheadBytes = 48 KB) and leave !pf.eof.
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go pf.consumeWithCancel(ctx, cancel, pr)
+	_, _ = pw.Write(make([]byte, 4096))
+	if err := pf.waitForBytes(ctx, 4096); err != nil {
+		t.Fatal(err)
+	}
+
+	src := &non44100TestStreamer{len: 44100 * 5}
+	buf := newAsyncPCMBufferAtRate(src, beep.Format{SampleRate: 44100, NumChannels: 2}, pf, 44100)
+
+	// Close pf early while fillLoop is waiting in pf.waitReadableOrStop -> fillLoop exits and sets eof=true!
+	_ = pw.Close()
+	cancel()
+	_ = pf.Close()
+	buf.WaitDone()
+
+	samples := make([][2]float64, 512)
+	drained := 0
+	for i := 0; i < 1000; i++ {
+		n, ok := buf.Stream(samples)
+		if !ok {
+			break
+		}
+		drained += n
+		if i == 999 {
+			t.Fatalf("asyncPCMBuffer streamed infinite silence instead of EOF after pf closed")
+		}
+	}
+	if _, ok := buf.Stream(samples); ok {
+		t.Fatalf("expected (0, false) at EOF after early pf close")
+	}
+	_ = drained
+
+	// 2. SignalStop() sets b.stopped = true and Stream() must immediately return (0, false), never infinite silence.
+	src2 := &non44100TestStreamer{len: 44100 * 5}
+	buf2 := newAsyncPCMBufferAtRate(src2, beep.Format{SampleRate: 44100, NumChannels: 2}, nil, 44100)
+	buf2.StopLoop()
+	if n, ok := buf2.Stream(samples); ok || n != 0 {
+		t.Fatalf("stopped asyncPCMBuffer.Stream() = (%d, %v), want (0, false)", n, ok)
+	}
+
+	// 3. SeekMs must not spuriously fire onEnded while stopping oldBuf.
+	var endedCount atomic.Int32
+	eng := NewEngine(1.0, func() { endedCount.Add(1) })
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	st := &non44100TestStreamer{len: 44100 * 5}
+	gen := eng.PreparePlay(5000)
+	if err := eng.startDecodedWithMeta(nil, gen, nil, nil, "", st, beep.Format{SampleRate: 44100, NumChannels: 2}, 1.0, 5000); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		if err := eng.SeekMs(int64(i * 400)); err != nil {
+			t.Fatal(err)
+		}
+		sink.drainFrames(256)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if endedCount.Load() != 0 {
+		t.Fatalf("SeekMs triggered spurious onEnded=%d", endedCount.Load())
+	}
+}
+
+func TestEngineNearEndFLACDecodeErrorTriggersOnEndedAndInvalidatesCache(t *testing.T) {
+	// ~2.5s real FLAC with trailing corrupt bytes causing "flac: frame.Frame.parseHeader: invalid sync-code" at tail (>95% played).
+	validFLAC := buildTestFLAC(t, 44100, 44100*2+22050)
+	corruptTailFLAC := append(append([]byte(nil), validFLAC...), []byte("BAD_TAIL_SYNC_GARBAGE_BYTES_0123456789")...)
+
+	cacheDir := t.TempDir()
+	var endedCalled atomic.Int32
+	var errCalled atomic.Int32
+	eng := NewEngine(1.0, func() { endedCalled.Add(1) })
+	eng.SetOnStreamError(func(err error) {
+		if err != nil {
+			errCalled.Add(1)
+		}
+	})
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	f, d, stem, err := eng.cache.PrepareTemp(4201, "hires")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(corruptTailFLAC); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	cachePath := filepath.Join(d, stem+".flac")
+	eng.cache.CommitTemp(f.Name(), d, cachePath)
+
+	gen := eng.PreparePlay(2500)
+	if err := eng.PlayTrackWithGen(gen, 4201, "hires", 2500, func(context.Context) (protocol.ResolvedStream, error) {
+		t.Fatal("resolve should not be called on cache hit")
+		return protocol.ResolvedStream{}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGen(corruptTailFLAC) failed: %v", err)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for endedCalled.Load() == 0 && errCalled.Load() == 0 && time.Now().Before(deadline) {
+		sink.drainFrames(4096)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if endedCalled.Load() != 1 || errCalled.Load() != 0 {
+		t.Fatalf("near-end FLAC decode error: ended=%d err=%d, want (1, 0)", endedCalled.Load(), errCalled.Load())
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("expected tail-corrupted cache %q to be invalidated, err=%v", cachePath, err)
+	}
+
+	// Mid-track error (~20% played) must still trigger onStreamError, NOT onEnded.
+	endedCalled.Store(0)
+	errCalled.Store(0)
+	gen2 := eng.PreparePlay(10000)
+	midBroken := &non44100TestStreamer{len: 44100 * 10}
+	if err := eng.startDecodedWithMeta(nil, gen2, nil, nil, "", midBroken, beep.Format{SampleRate: 44100, NumChannels: 2}, 1.0, 10000); err != nil {
+		t.Fatal(err)
+	}
+	sink.drainFrames(44100 * 2) // 2s / 10s = 20%
+	midBroken.mu.Lock()
+	midBroken.err = errors.New("mid-stream decode error")
+	midBroken.mu.Unlock()
+	deadline = time.Now().Add(2 * time.Second)
+	for endedCalled.Load() == 0 && errCalled.Load() == 0 && time.Now().Before(deadline) {
+		sink.drainFrames(4096)
+		time.Sleep(5 * time.Millisecond)
+	}
+	if errCalled.Load() != 1 || endedCalled.Load() != 0 {
+		t.Fatalf("mid-track decode error: ended=%d err=%d, want (0, 1)", endedCalled.Load(), errCalled.Load())
+	}
+}
+
+func TestDetectAndDecodeDoubleID3v2FakeSyncMP3AndWrappedFLACM4AAndFallback(t *testing.T) {
+	// 1. Double ID3v2 (including ID3v2.4 footer and UTF-16 BOM 0xFF 0xFE inside tag + leading 0xFF 0xFE / 0xFF 0xFF garbage) + valid MP3 frames.
+	id3Tag1 := buildID3v2Tag(bytes.Repeat([]byte("ART"), 80), 3, false) // > 240 bytes
+	id3Tag2 := buildID3v2Tag([]byte{0x01, 0xFF, 0xFE, 'T', 0, 'E', 0, 'S', 0, 'T', 0}, 4, true)
+	junkPrefix := []byte{
+		0x00, 0x00, 0xFF, 0xFE, 0x90, 0x00, // UTF-16 BOM (MPEG1 Layer I -> triggers "only layer3 (want 1; got 3)" in raw go-mp3!)
+		0xFF, 0xFF, 0xFF, 0xFF, // invalid sync
+		0xFF, 0xFB, 0x90, 0x00, 0x11, 0x22, // isolated false MP3 sync not followed by second frame at +417
+	}
+	mp3Body := buildTestMP3(300) // ~125 KB
+	trickyMP3 := make([]byte, 0, len(id3Tag1)+len(id3Tag2)+len(junkPrefix)+len(mp3Body))
+	trickyMP3 = append(trickyMP3, id3Tag1...)
+	trickyMP3 = append(trickyMP3, id3Tag2...)
+	trickyMP3 = append(trickyMP3, junkPrefix...)
+	trickyMP3 = append(trickyMP3, mp3Body...)
+
+	// Confirm seekable detection & decoding (and Seek!) succeed.
+	if kind, _ := detectFormatFromSeeker(bytes.NewReader(trickyMP3), "mp3", ""); kind != "mp3" {
+		t.Fatalf("detectFormatFromSeeker(trickyMP3) = %q, want mp3", kind)
+	}
+	decMP3, fmtMP3, err := decodeAudioReader("mp3", seekableBytesReadCloser{bytes.NewReader(trickyMP3)})
+	if err != nil {
+		t.Fatalf("decodeAudioReader(trickyMP3 seeker) failed: %v", err)
+	}
+	if fmtMP3.SampleRate != 44100 || decMP3.Len() <= 0 {
+		t.Fatalf("unexpected decoded trickyMP3 format/len: %+v len=%d", fmtMP3, decMP3.Len())
+	}
+	if err := decMP3.Seek(decMP3.Len() / 2); err != nil {
+		t.Fatalf("Seek on trickyMP3 failed: %v", err)
+	}
+	pcm := make([][2]float64, 512)
+	if n, ok := decMP3.Stream(pcm); !ok || n == 0 || decMP3.Err() != nil {
+		t.Fatalf("Stream after Seek on trickyMP3 failed: (%d, %v, err=%v)", n, ok, decMP3.Err())
+	}
+	_ = decMP3.Close()
+
+	// Confirm non-seeker progressive decoding also succeeds on trickyMP3!
+	decMP3Seq, fmtMP3Seq, err := decodeAudioReader("mp3", io.NopCloser(bytes.NewReader(trickyMP3)))
+	if err != nil {
+		t.Fatalf("decodeAudioReader(trickyMP3 non-seeker) failed: %v", err)
+	}
+	if fmtMP3Seq.SampleRate != 44100 {
+		t.Fatalf("unexpected non-seeker trickyMP3 rate: %v", fmtMP3Seq.SampleRate)
+	}
+	if n, ok := decMP3Seq.Stream(pcm); !ok || n == 0 || decMP3Seq.Err() != nil {
+		t.Fatalf("Stream on non-seeker trickyMP3 failed: (%d, %v, err=%v)", n, ok, decMP3Seq.Err())
+	}
+	_ = decMP3Seq.Close()
+
+	// 2. Large (>64B) double ID3v2-wrapped FLAC with misleading .mp3 hint -> detects "flac", decodes & seeks cleanly!
+	flacData := buildTestFLAC(t, 44100, 44100*2)
+	wrappedFLAC := append(append(append([]byte(nil), id3Tag1...), id3Tag2...), flacData...)
+	if kind, off := detectFormatFromSeeker(bytes.NewReader(wrappedFLAC), "mp3", "https://cdn.example.com/misleading.mp3"); kind != "flac" || off != int64(len(id3Tag1)+len(id3Tag2)) {
+		t.Fatalf("detectFormatFromSeeker(wrappedFLAC) = (%q, %d), want (flac, %d)", kind, off, len(id3Tag1)+len(id3Tag2))
+	}
+	decFLAC, fmtFLAC, err := decodeAudioReader("flac", seekableBytesReadCloser{bytes.NewReader(wrappedFLAC)})
+	if err != nil {
+		t.Fatalf("decodeAudioReader(wrappedFLAC) failed: %v", err)
+	}
+	if fmtFLAC.SampleRate != 44100 || decFLAC.Len() != 44100*2 {
+		t.Fatalf("unexpected wrappedFLAC format/len: %+v len=%d", fmtFLAC, decFLAC.Len())
+	}
+	if err := decFLAC.Seek(44100); err != nil {
+		t.Fatalf("Seek on wrappedFLAC failed: %v", err)
+	}
+	if n, ok := decFLAC.Stream(pcm); !ok || n == 0 || decFLAC.Err() != nil {
+		t.Fatalf("Stream after Seek on wrappedFLAC failed: (%d, %v, err=%v)", n, ok, decFLAC.Err())
+	}
+	_ = decFLAC.Close()
+
+	flacPath := filepath.Join(t.TempDir(), "wrapped.mp3")
+	if err := os.WriteFile(flacPath, wrappedFLAC, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, peak, ok := AnalyzeFileLoudness(flacPath, "mp3"); !ok || peak <= 0.05 {
+		t.Fatalf("AnalyzeFileLoudness(wrappedFLAC) failed: ok=%v peak=%v", ok, peak)
+	}
+
+	// 3. Large (>64B) double ID3v2-wrapped M4A with misleading .mp3 hint -> detects "m4a", decodes & seeks cleanly!
+	m4aData := buildTestM4A(t, 44100, 1.2)
+	wrappedM4A := append(append(append([]byte(nil), id3Tag1...), id3Tag2...), m4aData...)
+	if kind, off := detectFormatFromSeeker(bytes.NewReader(wrappedM4A), "mp3", "https://cdn.example.com/track.mp3"); kind != "m4a" || off != int64(len(id3Tag1)+len(id3Tag2)) {
+		t.Fatalf("detectFormatFromSeeker(wrappedM4A) = (%q, %d), want (m4a, %d)", kind, off, len(id3Tag1)+len(id3Tag2))
+	}
+	decM4A, fmtM4A, err := decodeAudioReader("m4a", seekableBytesReadCloser{bytes.NewReader(wrappedM4A)})
+	if err != nil {
+		t.Fatalf("decodeAudioReader(wrappedM4A) failed: %v", err)
+	}
+	if fmtM4A.SampleRate != 44100 || decM4A.Len() <= 0 {
+		t.Fatalf("unexpected wrappedM4A format/len: %+v len=%d", fmtM4A, decM4A.Len())
+	}
+	if err := decM4A.Seek(decM4A.Len() / 2); err != nil {
+		t.Fatalf("Seek on wrappedM4A failed: %v", err)
+	}
+	if n, ok := decM4A.Stream(pcm); !ok || n == 0 || decM4A.Err() != nil {
+		t.Fatalf("Stream after Seek on wrappedM4A failed: (%d, %v, err=%v)", n, ok, decM4A.Err())
+	}
+	_ = decM4A.Close()
+
+	// 4. Online progressiveFile probe across large ID3v2 (> 96 KB) + PlayTrackWithGenAndFallback high-tier decode error -> falls back to "standard".
+	bigTag := buildID3v2Tag(bytes.Repeat([]byte("Z"), 110*1024), 3, false)
+	bigWrappedFLAC := append(append([]byte(nil), bigTag...), flacData...)
+	badHiRes := append([]byte{0xFF, 0xFE, 0x90, 0x00}, bytes.Repeat([]byte("NOT_AUDIO_"), 12000)...)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/big-id3.mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(bigWrappedFLAC)
+		case "/bad-hires.flac":
+			w.Header().Set("Content-Type", "audio/flac")
+			_, _ = w.Write(badHiRes)
+		case "/good-std.mp3":
+			w.Header().Set("Content-Type", "audio/mpeg")
+			_, _ = w.Write(trickyMP3)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cacheDir := t.TempDir()
+	eng := NewEngine(1.0, nil)
+	if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+		t.Fatal(err)
+	}
+	sink := &mockSink{deviceID: "default"}
+	eng.mu.Lock()
+	eng.sink = sink
+	eng.mu.Unlock()
+	defer eng.Close()
+
+	// Online stream with >96 KB ID3v2 wrapping FLAC should be detected and played as FLAC (and cached as .flac).
+	genBig := eng.PreparePlay(2000)
+	if err := eng.PlayTrackWithGenAndFallback(genBig, 2150816664, "hires", 2000, func(_ context.Context, _ string) (protocol.ResolvedStream, error) {
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/big-id3.mp3",
+			Ext:           "mp3",
+			ActualQuality: "hires",
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGenAndFallback(big-id3 wrapped FLAC) failed: %v", err)
+	}
+	if n, ok := sink.drainFrames(1024); !ok || n == 0 {
+		t.Fatalf("expected audio frames from big-id3 wrapped FLAC, got (%d, %v)", n, ok)
+	}
+	eng.Stop()
+	if cached, ok := eng.cache.Lookup(2150816664, "hires"); !ok || filepath.Ext(cached) != ".flac" {
+		t.Fatalf("expected big-id3 wrapped FLAC cached with .flac ext, got (%q, %v)", cached, ok)
+	}
+
+	// Broken "hires" stream triggers automatic fallback to "standard" trickyMP3 and must NOT cache broken hires.
+	var resolvedQuals []string
+	genFB := eng.PreparePlay(3000)
+	if err := eng.PlayTrackWithGenAndFallback(genFB, 2150816665, "hires", 3000, func(_ context.Context, q string) (protocol.ResolvedStream, error) {
+		resolvedQuals = append(resolvedQuals, q)
+		if q == "standard" {
+			return protocol.ResolvedStream{
+				URL:           srv.URL + "/good-std.mp3",
+				Ext:           "mp3",
+				ActualQuality: "standard",
+			}, nil
+		}
+		return protocol.ResolvedStream{
+			URL:           srv.URL + "/bad-hires.flac",
+			Ext:           "flac",
+			ActualQuality: "hires",
+		}, nil
+	}); err != nil {
+		t.Fatalf("PlayTrackWithGenAndFallback(fallback to standard) failed: %v", err)
+	}
+	if len(resolvedQuals) != 2 || resolvedQuals[0] != "hires" || resolvedQuals[1] != "standard" {
+		t.Fatalf("unexpected fallback quality sequence: %v", resolvedQuals)
+	}
+	if n, ok := sink.drainFrames(1024); !ok || n == 0 {
+		t.Fatalf("expected audio frames from standard fallback, got (%d, %v)", n, ok)
+	}
+	if _, ok := eng.cache.Lookup(2150816665, "hires"); ok {
+		t.Fatal("broken hires download must not be cached")
+	}
+}
