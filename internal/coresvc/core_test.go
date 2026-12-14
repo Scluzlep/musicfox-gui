@@ -1900,8 +1900,8 @@ func TestAutoSkipOnFailureWithCapAndModeGuards(t *testing.T) {
 			note := svc.statusNote
 			idx := svc.qm.ActiveIndex("list")
 			svc.mu.RUnlock()
-			if idx == 2 && strings.Contains(note, "播放失败") && resolveCalls.Load() > 0 {
-				// On headless CI without audio sink, PlayTrackWithGen fails at ensureSpeaker; verify we still reached track 2.
+			if idx == 2 && strings.Contains(note, "播放失败") && !strings.Contains(note, "no playable URL") {
+				// On headless CI without audio sink, PlayTrackWithGen fails at ensureSpeaker before resolve(); verify we reached track 2.
 				break
 			}
 			time.Sleep(10 * time.Millisecond)
@@ -1909,8 +1909,20 @@ func TestAutoSkipOnFailureWithCapAndModeGuards(t *testing.T) {
 		if got := svc.qm.ActiveIndex("list"); got != 2 {
 			t.Fatalf("expected auto-skip to reach track idx 2, got %d", got)
 		}
-		if resolveCalls.Load() == 0 {
-			t.Fatalf("expected track 3002 to be resolved after skipping bad tracks")
+		svc.mu.RLock()
+		note := svc.statusNote
+		svc.mu.RUnlock()
+		if svc.player.HasLoadedTrack() {
+			if resolveCalls.Load() == 0 {
+				t.Fatalf("expected track 3002 to be resolved after skipping bad tracks")
+			}
+			if note != "" {
+				t.Fatalf("expected statusNote to clear after playing track 3002, got %q", note)
+			}
+		} else {
+			if !strings.Contains(note, "播放失败") || strings.Contains(note, "no playable URL") {
+				t.Fatalf("expected headless audio-sink error at track 2, got statusNote=%q (resolveCalls=%d)", note, resolveCalls.Load())
+			}
 		}
 	})
 }
