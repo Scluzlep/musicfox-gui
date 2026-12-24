@@ -1,6 +1,10 @@
-# MusicFox v3.0.5
+# MusicFox v3.0.6
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.6 核心亮点
+
+- 依赖同步：`github.com/go-musicfox/netease-music: v1.7.0 -> v1.7.2`
 
 ## v3.0.5 核心亮点
 

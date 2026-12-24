@@ -5,11 +5,12 @@ go 1.27.4
 require (
 	gioui.org v0.10.3
 	github.com/buger/jsonparser v1.1.1
-	github.com/go-musicfox/netease-music v1.7.0
+	github.com/go-musicfox/netease-music v1.7.2
 	github.com/go-ole/go-ole v1.3.0
 	github.com/go-text/typesetting v0.3.5
 	github.com/godbus/dbus/v5 v5.2.2
 	github.com/gopxl/beep/v2 v2.1.1
+	github.com/mewkiz/flac v1.0.12
 	github.com/saltosystems/winrt-go v0.1.4
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	github.com/tc-hib/winres v0.3.1
@@ -33,7 +34,6 @@ require (
 	github.com/jfreymuth/oggvorbis v1.0.5 // indirect
 	github.com/jfreymuth/vorbis v1.0.2 // indirect
 	github.com/klauspost/compress v1.17.11 // indirect
-	github.com/mewkiz/flac v1.0.12 // indirect
 	github.com/mewkiz/pkg v0.0.0-20230226050401-4010bf0fec14 // indirect
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/nfnt/resize v0.0.0-20180221191011-83c6a9932646 // indirect
