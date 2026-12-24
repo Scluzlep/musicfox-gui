@@ -25,7 +25,7 @@ type ArtistBrief struct {
 }
 
 type PlaySource struct {
-	Kind     string `json:"kind,omitempty"` // playlist, artist, album, search, fm, cloud, toplist, daily, explore
+	Kind     string `json:"kind,omitempty"` // playlist, artist, album, search, fm, cloud, toplist, daily, explore, recent, intelligence
 	ID       int64  `json:"id,omitempty"`
 	Name     string `json:"name,omitempty"`
 	CoverURL string `json:"cover_url,omitempty"`
@@ -94,11 +94,14 @@ func TrackEqual(a, b Track) bool {
 }
 
 type Playlist struct {
-	ID         int64  `json:"id"`
-	Name       string `json:"name"`
-	CoverURL   string `json:"cover_url"`
-	TrackCount int    `json:"track_count"`
-	Creator    string `json:"creator"`
+	ID          int64  `json:"id"`
+	Name        string `json:"name"`
+	CoverURL    string `json:"cover_url"`
+	TrackCount  int    `json:"track_count"`
+	Creator     string `json:"creator"`
+	UserID      int64  `json:"user_id,omitempty"`
+	Subscribed  bool   `json:"subscribed,omitempty"`
+	SpecialType int    `json:"special_type,omitempty"`
 }
 
 type PlaylistDetailResponse struct {
@@ -359,6 +362,11 @@ type DeletePlaylistRequest struct {
 type SubRequest struct {
 	ID        int64 `json:"id"`
 	Subscribe bool  `json:"subscribe"`
+}
+
+type FMTrashRequest struct {
+	ID      int64 `json:"id"`
+	TimeSec int64 `json:"time_sec,omitempty"`
 }
 
 type Client struct {
@@ -633,6 +641,37 @@ func (c *Client) CreatePlaylist(ctx context.Context, name string, privacy bool) 
 func (c *Client) DeletePlaylist(ctx context.Context, pid int64) error {
 	return c.do(ctx, http.MethodPost, "/api/playlist/delete", DeletePlaylistRequest{
 		ID: pid,
+	}, nil)
+}
+
+func (c *Client) SubPlaylist(ctx context.Context, pid int64, subscribe bool) error {
+	return c.do(ctx, http.MethodPost, "/api/playlist/sub", SubRequest{
+		ID:        pid,
+		Subscribe: subscribe,
+	}, nil)
+}
+
+func (c *Client) RecentSongs(ctx context.Context, limit int) ([]Track, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	var res []Track
+	path := fmt.Sprintf("/api/recent/songs?limit=%d", limit)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) IntelligenceList(ctx context.Context, songID, playlistID int64) ([]Track, error) {
+	var res []Track
+	path := fmt.Sprintf("/api/intelligence?id=%d&pid=%d", songID, playlistID)
+	err := c.do(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
+
+func (c *Client) FMTrash(ctx context.Context, songID, playedSec int64) error {
+	return c.do(ctx, http.MethodPost, "/api/fm/trash", FMTrashRequest{
+		ID:      songID,
+		TimeSec: playedSec,
 	}, nil)
 }
 

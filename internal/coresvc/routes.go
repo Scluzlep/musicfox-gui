@@ -524,6 +524,87 @@ func (s *coreService) routes() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}))
 
+	mux.HandleFunc("/api/playlist/sub", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.SubRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ID <= 0 {
+			http.Error(w, "invalid playlist id", http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.SubPlaylist(req.ID, req.Subscribe); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
+	mux.HandleFunc("/api/recent/songs", auth(func(w http.ResponseWriter, r *http.Request) {
+		s.mu.RLock()
+		u := s.user
+		s.mu.RUnlock()
+		if (u == nil || u.UserID == 0) && !s.ncm.HasLoginCookie() {
+			http.Error(w, "not logged in", http.StatusUnauthorized)
+			return
+		}
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 100
+		}
+		res, err := s.ncm.RecentSongs(limit)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/intelligence", auth(func(w http.ResponseWriter, r *http.Request) {
+		songID, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+		if err != nil || songID <= 0 {
+			http.Error(w, "invalid song id", http.StatusBadRequest)
+			return
+		}
+		pid, err := strconv.ParseInt(r.URL.Query().Get("pid"), 10, 64)
+		if err != nil || pid <= 0 {
+			http.Error(w, "invalid playlist id", http.StatusBadRequest)
+			return
+		}
+		res, err := s.ncm.IntelligenceList(songID, pid)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}))
+
+	mux.HandleFunc("/api/fm/trash", auth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req protocol.FMTrashRequest
+		if err := decodeJSONBody(w, r, &req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.ID <= 0 {
+			http.Error(w, "invalid song id", http.StatusBadRequest)
+			return
+		}
+		if err := s.ncm.FMTrash(req.ID, req.TimeSec); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}))
+
 	return mux
 }
 

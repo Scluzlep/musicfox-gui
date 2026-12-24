@@ -2385,7 +2385,11 @@ type rawPlaylist struct {
 	CoverImgURL string `json:"coverImgUrl"`
 	PicURL      string `json:"picUrl"`
 	TrackCount  int    `json:"trackCount"`
+	UserID      int64  `json:"userId"`
+	Subscribed  bool   `json:"subscribed"`
+	SpecialType int    `json:"specialType"`
 	Creator     struct {
+		UserID   int64  `json:"userId"`
 		Nickname string `json:"nickname"`
 	} `json:"creator"`
 }
@@ -2395,12 +2399,19 @@ func (p rawPlaylist) toDTO() protocol.Playlist {
 	if cover == "" {
 		cover = p.PicURL
 	}
+	uid := p.UserID
+	if uid == 0 {
+		uid = p.Creator.UserID
+	}
 	return protocol.Playlist{
-		ID:         p.ID,
-		Name:       p.Name,
-		CoverURL:   normalizeHTTPS(cover),
-		TrackCount: p.TrackCount,
-		Creator:    p.Creator.Nickname,
+		ID:          p.ID,
+		Name:        p.Name,
+		CoverURL:    normalizeHTTPS(cover),
+		TrackCount:  p.TrackCount,
+		Creator:     p.Creator.Nickname,
+		UserID:      uid,
+		Subscribed:  p.Subscribed,
+		SpecialType: p.SpecialType,
 	}
 }
 
@@ -2574,4 +2585,285 @@ func (t rawTrack) toDTO(isLiked func(int64) bool) protocol.Track {
 		DurationMs: dur,
 		Liked:      liked,
 	}
+}
+
+// PlayReport holds fields sent to NetEase's listening history / statistics endpoint.
+type PlayReport struct {
+	SongID     int64
+	SourceType string
+	SourceID   int64
+	PlayedSec  int64
+	EndType    string // playend | ui | interrupt | exception
+}
+
+// MapPlaySourceToWeblog translates a protocol.PlaySource into NetEase weblog sourceType/sourceId values.
+func MapPlaySourceToWeblog(src *protocol.PlaySource) (string, int64) {
+	if src == nil {
+		return "list", 0
+	}
+	switch strings.ToLower(strings.TrimSpace(src.Kind)) {
+	case "playlist", "toplist", "explore", "intelligence":
+		return "list", src.ID
+	case "album":
+		return "album", src.ID
+	case "daily":
+		return "dailySongRecommend", 0
+	case "fm":
+		return "userfm", 0
+	case "artist":
+		return "artist", src.ID
+	default:
+		return "list", src.ID
+	}
+}
+
+func (c *Client) weblogAPIURL() string {
+	const base = "https://clientlogusf.music.163.com/weapi/feedback/weblog"
+	csrf := util.GetCsrfToken(c.cookieJar())
+	if csrf == "" {
+		return base
+	}
+	return base + "?csrf_token=" + url.QueryEscape(csrf)
+}
+
+func buildPlayStartLogs(songID, sourceID int64) []map[string]any {
+	content := ""
+	if sourceID > 0 {
+		content = "id=" + strconv.FormatInt(sourceID, 10)
+	}
+	return []map[string]any{
+		{
+			"action": "startplay",
+			"json": map[string]any{
+				"id":          songID,
+				"type":        "song",
+				"content":     content,
+				"mainsite":    "1",
+				"mainsiteWeb": "1",
+			},
+		},
+	}
+}
+
+func buildPlayEndLogs(rep PlayReport) []map[string]any {
+	endType := strings.TrimSpace(rep.EndType)
+	if endType == "" {
+		endType = "playend"
+	}
+	sourceType := strings.TrimSpace(rep.SourceType)
+	if sourceType == "" {
+		sourceType = "list"
+	}
+	playedSec := rep.PlayedSec
+	if playedSec < 0 {
+		playedSec = 0
+	}
+	jsonData := map[string]any{
+		"type":        "song",
+		"wifi":        1,
+		"download":    0,
+		"id":          rep.SongID,
+		"time":        playedSec,
+		"end":         endType,
+		"source":      sourceType,
+		"mainsite":    "1",
+		"mainsiteWeb": "1",
+		"content":     "",
+	}
+	if rep.SourceID > 0 {
+		sidStr := strconv.FormatInt(rep.SourceID, 10)
+		jsonData["sourceId"] = sidStr
+		jsonData["content"] = "id=" + sidStr
+	}
+	return []map[string]any{
+		{
+			"action": "play",
+			"json":   jsonData,
+		},
+	}
+}
+
+func (c *Client) ReportPlayStart(ctx context.Context, songID int64, sourceType string, sourceID int64) error {
+	if songID <= 0 || !c.HasLoginCookie() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawLogs, err := json.Marshal(buildPlayStartLogs(songID, sourceID))
+	if err != nil {
+		return err
+	}
+	code, body, err := c.callWeapiCtx(ctx, c.weblogAPIURL(), map[string]any{
+		"logs": string(rawLogs),
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("report play start failed", code, body)
+	}
+	return nil
+}
+
+func (c *Client) ReportPlayEnd(ctx context.Context, rep PlayReport) error {
+	if rep.SongID <= 0 || !c.HasLoginCookie() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rawLogs, err := json.Marshal(buildPlayEndLogs(rep))
+	if err != nil {
+		return err
+	}
+	code, body, err := c.callWeapiCtx(ctx, c.weblogAPIURL(), map[string]any{
+		"logs": string(rawLogs),
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("report play end failed", code, body)
+	}
+	return nil
+}
+
+func (c *Client) RecentSongs(limit int) ([]protocol.Track, error) {
+	if limit <= 0 {
+		limit = 100
+	} else if limit > 300 {
+		limit = 300
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/play-record/song/list", map[string]any{
+		"limit": strconv.Itoa(limit),
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, apiError("recent songs failed", code, body)
+	}
+	var payload struct {
+		Data struct {
+			List []struct {
+				ResourceID string    `json:"resourceId"`
+				PlayTime   int64     `json:"playTime"`
+				Data       *rawTrack `json:"data"`
+			} `json:"list"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Track, 0, len(payload.Data.List))
+	seen := make(map[int64]bool, len(payload.Data.List))
+	for _, item := range payload.Data.List {
+		if item.Data == nil || item.Data.ID <= 0 || seen[item.Data.ID] {
+			continue
+		}
+		seen[item.Data.ID] = true
+		out = append(out, item.Data.toDTO(c.IsLiked))
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func (c *Client) SubPlaylist(pid int64, subscribe bool) error {
+	if pid <= 0 {
+		return fmt.Errorf("invalid playlist id %d", pid)
+	}
+	action := "unsubscribe"
+	if subscribe {
+		action = "subscribe"
+	}
+	code, body, err := c.callWeapi("https://music.163.com/weapi/playlist/"+action, map[string]any{
+		"id": pid,
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("playlist sub failed", code, body)
+	}
+	return nil
+}
+
+func (c *Client) IntelligenceList(songID, playlistID int64) ([]protocol.Track, error) {
+	if songID <= 0 || playlistID <= 0 {
+		return nil, fmt.Errorf("invalid intelligence parameters: song=%d playlist=%d", songID, playlistID)
+	}
+	sidStr := strconv.FormatInt(songID, 10)
+	pidStr := strconv.FormatInt(playlistID, 10)
+	code, body, err := c.callWeapi("https://music.163.com/weapi/playmode/intelligence/list", map[string]any{
+		"songId":       sidStr,
+		"type":         "fromPlayOne",
+		"playlistId":   pidStr,
+		"startMusicId": sidStr,
+		"count":        "1",
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return nil, err
+	}
+	if code != 200 {
+		return nil, apiError("intelligence list failed", code, body)
+	}
+	var payload struct {
+		Data []struct {
+			ID       int64     `json:"id"`
+			SongInfo *rawTrack `json:"songInfo"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, err
+	}
+	out := make([]protocol.Track, 0, len(payload.Data))
+	seen := make(map[int64]bool, len(payload.Data))
+	for _, item := range payload.Data {
+		if item.SongInfo == nil || item.SongInfo.ID <= 0 || seen[item.SongInfo.ID] {
+			continue
+		}
+		seen[item.SongInfo.ID] = true
+		out = append(out, item.SongInfo.toDTO(c.IsLiked))
+	}
+	return out, nil
+}
+
+func (c *Client) FMTrash(songID, playedSec int64) error {
+	if songID <= 0 {
+		return fmt.Errorf("invalid song id %d", songID)
+	}
+	if playedSec < 0 {
+		playedSec = 0
+	}
+	apiURL := fmt.Sprintf("https://music.163.com/weapi/radio/trash/add?alg=RT&songId=%d&time=%d", songID, playedSec)
+	code, body, err := c.callWeapi(apiURL, map[string]any{
+		"songId": strconv.FormatInt(songID, 10),
+	}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("fm trash failed", code, body)
+	}
+	return nil
+}
+
+func (c *Client) RefreshLogin(ctx context.Context) error {
+	if !c.HasLoginCookie() {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	code, body, err := c.callWeapiCtx(ctx, "https://music.163.com/weapi/login/token/refresh", map[string]any{}, &http.Cookie{Name: "os", Value: "pc"})
+	if err != nil {
+		return err
+	}
+	if code != 200 {
+		return apiError("refresh login failed", code, body)
+	}
+	return nil
 }

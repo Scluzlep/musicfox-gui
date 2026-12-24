@@ -126,12 +126,14 @@ type coreService struct {
 	cachedQueueVer   uint64
 	cachedMiniQueue  []MiniTrackItem
 
-	playGen           uint64
-	playLoadedAt      time.Time
-	autoSkipSeq       uint64
-	autoSkipFailCount int
-	hasAutoSkipFails  atomic.Bool
-	autoSkipDelay     time.Duration
+	playGen              uint64
+	playLoadedAt         time.Time
+	session              *playSession
+	loginRefreshInterval time.Duration
+	autoSkipSeq          uint64
+	autoSkipFailCount    int
+	hasAutoSkipFails     atomic.Bool
+	autoSkipDelay        time.Duration
 
 	audioMu         sync.RWMutex
 	audioDevices    []protocol.AudioDevice
@@ -401,6 +403,7 @@ func startService(opts Options, flags coreFlags, drv PlatformDriver) (*Instance,
 		_ = svc.server.Serve(ln)
 	}()
 	go svc.tickerLoop()
+	go svc.loginRefreshLoop()
 	if !opts.Embedded {
 		shouldOpenUI := flags.reopenUI || ((flags.autoStartLaunch || (flags.fromTask && svc.isAutoStartEnabled())) && svc.isAutoStartOpenUI())
 		if shouldOpenUI {
@@ -410,6 +413,9 @@ func startService(opts Options, flags coreFlags, drv PlatformDriver) (*Instance,
 
 	if ncm.HasLoginCookie() {
 		go func() {
+			rCtx, rCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = svc.ncm.RefreshLogin(rCtx)
+			rCancel()
 			if prof, err := svc.ncm.AccountInfo(); err == nil && prof != nil {
 				svc.mu.Lock()
 				svc.user = prof
@@ -441,6 +447,14 @@ func startService(opts Options, flags coreFlags, drv PlatformDriver) (*Instance,
 
 func (s *coreService) cleanup() {
 	s.capturePositionBeforeClose()
+	s.mu.Lock()
+	quitRep := s.finishPlaySessionLocked("interrupt")
+	s.mu.Unlock()
+	if quitRep != nil && s.ncm != nil && s.ncm.HasLoginCookie() {
+		rCtx, rCancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+		_ = s.ncm.ReportPlayEnd(rCtx, *quitRep)
+		rCancel()
+	}
 	snap := s.buildSnapshot(true)
 	snap.Quitting = true
 	s.broadcast(snap)
@@ -1186,12 +1200,15 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 	}
 	s.statusNote = ""
 	quality := s.cfg.Quality
+	srcCopy := clonePlaySource(s.playSource)
+	prevRep := s.finishPlaySessionLocked("ui")
 	s.autoSkipSeq++
 	myGen, cleanupPrev := s.player.PreparePlayAtAsync(tr.DurationMs, startPosMs)
 	s.playGen = myGen
 	s.playLoadedAt = time.Time{}
 	s.mu.Unlock()
 
+	s.reportPlayEndAsync(prevRep)
 	s.saveQueueAsync()
 	s.syncSMTCTrack(&tr)
 	s.broadcastFullSnapshot()
@@ -1200,7 +1217,7 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 		s.fetchLyricsAsync(tr.ID)
 	}
 
-	go func(gen uint64, cleanup func(), track protocol.Track, qual string, initPos int64) {
+	go func(gen uint64, cleanup func(), track protocol.Track, qual string, initPos int64, src *protocol.PlaySource) {
 		if cleanup != nil {
 			cleanup()
 		}
@@ -1208,11 +1225,17 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 			return s.ncm.ResolveTrackStream(ctx, track, q)
 		})
 		if err == nil {
+			var shouldReportStart bool
 			s.mu.Lock()
 			if s.playGen == gen && s.current != nil && s.current.ID == track.ID {
 				s.playLoadedAt = time.Now()
+				s.startPlaySessionLocked(gen, track, src)
+				shouldReportStart = true
 			}
 			s.mu.Unlock()
+			if shouldReportStart {
+				s.reportPlayStartAsync(track.ID, src)
+			}
 			s.broadcastSnapshot()
 			return
 		}
@@ -1229,7 +1252,7 @@ func (s *coreService) playAtIndexFrom(idx int, startPosMs int64) {
 		s.onPlaybackFailedLocked(err)
 		s.mu.Unlock()
 		s.broadcastSnapshot()
-	}(myGen, cleanupPrev, tr, quality, startPosMs)
+	}(myGen, cleanupPrev, tr, quality, startPosMs, srcCopy)
 }
 
 func (s *coreService) resetAutoSkipFailuresLocked() {
@@ -1322,9 +1345,11 @@ func (s *coreService) onStreamError(err error) {
 		s.resetAutoSkipFailuresLocked()
 	}
 	s.playLoadedAt = time.Time{}
+	errRep := s.finishPlaySessionLocked("exception")
 	s.statusNote = "播放失败: " + err.Error()
 	s.onPlaybackFailedLocked(err)
 	s.mu.Unlock()
+	s.reportPlayEndAsync(errRep)
 	s.broadcastSnapshot()
 }
 
@@ -1368,6 +1393,9 @@ func (s *coreService) playOrResume() {
 		return
 	}
 	if s.player.HasLoadedTrack() {
+		s.mu.Lock()
+		s.resumePlaySessionLocked()
+		s.mu.Unlock()
 		s.player.Resume()
 		s.broadcastSnapshot()
 		return
@@ -1386,6 +1414,7 @@ func (s *coreService) playOrResume() {
 func (s *coreService) pausePlayback() {
 	s.mu.Lock()
 	s.autoSkipSeq++
+	s.pausePlaySessionLocked()
 	s.mu.Unlock()
 	s.player.Pause()
 	s.saveQueueAsync()
@@ -1418,18 +1447,21 @@ func (s *coreService) onTrackEnded() {
 	s.resetAutoSkipFailuresLocked()
 	s.autoSkipSeq++
 	s.playLoadedAt = time.Time{}
+	endRep := s.finishPlaySessionLocked("playend")
 	next, ok := s.qm.Step(1, true, s.cfg.PlayMode)
 	if !ok {
 		s.endedAtQueueTail = true
 		s.resumePosMs = 0
 		s.playGen = 0
 		s.mu.Unlock()
+		s.reportPlayEndAsync(endRep)
 		s.player.Stop()
 		s.saveQueueAsync()
 		s.broadcastSnapshot()
 		return
 	}
 	s.mu.Unlock()
+	s.reportPlayEndAsync(endRep)
 	s.playAtIndex(next)
 }
 
@@ -1796,6 +1828,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.queueVer++
 	}
 	if empty {
+		prevRep := s.finishPlaySessionLocked("ui")
 		s.current = nil
 		s.resumePosMs = 0
 		s.lyrics = nil
@@ -1806,6 +1839,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.autoSkipSeq++
 		s.resetAutoSkipFailuresLocked()
 		s.mu.Unlock()
+		s.reportPlayEndAsync(prevRep)
 		s.player.Stop()
 		s.saveQueueAsync()
 		s.syncSMTCTrack(nil)
@@ -1821,6 +1855,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 			s.playAtIndex(nextIdx)
 			return
 		}
+		prevRep := s.finishPlaySessionLocked("ui")
 		tr, _ := s.qm.Current(mode)
 		if tr != nil {
 			tr.Liked = s.ncm.IsLiked(tr.ID)
@@ -1833,6 +1868,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 		s.playGen = 0
 		s.playLoadedAt = time.Time{}
 		s.mu.Unlock()
+		s.reportPlayEndAsync(prevRep)
 		s.player.Stop()
 		s.saveQueueAsync()
 		s.syncSMTCTrack(tr)
@@ -1850,6 +1886,7 @@ func (s *coreService) removeQueueIndex(idx int) {
 
 func (s *coreService) clearQueue() {
 	s.mu.Lock()
+	prevRep := s.finishPlaySessionLocked("ui")
 	s.qm.Clear()
 	s.current = nil
 	s.resumePosMs = 0
@@ -1864,10 +1901,135 @@ func (s *coreService) clearQueue() {
 	s.autoSkipSeq++
 	s.resetAutoSkipFailuresLocked()
 	s.mu.Unlock()
+	s.reportPlayEndAsync(prevRep)
 	s.player.Stop()
 	s.saveQueueAsync()
 	s.syncSMTCTrack(nil)
 	s.broadcastFullSnapshot()
+}
+
+type playSession struct {
+	gen         uint64
+	trackID     int64
+	durationMs  int64
+	source      *protocol.PlaySource
+	accumulated time.Duration
+	resumedAt   time.Time
+	endReported bool
+}
+
+func (s *coreService) startPlaySessionLocked(gen uint64, track protocol.Track, src *protocol.PlaySource) {
+	if track.ID <= 0 {
+		s.session = nil
+		return
+	}
+	s.session = &playSession{
+		gen:        gen,
+		trackID:    track.ID,
+		durationMs: track.DurationMs,
+		source:     clonePlaySource(src),
+		resumedAt:  time.Now(),
+	}
+}
+
+func (s *coreService) pausePlaySessionLocked() {
+	if s.session == nil || s.session.resumedAt.IsZero() {
+		return
+	}
+	s.session.accumulated += time.Since(s.session.resumedAt)
+	s.session.resumedAt = time.Time{}
+}
+
+func (s *coreService) resumePlaySessionLocked() {
+	if s.session == nil || !s.session.resumedAt.IsZero() {
+		return
+	}
+	s.session.resumedAt = time.Now()
+}
+
+func (s *coreService) finishPlaySessionLocked(endType string) *netease.PlayReport {
+	sess := s.session
+	if sess == nil || sess.endReported || sess.trackID <= 0 {
+		s.session = nil
+		return nil
+	}
+	if !sess.resumedAt.IsZero() {
+		sess.accumulated += time.Since(sess.resumedAt)
+		sess.resumedAt = time.Time{}
+	}
+	sess.endReported = true
+	s.session = nil
+
+	playedSec := int64(sess.accumulated / time.Second)
+	durSec := sess.durationMs / 1000
+	if endType == "playend" && durSec > 0 && playedSec <= 0 {
+		playedSec = durSec
+	}
+	if durSec > 0 && playedSec > durSec {
+		playedSec = durSec
+	}
+	minSec := int64(5)
+	if endType == "playend" {
+		minSec = 1
+	}
+	if playedSec < minSec {
+		return nil
+	}
+	srcType, srcID := netease.MapPlaySourceToWeblog(sess.source)
+	return &netease.PlayReport{
+		SongID:     sess.trackID,
+		SourceType: srcType,
+		SourceID:   srcID,
+		PlayedSec:  playedSec,
+		EndType:    endType,
+	}
+}
+
+func (s *coreService) reportPlayStartAsync(trackID int64, src *protocol.PlaySource) {
+	if trackID <= 0 || s.ncm == nil || !s.ncm.HasLoginCookie() {
+		return
+	}
+	srcType, srcID := netease.MapPlaySourceToWeblog(src)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = s.ncm.ReportPlayStart(ctx, trackID, srcType, srcID)
+	}()
+}
+
+func (s *coreService) reportPlayEndAsync(rep *netease.PlayReport) {
+	if rep == nil || rep.SongID <= 0 || s.ncm == nil || !s.ncm.HasLoginCookie() {
+		return
+	}
+	r := *rep
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		_ = s.ncm.ReportPlayEnd(ctx, r)
+	}()
+}
+
+func (s *coreService) loginRefreshLoop() {
+	s.mu.RLock()
+	interval := s.loginRefreshInterval
+	s.mu.RUnlock()
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.quitCh:
+			return
+		case <-ticker.C:
+			if s.ncm != nil && s.ncm.HasLoginCookie() {
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				_ = s.ncm.RefreshLogin(ctx)
+				cancel()
+			}
+		}
+	}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

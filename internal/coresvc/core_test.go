@@ -1926,3 +1926,95 @@ func TestAutoSkipOnFailureWithCapAndModeGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestPlaySessionScrobbleThresholdsAndNewRoutes(t *testing.T) {
+	svc := newTestCoreService(t)
+
+	// 1. Play session accumulation, pause/resume, ui <5s skip vs >=5s report, playend fallback & cap.
+	svc.mu.Lock()
+	svc.startPlaySessionLocked(1, protocol.Track{ID: 1001, DurationMs: 180_000}, &protocol.PlaySource{Kind: "playlist", ID: 77})
+	svc.session.accumulated = 3 * time.Second
+	svc.pausePlaySessionLocked()
+	svc.resumePlaySessionLocked()
+	repShortUI := svc.finishPlaySessionLocked("ui")
+	if repShortUI != nil {
+		t.Fatalf("expected ui skip under 5s to be dropped, got %+v", repShortUI)
+	}
+
+	svc.startPlaySessionLocked(2, protocol.Track{ID: 1002, DurationMs: 120_000}, &protocol.PlaySource{Kind: "playlist", ID: 88})
+	svc.session.accumulated = 42 * time.Second
+	svc.session.resumedAt = time.Time{}
+	repUI := svc.finishPlaySessionLocked("ui")
+	if repUI == nil || repUI.SongID != 1002 || repUI.SourceType != "list" || repUI.SourceID != 88 || repUI.PlayedSec != 42 || repUI.EndType != "ui" {
+		t.Fatalf("unexpected ui PlayReport: %+v", repUI)
+	}
+
+	svc.startPlaySessionLocked(3, protocol.Track{ID: 1003, DurationMs: 150_000}, &protocol.PlaySource{Kind: "fm"})
+	svc.session.accumulated = 0
+	svc.session.resumedAt = time.Time{}
+	repEnd := svc.finishPlaySessionLocked("playend")
+	if repEnd == nil || repEnd.SongID != 1003 || repEnd.SourceType != "userfm" || repEnd.SourceID != 0 || repEnd.PlayedSec != 150 || repEnd.EndType != "playend" {
+		t.Fatalf("unexpected playend PlayReport: %+v", repEnd)
+	}
+
+	svc.startPlaySessionLocked(4, protocol.Track{ID: 1004, DurationMs: 60_000}, &protocol.PlaySource{Kind: "album", ID: 55})
+	svc.session.accumulated = 95 * time.Second
+	svc.session.resumedAt = time.Time{}
+	repCap := svc.finishPlaySessionLocked("playend")
+	if repCap == nil || repCap.PlayedSec != 60 || repCap.SourceType != "album" || repCap.SourceID != 55 {
+		t.Fatalf("expected playend PlayedSec capped to duration 60s, got %+v", repCap)
+	}
+	svc.mu.Unlock()
+
+	// 2. New HTTP routes: /api/recent/songs, /api/playlist/sub, /api/intelligence, /api/fm/trash.
+	svc.mu.Lock()
+	svc.user = &protocol.UserProfile{UserID: 42, Nickname: "Tester"}
+	svc.mu.Unlock()
+	svc.ncm.SetHTTPClient(&http.Client{
+		Transport: coresvcRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			mkJSON := func(body string) *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}
+			}
+			switch r.URL.Path {
+			case "/weapi/play-record/song/list":
+				return mkJSON(`{"code":200,"data":{"total":1,"list":[{"resourceId":"501","playTime":123,"data":{"id":501,"name":"Recent One","dt":190000,"ar":[{"id":1,"name":"Artist"}]}}]}}`), nil
+			case "/weapi/playlist/subscribe", "/weapi/playlist/unsubscribe":
+				return mkJSON(`{"code":200}`), nil
+			case "/weapi/playmode/intelligence/list":
+				return mkJSON(`{"code":200,"data":[{"id":601,"songInfo":{"id":601,"name":"Heart Song","dt":210000}}]}`), nil
+			case "/weapi/radio/trash/add":
+				return mkJSON(`{"code":200}`), nil
+			default:
+				t.Fatalf("unexpected netease path: %s", r.URL.Path)
+				return nil, nil
+			}
+		}),
+	})
+
+	ts := httptest.NewServer(svc.routes())
+	defer ts.Close()
+	client := protocol.NewClient(strings.TrimPrefix(ts.URL, "http://"), svc.token)
+	ctx := context.Background()
+
+	recent, err := client.RecentSongs(ctx, 20)
+	if err != nil || len(recent) != 1 || recent[0].ID != 501 {
+		t.Fatalf("RecentSongs route failed: err=%v res=%+v", err, recent)
+	}
+	if err := client.SubPlaylist(ctx, 777, true); err != nil {
+		t.Fatalf("SubPlaylist(true) route failed: %v", err)
+	}
+	if err := client.SubPlaylist(ctx, 777, false); err != nil {
+		t.Fatalf("SubPlaylist(false) route failed: %v", err)
+	}
+	intel, err := client.IntelligenceList(ctx, 601, 777)
+	if err != nil || len(intel) != 1 || intel[0].ID != 601 {
+		t.Fatalf("IntelligenceList route failed: err=%v res=%+v", err, intel)
+	}
+	if err := client.FMTrash(ctx, 801, 25); err != nil {
+		t.Fatalf("FMTrash route failed: %v", err)
+	}
+}

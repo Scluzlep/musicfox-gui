@@ -1,6 +1,12 @@
-# MusicFox v3.0.4
+# MusicFox v3.0.5
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 三端发布。
+
+## v3.0.5 核心亮点
+
+- **听歌统计上报与「最近播放」**：接入网易云 `weapi/feedback/weblog` 播放开始（`startplay`）与结束（`playend` / `ui` / `interrupt` / `exception`）上报，精确累计实际播放时长（暂停不计入，切歌不足 5 秒过滤），并在「音乐库」新增「最近播放」标签页（支持一键播放全部与桌面/移动端共享行交互）。
+- **收藏他人歌单、心动模式与私人 FM 垃圾桶**：歌单详情支持收藏/取消收藏他人歌单；「我喜欢的音乐」卡片与详情页新增「心动模式」（`playmode/intelligence/list`）；首页私人 FM 卡片与桌面/移动端播放页新增垃圾桶按钮（`radio/trash/add`），点击后上报并自动切到下一首。
+- **登录态自动刷新**：启动时及运行期间每 6 小时自动调用 `login/token/refresh` 续期 Cookie，降低长时间使用掉登录概率。
 
 ## v3.0.4 核心亮点
 

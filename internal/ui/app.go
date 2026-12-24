@@ -158,6 +158,10 @@ type frameView struct {
 	subArtistsLoaded    bool
 	subArtistsLoading   bool
 	subArtists          []protocol.Artist
+	recentSongsLoaded   bool
+	recentSongsLoading  bool
+	recentSongs         []protocol.Track
+	heartModeLoading    bool
 
 	cloudLoaded   bool
 	cloudLoading  bool
@@ -356,6 +360,7 @@ type App struct {
 	btnHomeFMPlay      widget.Clickable
 	btnHomeFMNext      widget.Clickable
 	btnHomeFMHeart     widget.Clickable
+	btnHomeFMTrash     widget.Clickable
 	btnHomeExploreMore widget.Clickable
 	homeRecClicks      []widget.Clickable
 	homeTopClicks      []widget.Clickable
@@ -376,23 +381,30 @@ type App struct {
 	playlistsLoaded  bool
 	playlistsLoading bool
 	playlists        []protocol.Playlist
-	libList          widget.List
-	libFilter        int
-	libFilterClicks  [5]widget.Clickable
-	btnLibLikedCard  widget.Clickable
-	btnLibLikedPlay  widget.Clickable
-	libQuickClicks   []widget.Clickable
-	btnLibCreatePl   widget.Clickable
-	btnLibRefresh    widget.Clickable
-	libQuickTags     [6]byte
-	libCardClicks    []widget.Clickable
-	libDelClicks     []widget.Clickable
-	subAlbumsLoaded  bool
-	subAlbumsLoading bool
-	subAlbums        []protocol.Album
-	subArtistsLoaded bool
-	subArtistsLoading bool
-	subArtists       []protocol.Artist
+	libList            widget.List
+	libFilter          int
+	libFilterClicks    [6]widget.Clickable
+	btnLibLikedCard    widget.Clickable
+	btnLibLikedPlay    widget.Clickable
+	btnLibHeartMode    widget.Clickable
+	libQuickClicks     []widget.Clickable
+	btnLibCreatePl     widget.Clickable
+	btnLibRefresh      widget.Clickable
+	libQuickTags       [6]byte
+	libCardClicks      []widget.Clickable
+	libDelClicks       []widget.Clickable
+	subAlbumsLoaded    bool
+	subAlbumsLoading   bool
+	subAlbums          []protocol.Album
+	subArtistsLoaded   bool
+	subArtistsLoading  bool
+	subArtists         []protocol.Artist
+	recentSongsLoaded  bool
+	recentSongsLoading bool
+	recentSongs        []protocol.Track
+	recentRowState     []trackRowWidgets
+	btnRecentPlayAll   widget.Clickable
+	heartModeLoading   bool
 
 	// Detail views state
 	selectedPlaylist       *protocol.Playlist
@@ -428,6 +440,8 @@ type App struct {
 	btnDetailRefresh     widget.Clickable
 	btnDetailArtist      widget.Clickable
 	btnDetailDeletePl    widget.Clickable
+	btnPlaylistSub       widget.Clickable
+	btnDetailHeartMode   widget.Clickable
 
 	// Search state
 	searchQuery      string
@@ -698,6 +712,7 @@ type App struct {
 	btnNpAlbum         widget.Clickable
 	btnNpHeart         widget.Clickable
 	btnNpAddPl         widget.Clickable
+	btnNpFMTrash       widget.Clickable
 	btnNpMode          widget.Clickable
 	btnNpPrev          widget.Clickable
 	btnNpPlay          widget.Clickable
@@ -1545,6 +1560,10 @@ func (a *App) snapshotView() frameView {
 		subArtistsLoaded:        a.subArtistsLoaded,
 		subArtistsLoading:       a.subArtistsLoading,
 		subArtists:              a.subArtists,
+		recentSongsLoaded:       a.recentSongsLoaded,
+		recentSongsLoading:      a.recentSongsLoading,
+		recentSongs:             a.recentSongs,
+		heartModeLoading:        a.heartModeLoading,
 		cloudLoaded:             a.cloudLoaded,
 		cloudLoading:            a.cloudLoading,
 		cloudTotal:              a.cloudTotal,
@@ -2989,6 +3008,9 @@ func (a *App) inferCurrentPlaySource() *protocol.PlaySource {
 		}
 		return &protocol.PlaySource{Kind: "explore", Name: cat}
 	case routeLibrary:
+		if a.libFilter == 5 {
+			return &protocol.PlaySource{Kind: "recent", Name: "最近播放"}
+		}
 		return &protocol.PlaySource{Kind: "playlist", Name: "音乐库"}
 	}
 	return nil
@@ -3709,6 +3731,13 @@ func (a *App) loadPlaylistDetail(pl protocol.Playlist) {
 				} else if len(res.Tracks) > 0 && merged.TrackCount == 0 {
 					merged.TrackCount = len(res.Tracks)
 				}
+				if res.Playlist.UserID > 0 {
+					merged.UserID = res.Playlist.UserID
+				}
+				merged.Subscribed = res.Playlist.Subscribed
+				if res.Playlist.SpecialType != 0 {
+					merged.SpecialType = res.Playlist.SpecialType
+				}
 				a.selectedPlaylist = &merged
 				for i := range a.navHistory {
 					if a.navHistory[i].kind == routePlaylist && a.navHistory[i].playlist != nil && a.navHistory[i].playlist.ID == pl.ID {
@@ -3967,7 +3996,165 @@ func (a *App) navigateToPlaySource(src *protocol.PlaySource) {
 		a.navigateTo(navEntry{kind: routeExplore})
 	case "fm":
 		a.navigateTo(navEntry{kind: routeHome})
+	case "recent":
+		a.libFilter = 5
+		a.ensureRecentSongsLoaded()
+		a.navigateTo(navEntry{kind: routeLibrary})
+	case "intelligence":
+		if len(a.playlists) > 0 {
+			a.openPlaylistDetail(a.playlists[0])
+		} else {
+			a.navigateTo(navEntry{kind: routeLibrary})
+		}
 	}
+}
+
+func (a *App) ensureRecentSongsLoaded() {
+	a.mu.Lock()
+	skip := a.recentSongsLoaded || a.recentSongsLoading
+	a.mu.Unlock()
+	if skip {
+		return
+	}
+	a.loadRecentSongs(false)
+}
+
+func (a *App) loadRecentSongs(force bool) {
+	a.mu.Lock()
+	if a.recentSongsLoading && !force {
+		a.mu.Unlock()
+		return
+	}
+	a.recentSongsLoading = true
+	a.mu.Unlock()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		songs, err := a.client.RecentSongs(ctx, 100)
+		a.mu.Lock()
+		if err == nil {
+			a.recentSongs = songs
+			a.recentSongsLoaded = true
+		}
+		a.recentSongsLoading = false
+		a.mu.Unlock()
+		if err != nil {
+			a.setError("获取最近播放失败: " + err.Error())
+		}
+		a.invalidate()
+	}()
+}
+
+func (a *App) togglePlaylistSub(pl protocol.Playlist) {
+	if pl.ID <= 0 {
+		return
+	}
+	next := !pl.Subscribed
+	a.mu.Lock()
+	if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pl.ID {
+		cp := *a.selectedPlaylist
+		cp.Subscribed = next
+		a.selectedPlaylist = &cp
+	}
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.SubPlaylist(ctx, pl.ID, next); err != nil {
+			a.setError("歌单收藏操作失败: " + err.Error())
+			a.mu.Lock()
+			if a.selectedPlaylist != nil && a.selectedPlaylist.ID == pl.ID {
+				cp := *a.selectedPlaylist
+				cp.Subscribed = !next
+				a.selectedPlaylist = &cp
+			}
+			a.mu.Unlock()
+			a.invalidate()
+			return
+		}
+		a.loadLikedTracks(true)
+	}()
+}
+
+func (a *App) startIntelligenceMode(pid, seedSongID int64) {
+	if pid <= 0 || seedSongID <= 0 {
+		return
+	}
+	a.mu.Lock()
+	if a.heartModeLoading {
+		a.mu.Unlock()
+		return
+	}
+	a.heartModeLoading = true
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		tracks, err := a.client.IntelligenceList(ctx, seedSongID, pid)
+		a.mu.Lock()
+		a.heartModeLoading = false
+		a.mu.Unlock()
+		if err != nil {
+			a.setError("开启心动模式失败: " + err.Error())
+			a.invalidate()
+			return
+		}
+		if len(tracks) == 0 {
+			a.setError("心动模式暂无推荐歌曲")
+			a.invalidate()
+			return
+		}
+		a.playQueueWithSource(tracks, 0, &protocol.PlaySource{Kind: "intelligence", ID: pid, Name: "心动模式"})
+		a.invalidate()
+	}()
+}
+
+func (a *App) trashFMTrack(songID int64) {
+	if songID <= 0 {
+		return
+	}
+	a.mu.Lock()
+	var posSec int64
+	if a.snap.Current != nil && a.snap.Current.ID == songID {
+		posSec = a.snap.PositionMs / 1000
+	}
+	if len(a.fmTracks) > 0 {
+		filtered := make([]protocol.Track, 0, len(a.fmTracks))
+		curIdx := a.fmIndex
+		removedBeforeOrAt := -1
+		for i, tr := range a.fmTracks {
+			if tr.ID == songID {
+				removedBeforeOrAt = i
+				continue
+			}
+			filtered = append(filtered, tr)
+		}
+		a.fmTracks = filtered
+		if len(a.fmTracks) == 0 {
+			a.fmIndex = 0
+		} else if removedBeforeOrAt >= 0 && removedBeforeOrAt < curIdx {
+			a.fmIndex = max(0, curIdx-1)
+		} else if a.fmIndex >= len(a.fmTracks) {
+			a.fmIndex = 0
+		}
+	}
+	a.mu.Unlock()
+	a.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := a.client.FMTrash(ctx, songID, posSec); err != nil {
+			a.setError("移入垃圾桶失败: " + err.Error())
+		}
+	}()
+
+	a.playPersonalFM(false)
 }
 
 func (a *App) ensureSubAlbumsLoaded() {
@@ -4428,6 +4615,9 @@ func (a *App) doLogout() {
 		a.subAlbumsLoaded = false
 		a.subArtists = nil
 		a.subArtistsLoaded = false
+		a.recentSongs = nil
+		a.recentSongsLoaded = false
+		a.recentSongsLoading = false
 		a.selectedPlaylist = nil
 		a.playlistTracks = nil
 		a.playlistTrackIdx = nil

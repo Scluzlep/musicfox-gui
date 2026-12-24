@@ -1258,3 +1258,156 @@ func TestCloudTracksMetadataAndResolveTrackStreamFallback(t *testing.T) {
 		t.Fatalf("expected cloudCache cleared on Logout")
 	}
 }
+
+func TestScrobbleRecentSubPlaylistIntelligenceFMTrashAndRefresh(t *testing.T) {
+	c := newLoggedInTestClient(t, "u_features")
+	var (
+		gotPaths     []string
+		weblogCalls  int
+		gotRefreshCk bool
+	)
+	c.SetHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotPaths = append(gotPaths, r.URL.Path+"?"+r.URL.RawQuery)
+			switch r.URL.Path {
+			case "/weapi/feedback/weblog":
+				if err := r.ParseForm(); err != nil {
+					t.Fatalf("parse weblog form: %v", err)
+				}
+				if r.FormValue("params") == "" || r.FormValue("encSecKey") == "" {
+					t.Fatalf("missing weapi params/encSecKey in weblog request")
+				}
+				weblogCalls++
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			case "/weapi/play-record/song/list":
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": {
+						"total": 3,
+						"list": [
+							{"resourceId":"101","playTime":1000,"data":{"id":101,"name":"Song A","dt":180000,"ar":[{"id":1,"name":"Art A"}],"al":{"id":10,"name":"Alb A"}}},
+							{"resourceId":"101","playTime":900,"data":{"id":101,"name":"Song A dup","dt":180000,"ar":[{"id":1,"name":"Art A"}],"al":{"id":10,"name":"Alb A"}}},
+							{"resourceId":"102","playTime":800,"data":null},
+							{"resourceId":"103","playTime":700,"data":{"id":103,"name":"Song C","dt":200000,"ar":[{"id":2,"name":"Art C"}],"al":{"id":11,"name":"Alb C"}}}
+						]
+					}
+				}`), nil
+			case "/weapi/playlist/subscribe", "/weapi/playlist/unsubscribe":
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			case "/weapi/playmode/intelligence/list":
+				return jsonResponse(http.StatusOK, `{
+					"code": 200,
+					"data": [
+						{"id": 201, "songInfo": {"id": 201, "name": "Heart 1", "dt": 210000, "ar": [{"id": 5, "name": "Singer"}], "al": {"id": 50, "name": "Album"}}},
+						{"id": 202, "songInfo": null},
+						{"id": 201, "songInfo": {"id": 201, "name": "Heart 1 dup", "dt": 210000}}
+					]
+				}`), nil
+			case "/weapi/radio/trash/add":
+				return jsonResponse(http.StatusOK, `{"code":200}`), nil
+			case "/weapi/login/token/refresh":
+				resp := jsonResponse(http.StatusOK, `{"code":200}`)
+				resp.Header.Add("Set-Cookie", "MUSIC_U=u_refreshed; Path=/; Domain=.music.163.com")
+				gotRefreshCk = true
+				return resp, nil
+			default:
+				t.Fatalf("unexpected request: %s", r.URL.String())
+				return nil, nil
+			}
+		}),
+	})
+
+	// MapPlaySourceToWeblog
+	if st, sid := MapPlaySourceToWeblog(&protocol.PlaySource{Kind: "playlist", ID: 99}); st != "list" || sid != 99 {
+		t.Fatalf("playlist map = (%q, %d)", st, sid)
+	}
+	if st, sid := MapPlaySourceToWeblog(&protocol.PlaySource{Kind: "daily", ID: 5}); st != "dailySongRecommend" || sid != 0 {
+		t.Fatalf("daily map = (%q, %d)", st, sid)
+	}
+	if st, sid := MapPlaySourceToWeblog(&protocol.PlaySource{Kind: "fm"}); st != "userfm" || sid != 0 {
+		t.Fatalf("fm map = (%q, %d)", st, sid)
+	}
+
+	// ReportPlayStart / ReportPlayEnd & payload shapes
+	if err := c.ReportPlayStart(context.Background(), 101, "list", 99); err != nil {
+		t.Fatalf("ReportPlayStart failed: %v", err)
+	}
+	if err := c.ReportPlayEnd(context.Background(), PlayReport{SongID: 101, SourceType: "list", SourceID: 99, PlayedSec: 175, EndType: "playend"}); err != nil {
+		t.Fatalf("ReportPlayEnd failed: %v", err)
+	}
+	if weblogCalls != 2 {
+		t.Fatalf("expected 2 weblog requests, got %d", weblogCalls)
+	}
+	startLogs := buildPlayStartLogs(101, 99)
+	endLogs := buildPlayEndLogs(PlayReport{SongID: 101, SourceType: "list", SourceID: 99, PlayedSec: 175, EndType: "playend"})
+	if startLogs[0]["action"] != "startplay" || endLogs[0]["action"] != "play" {
+		t.Fatalf("unexpected weblog actions: start=%+v end=%+v", startLogs, endLogs)
+	}
+	endJSON, _ := endLogs[0]["json"].(map[string]any)
+	if endJSON["end"] != "playend" || endJSON["source"] != "list" || endJSON["sourceId"] != "99" || endJSON["content"] != "id=99" || endJSON["time"] != int64(175) {
+		t.Fatalf("unexpected playend json: %+v", endJSON)
+	}
+
+	// RecentSongs
+	recent, err := c.RecentSongs(50)
+	if err != nil {
+		t.Fatalf("RecentSongs failed: %v", err)
+	}
+	if len(recent) != 2 || recent[0].ID != 101 || recent[1].ID != 103 {
+		t.Fatalf("unexpected recent songs: %+v", recent)
+	}
+
+	// SubPlaylist
+	if err := c.SubPlaylist(888, true); err != nil {
+		t.Fatalf("SubPlaylist(true) failed: %v", err)
+	}
+	if err := c.SubPlaylist(888, false); err != nil {
+		t.Fatalf("SubPlaylist(false) failed: %v", err)
+	}
+
+	// IntelligenceList
+	intel, err := c.IntelligenceList(201, 888)
+	if err != nil {
+		t.Fatalf("IntelligenceList failed: %v", err)
+	}
+	if len(intel) != 1 || intel[0].ID != 201 {
+		t.Fatalf("unexpected intelligence list: %+v", intel)
+	}
+
+	// FMTrash
+	if err := c.FMTrash(301, 18); err != nil {
+		t.Fatalf("FMTrash failed: %v", err)
+	}
+
+	// RefreshLogin persists refreshed cookie into jar
+	if err := c.RefreshLogin(context.Background()); err != nil {
+		t.Fatalf("RefreshLogin failed: %v", err)
+	}
+	if !gotRefreshCk {
+		t.Fatalf("expected refresh endpoint to be called")
+	}
+	musicURL, _ := url.Parse("https://music.163.com")
+	if got := cookieValueFromJar(c.cookieJar(), musicURL, "MUSIC_U"); got != "u_refreshed" {
+		t.Fatalf("expected refreshed MUSIC_U cookie, got %q", got)
+	}
+
+	// rawPlaylist fields mapping
+	var rp rawPlaylist
+	if err := json.Unmarshal([]byte(`{"id":7,"name":"PL","userId":42,"subscribed":true,"specialType":5,"creator":{"userId":42,"nickname":"Alice"}}`), &rp); err != nil {
+		t.Fatalf("unmarshal rawPlaylist: %v", err)
+	}
+	dto := rp.toDTO()
+	if dto.UserID != 42 || !dto.Subscribed || dto.SpecialType != 5 || dto.Creator != "Alice" {
+		t.Fatalf("unexpected Playlist DTO: %+v", dto)
+	}
+
+	foundTrashQuery := false
+	for _, p := range gotPaths {
+		if strings.Contains(p, "/weapi/radio/trash/add?alg=RT&songId=301&time=18") {
+			foundTrashQuery = true
+		}
+	}
+	if !foundTrashQuery {
+		t.Fatalf("expected fm trash query params in requests, got %v", gotPaths)
+	}
+}

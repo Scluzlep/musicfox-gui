@@ -53,6 +53,10 @@ func formatPlaySourceLabel(src *protocol.PlaySource) string {
 		return "搜索结果"
 	case "fm":
 		return "私人 FM"
+	case "recent":
+		return "最近播放"
+	case "intelligence":
+		return "心动模式"
 	case "cloud":
 		return "音乐云盘"
 	case "toplist":
@@ -624,7 +628,7 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, v frameView, coverOp pain
 								}
 							})
 						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						heartRow := []layout.FlexChild{
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return renderHeart(gtx)
 							}),
@@ -648,7 +652,19 @@ func (a *App) layoutNowPlayingLeft(gtx layout.Context, v frameView, coverOp pain
 									})
 								})
 							}),
-						)
+						}
+						if snap.Source != nil && snap.Source.Kind == "fm" && snap.Current != nil {
+							curID := snap.Current.ID
+							heartRow = append(heartRow,
+								layout.Rigid(layout.Spacer{Width: unit.Dp(4)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return a.iconComponentButton(gtx, &a.btnNpFMTrash, a.icons.Delete, unit.Dp(19), fgMuted, fgPrimary, fgPrimary, hoverBg, false, false, func() {
+										a.trashFMTrack(curID)
+									})
+								}),
+							)
+						}
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, heartRow...)
 					}),
 				)
 				usedH += dims.Size.Y

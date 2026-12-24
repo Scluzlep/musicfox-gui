@@ -285,7 +285,7 @@ func (a *App) layoutMobileNowPlayingStage(
 							icHeart = a.icons.Favorite
 							heartCol = v.pal.Heart
 						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx,
+						mobActions := []layout.FlexChild{
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.iconComponentButton(gtx, &a.btnNpHeart, icHeart, unit.Dp(22), heartCol, fgPrimary, v.pal.Heart, hoverBg, liked, false, func() {
 									if snap.Current != nil {
@@ -293,6 +293,16 @@ func (a *App) layoutMobileNowPlayingStage(
 									}
 								})
 							}),
+						}
+						if snap.Source != nil && snap.Source.Kind == "fm" && snap.Current != nil {
+							curID := snap.Current.ID
+							mobActions = append(mobActions, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return a.iconComponentButton(gtx, &a.btnNpFMTrash, a.icons.Delete, unit.Dp(21), fgIdle, fgPrimary, fgPrimary, hoverBg, false, false, func() {
+									a.trashFMTrack(curID)
+								})
+							}))
+						}
+						mobActions = append(mobActions,
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return a.iconComponentButton(gtx, &a.btnNpAddPl, a.icons.Add, unit.Dp(22), fgIdle, fgPrimary, fgPrimary, hoverBg, false, false, func() {
 									if snap.Current != nil {
@@ -312,6 +322,7 @@ func (a *App) layoutMobileNowPlayingStage(
 								})
 							}),
 						)
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle, Spacing: layout.SpaceBetween}.Layout(gtx, mobActions...)
 					}),
 				)
 			})

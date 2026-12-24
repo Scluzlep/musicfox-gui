@@ -56,6 +56,7 @@ type Icons struct {
 	Home           *widget.Icon
 	Explore        *widget.Icon
 	LibraryMusic   *widget.Icon
+	Delete         *widget.Icon
 }
 
 func mustNewIcon(data []byte) *widget.Icon {
@@ -108,6 +109,7 @@ func NewIcons() *Icons {
 		Home:           mustNewIcon(icons.ActionHome),
 		Explore:        mustNewIcon(icons.ActionExplore),
 		LibraryMusic:   mustNewIcon(icons.AVLibraryMusic),
+		Delete:         mustNewIcon(icons.ActionDelete),
 	}
 }
 

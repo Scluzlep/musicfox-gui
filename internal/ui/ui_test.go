@@ -2145,11 +2145,13 @@ func TestPendingSourceRouteSearchSeqDynamicBgAndLifecycle(t *testing.T) {
 	a.subAlbumsLoaded = true
 	a.subArtists = []protocol.Artist{{ID: 2, Name: "B"}}
 	a.subArtistsLoaded = true
+	a.recentSongs = []protocol.Track{{ID: 3, Name: "C"}}
+	a.recentSongsLoaded = true
 	a.doLogout()
 	dl := time.Now().Add(time.Second)
 	for time.Now().Before(dl) {
 		a.mu.Lock()
-		cleared := !a.subAlbumsLoaded && len(a.subAlbums) == 0 && !a.subArtistsLoaded && len(a.subArtists) == 0
+		cleared := !a.subAlbumsLoaded && len(a.subAlbums) == 0 && !a.subArtistsLoaded && len(a.subArtists) == 0 && !a.recentSongsLoaded && len(a.recentSongs) == 0
 		a.mu.Unlock()
 		if cleared {
 			break
@@ -2157,8 +2159,8 @@ func TestPendingSourceRouteSearchSeqDynamicBgAndLifecycle(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	a.mu.Lock()
-	if a.subAlbumsLoaded || len(a.subAlbums) != 0 || a.subArtistsLoaded || len(a.subArtists) != 0 {
-		t.Fatalf("expected doLogout to reset subAlbums and subArtists")
+	if a.subAlbumsLoaded || len(a.subAlbums) != 0 || a.subArtistsLoaded || len(a.subArtists) != 0 || a.recentSongsLoaded || len(a.recentSongs) != 0 {
+		t.Fatalf("expected doLogout to reset subAlbums, subArtists, and recentSongs")
 	}
 	a.mu.Unlock()
 }
@@ -2194,18 +2196,20 @@ func TestTextTabButtonIntrinsicWidthWhenActive(t *testing.T) {
 		t.Fatalf("active vs inactive textTabButton width mismatch: active=%d inactive=%d", activeDims.Size.X, inactiveDims.Size.X)
 	}
 
-	// Render Library view selecting each tab 0..4 and confirm layoutWrappedRow fits all 5 tabs on a single row height.
+	// Render Library view selecting each tab 0..5 and confirm layoutWrappedRow fits all 6 tabs on a single row height.
 	a.snap.User = &protocol.UserProfile{UserID: 7, Nickname: "Tester"}
 	a.playlists = []protocol.Playlist{{ID: 1, Name: "我喜欢的音乐", Creator: "Tester"}}
 	a.subAlbumsLoaded = true
 	a.subArtistsLoaded = true
+	a.recentSongsLoaded = true
+	a.recentSongs = []protocol.Track{{ID: 99, Name: "Recent", Artist: "Singer", DurationMs: 180000}}
 	a.navHistory = []navEntry{{kind: routeLibrary}}
 	a.navIdx = 0
 
 	var r input.Router
 	now := time.Now()
-	rowHeights := make([]int, 5)
-	for tabIdx := 0; tabIdx < 5; tabIdx++ {
+	rowHeights := make([]int, 6)
+	for tabIdx := 0; tabIdx < 6; tabIdx++ {
 		a.libFilter = tabIdx
 		now = now.Add(16 * time.Millisecond)
 		var ops op.Ops
@@ -2216,16 +2220,33 @@ func TestTextTabButtonIntrinsicWidthWhenActive(t *testing.T) {
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 			Constraints: layout.Constraints{Min: image.Pt(0, 0), Max: image.Pt(1000, 60)},
 		}
-		titles := [5]string{"全部歌单", "创建的歌单", "收藏的歌单", "收藏的专辑", "关注的歌手"}
+		titles := [6]string{"全部歌单", "创建的歌单", "收藏的歌单", "收藏的专辑", "关注的歌手", "最近播放"}
 		rowDims := a.layoutWrappedRow(gtx, unit.Dp(4), unit.Dp(4), len(titles), func(gtx layout.Context, i int) layout.Dimensions {
 			return a.textTabButton(gtx, pal, &a.libFilterClicks[i], titles[i], a.libFilter == i, nil)
 		})
 		rowHeights[tabIdx] = rowDims.Size.Y
 		if rowDims.Size.Y > 45 {
-			t.Fatalf("expected all 5 filter tabs to stay on one single row when tab %d selected, got row height=%d", tabIdx, rowDims.Size.Y)
+			t.Fatalf("expected all 6 filter tabs to stay on one single row when tab %d selected, got row height=%d", tabIdx, rowDims.Size.Y)
 		}
 		renderTestFrameSize(a, &r, now, 1080, 740)
 	}
+	if got := formatPlaySourceLabel(&protocol.PlaySource{Kind: "recent"}); got != "最近播放" {
+		t.Fatalf("formatPlaySourceLabel(recent) = %q", got)
+	}
+	if got := formatPlaySourceLabel(&protocol.PlaySource{Kind: "intelligence"}); got != "心动模式" {
+		t.Fatalf("formatPlaySourceLabel(intelligence) = %q", got)
+	}
+	// Render playlist detail for another user's playlist (subscribe button path) and liked playlist (heart mode path).
+	otherPl := protocol.Playlist{ID: 888, Name: "Other PL", Creator: "Bob", UserID: 99, Subscribed: false}
+	a.selectedPlaylist = &otherPl
+	a.playlistTracks = []protocol.Track{{ID: 101, Name: "T1", Artist: "Bob", DurationMs: 120000}}
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &otherPl}}
+	a.navIdx = 0
+	renderTestFrameSize(a, &r, now.Add(16*time.Millisecond), 1080, 740)
+	likedPl := protocol.Playlist{ID: 1, Name: "我喜欢的音乐", Creator: "Tester", UserID: 7, SpecialType: 5}
+	a.selectedPlaylist = &likedPl
+	a.navHistory = []navEntry{{kind: routePlaylist, playlist: &likedPl}}
+	renderTestFrameSize(a, &r, now.Add(32*time.Millisecond), 1080, 740)
 	for i := 1; i < len(rowHeights); i++ {
 		if rowHeights[i] != rowHeights[0] {
 			t.Fatalf("expected constant single-row height across active tabs, got heights=%v", rowHeights)
