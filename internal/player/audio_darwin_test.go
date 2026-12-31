@@ -84,3 +84,20 @@ func TestRouteQueryDoesNotBlockShutdown(t *testing.T) {
 		t.Fatal("route watcher leaked")
 	}
 }
+
+func TestCoreAudioBufferAllocLockAndRender(t *testing.T) {
+	src := []float32{0.25, -0.25, 0.5, -0.5, 0.75, -0.75, 1.0, -1.0}
+	got, locked, ok := coreAudioRingRoundTrip(8, src)
+	if !ok {
+		t.Fatal("coreAudioRingRoundTrip failed")
+	}
+	t.Logf("mlock status: locked=%v", locked)
+	if len(got) != len(src) {
+		t.Fatalf("len(got)=%d want %d", len(got), len(src))
+	}
+	for i := range src {
+		if got[i] != src[i] {
+			t.Fatalf("sample[%d]=%v want %v", i, got[i], src[i])
+		}
+	}
+}

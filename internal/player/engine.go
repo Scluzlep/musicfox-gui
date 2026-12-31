@@ -2629,17 +2629,20 @@ func min64(a, b int64) int64 {
 }
 
 const (
-	asyncPCMBufferSeconds = 4 // 4s stereo PCM ring cushion
-	asyncPCMChunkFrames   = 1024
-	asyncPCMPrefillFrames = 8192
-	asyncPCMMinAheadBytes = 48 * 1024
+	asyncPCMBufferSeconds  = 6 // 6s stereo PCM ring cushion
+	asyncPCMChunkFrames    = 1024
+	asyncPCMPrefillFrames  = 16384
+	asyncPCMPrefillMaxWait = 20 * time.Millisecond
+	asyncPCMMinAheadBytes  = 48 * 1024
 )
 
 type asyncPCMBuffer struct {
-	src            beep.Streamer
-	pf             *progressiveFile
-	outRate        beep.SampleRate
-	rebufferFrames int
+	src               beep.Streamer
+	pf                *progressiveFile
+	outRate           beep.SampleRate
+	rebufferFrames    int
+	rebufferMinFrames int
+	rebufferMaxFrames int
 
 	mu                      sync.Mutex
 	cond                    *sync.Cond
@@ -2652,6 +2655,14 @@ type asyncPCMBuffer struct {
 	durMs                   int64
 	playedFrames            atomic.Int64
 	underruns, silentFrames int64
+	consecutiveUnderruns    int
+	healthyFrames           int64
+	decodeMaxNs             int64
+	decodeSlowCount         int64
+	streamLockMaxNs         int64
+	streamLockSlowCount     int64
+	lastStreamAt            time.Time
+	streamGapMaxNs          int64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -2681,22 +2692,29 @@ func newAsyncPCMBufferAtRate(decoded beep.StreamSeekCloser, format beep.Format, 
 		}
 	}
 	ringFrames := int(targetRate) * asyncPCMBufferSeconds
-	rebufferFrames := int(targetRate) / 2 // 0.5s underrun rebuffer target
+	rebufferMin := int(targetRate) / 8 // 125ms fast recovery target on first underrun
+	rebufferMax := int(targetRate) / 2 // 500ms upper bound on sustained starvation
 	b := &asyncPCMBuffer{
-		src:            src,
-		pf:             pf,
-		outRate:        targetRate,
-		rebufferFrames: rebufferFrames,
-		ring:           make([][2]float64, ringFrames),
-		durMs:          durMs,
-		stopCh:         make(chan struct{}),
-		doneCh:         make(chan struct{}),
+		src:               src,
+		pf:                pf,
+		outRate:           targetRate,
+		rebufferFrames:    rebufferMin,
+		rebufferMinFrames: rebufferMin,
+		rebufferMaxFrames: rebufferMax,
+		ring:              make([][2]float64, ringFrames),
+		durMs:             durMs,
+		stopCh:            make(chan struct{}),
+		doneCh:            make(chan struct{}),
 	}
 	b.cond = sync.NewCond(&b.mu)
 	b.playedFrames.Store(startFrames)
 
 	var chunk [asyncPCMChunkFrames][2]float64
+	prefillStart := time.Now()
 	for b.count < asyncPCMPrefillFrames && !b.eof {
+		if b.count >= 4096 && time.Since(prefillStart) >= asyncPCMPrefillMaxWait {
+			break
+		}
 		if pf != nil && !pf.isEOF() && pf.unreadBytes() < asyncPCMMinAheadBytes {
 			break
 		}
@@ -2760,8 +2778,16 @@ func (b *asyncPCMBuffer) fillLoop() {
 			b.mu.Unlock()
 			return
 		}
+		decStart := time.Now()
 		n, ok := b.src.Stream(chunk[:])
+		decDur := time.Since(decStart)
 		b.mu.Lock()
+		if decDur.Nanoseconds() > b.decodeMaxNs {
+			b.decodeMaxNs = decDur.Nanoseconds()
+		}
+		if decDur >= 25*time.Millisecond {
+			b.decodeSlowCount++
+		}
 		if b.stopped {
 			b.mu.Unlock()
 			return
@@ -2781,7 +2807,22 @@ func (b *asyncPCMBuffer) fillLoop() {
 }
 
 func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
+	lockStart := time.Now()
 	b.mu.Lock()
+	lockWait := time.Since(lockStart)
+	if lockWait.Nanoseconds() > b.streamLockMaxNs {
+		b.streamLockMaxNs = lockWait.Nanoseconds()
+	}
+	if lockWait >= 5*time.Millisecond {
+		b.streamLockSlowCount++
+	}
+	now := time.Now()
+	if !b.lastStreamAt.IsZero() {
+		if gap := now.Sub(b.lastStreamAt); gap < 2*time.Second && gap.Nanoseconds() > b.streamGapMaxNs {
+			b.streamGapMaxNs = gap.Nanoseconds()
+		}
+	}
+	b.lastStreamAt = now
 	if b.stopped {
 		b.mu.Unlock()
 		return 0, false
@@ -2810,8 +2851,31 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 			return 0, false
 		}
 		b.underruns++
-		if runtime.GOOS == "darwin" && b.underruns <= 5 {
-			go audioDiagnostic("PCM starvation episode=%d rate=%d", b.underruns, b.outRate)
+		b.consecutiveUnderruns++
+		b.healthyFrames = 0
+		if b.rebufferMaxFrames > b.rebufferMinFrames && b.rebufferMinFrames > 0 {
+			switch b.consecutiveUnderruns {
+			case 1:
+				b.rebufferFrames = b.rebufferMinFrames
+			case 2:
+				next := b.rebufferMinFrames * 2
+				if next > b.rebufferMaxFrames {
+					next = b.rebufferMaxFrames
+				}
+				b.rebufferFrames = next
+			default:
+				b.rebufferFrames = b.rebufferMaxFrames
+			}
+		}
+		if b.underruns <= 5 && b.outRate > 0 {
+			ep := b.underruns
+			rate := b.outRate
+			rebufMs := int64(b.rebufferFrames) * 1000 / int64(rate)
+			lmaxMs := b.streamLockMaxNs / 1e6
+			dmaxMs := b.decodeMaxNs / 1e6
+			gmaxMs := b.streamGapMaxNs / 1e6
+			go audioDiagnostic("PCM starvation episode=%d rate=%d rebuf=%dms maxLockWait=%dms maxDecode=%dms maxFeedGap=%dms",
+				ep, rate, rebufMs, lmaxMs, dmaxMs, gmaxMs)
 		}
 		b.rebuffering = true
 		b.cond.Signal()
@@ -2834,6 +2898,16 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 	}
 	b.head = (b.head + n) % capLen
 	b.count -= n
+	if b.consecutiveUnderruns > 0 && b.outRate > 0 {
+		b.healthyFrames += int64(n)
+		if b.healthyFrames >= int64(b.outRate)*5 {
+			b.consecutiveUnderruns = 0
+			b.healthyFrames = 0
+			if b.rebufferMinFrames > 0 {
+				b.rebufferFrames = b.rebufferMinFrames
+			}
+		}
+	}
 	if capLen-b.count >= asyncPCMChunkFrames {
 		b.cond.Signal()
 	}
@@ -2850,10 +2924,14 @@ func (b *asyncPCMBuffer) SignalStop() {
 		b.mu.Lock()
 		b.stopped = true
 		count, frames := b.underruns, b.silentFrames
+		lockMax, lockSlow := b.streamLockMaxNs, b.streamLockSlowCount
+		decMax, decSlow := b.decodeMaxNs, b.decodeSlowCount
+		gapMax := b.streamGapMaxNs
 		b.cond.Broadcast()
 		b.mu.Unlock()
-		if count > 0 && b.outRate > 0 {
-			audioDiagnostic("PCM underruns: %d, silence: %d ms", count, frames*1000/int64(b.outRate))
+		if (count > 0 || lockSlow > 0 || decSlow > 0) && b.outRate > 0 {
+			audioDiagnostic("PCM stats rate=%d underruns=%d silence=%dms maxLockWait=%dms(slow=%d) maxDecode=%dms(slow=%d) maxFeedGap=%dms",
+				b.outRate, count, frames*1000/int64(b.outRate), lockMax/1e6, lockSlow, decMax/1e6, decSlow, gapMax/1e6)
 		}
 		if b.pf != nil {
 			b.pf.mu.Lock()

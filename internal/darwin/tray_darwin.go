@@ -53,6 +53,7 @@ func (t *TrayController) ApplyConfig(cfg config.Config) {
 	t.cfg = cfg
 	show := cfg.Lyric.MenuBarEnabled
 	lyr := t.lastLyr
+	t.lastShow = show
 	t.mu.Unlock()
 
 	t.syncMenu()
@@ -81,23 +82,39 @@ func (t *TrayController) UpdateShell(st ShellState) {
 	}
 }
 
+func (t *TrayController) shouldPushLyricLocked(line string, show bool) bool {
+	if !show && !t.lastShow {
+		t.lastLyr = line
+		return false
+	}
+	if line == t.lastLyr && show == t.lastShow {
+		return false
+	}
+	t.lastLyr = line
+	t.lastShow = show
+	return true
+}
+
 func (t *TrayController) UpdateLyric(ov OverlayState) {
 	if t == nil {
 		return
 	}
-	line := strings.TrimSpace(ov.Line1)
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return
 	}
 	show := t.cfg.Lyric.MenuBarEnabled
-	if line == t.lastLyr && show == t.lastShow {
+	if !show && !t.lastShow {
+		t.lastLyr = strings.TrimSpace(ov.Line1)
 		t.mu.Unlock()
 		return
 	}
-	t.lastLyr = line
-	t.lastShow = show
+	line := strings.TrimSpace(ov.Line1)
+	if !t.shouldPushLyricLocked(line, show) {
+		t.mu.Unlock()
+		return
+	}
 	t.mu.Unlock()
 	t.pushLyric(line, show)
 }

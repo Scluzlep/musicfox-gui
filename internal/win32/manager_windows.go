@@ -139,6 +139,7 @@ type ShellState struct {
 	MiniMode   bool
 	Queue      []MiniTrackItem
 	QueueIndex int
+	QueueVer   uint64
 }
 
 type Manager struct {
@@ -240,6 +241,9 @@ func shellStateEqual(a, b ShellState) bool {
 		len(a.Queue) != len(b.Queue) {
 		return false
 	}
+	if a.QueueVer != 0 && b.QueueVer != 0 {
+		return a.QueueVer == b.QueueVer
+	}
 	for i := range a.Queue {
 		if a.Queue[i] != b.Queue[i] {
 			return false
@@ -275,8 +279,17 @@ func StartManager(cfg config.Config, cb ActionCallbacks) (*Manager, error) {
 }
 
 func (m *Manager) UpdateShellState(st ShellState) {
-	st = cloneShellState(st)
-	m.mu.Lock()
+	if st.QueueVer == 0 {
+		st = cloneShellState(st)
+		m.mu.Lock()
+	} else {
+		m.mu.Lock()
+		if m.shellState.QueueVer == st.QueueVer && len(m.shellState.Queue) == len(st.Queue) {
+			st.Queue = m.shellState.Queue
+		} else {
+			st = cloneShellState(st)
+		}
+	}
 	enteredMini := st.MiniMode && !m.shellState.MiniMode
 	m.shellState = st
 	if enteredMini {
@@ -289,7 +302,7 @@ func (m *Manager) UpdateShellState(st ShellState) {
 		return
 	}
 	m.lastShellValid = true
-	m.lastShellPost = cloneShellState(st)
+	m.lastShellPost = st
 	m.mu.Unlock()
 	_, _, _ = procPostMessageW.Call(hwnd, wmAppUpdateShell, 0, 0)
 }

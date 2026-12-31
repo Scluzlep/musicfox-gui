@@ -1373,6 +1373,86 @@ func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
 	}
 }
 
+type shellCountDriver struct {
+	PlatformDriver
+	mu     sync.Mutex
+	shells []ShellState
+}
+
+func (d *shellCountDriver) UpdateShell(st ShellState) {
+	d.mu.Lock()
+	d.shells = append(d.shells, st)
+	d.mu.Unlock()
+}
+
+func (d *shellCountDriver) count() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return len(d.shells)
+}
+
+func TestPushShellStateDeduplicatesDriverUpdatesByMetadataAndQueueVer(t *testing.T) {
+	svc := newTestCoreService(t)
+	drv := &shellCountDriver{PlatformDriver: svc.drv}
+	svc.mu.Lock()
+	svc.drv = drv
+	svc.shellStarted = true
+	svc.qm.Set([]protocol.Track{
+		{ID: 101, Name: "Alpha", Artist: "Art A"},
+		{ID: 102, Name: "Beta", Artist: "Art B"},
+	}, 0, false, "list")
+	cur := protocol.Track{ID: 101, Name: "Alpha", Artist: "Art A"}
+	svc.current = &cur
+	svc.queueVer = 5
+	svc.resumePosMs = 1000
+	svc.mu.Unlock()
+
+	svc.pushShellState()
+	if got := drv.count(); got != 1 {
+		t.Fatalf("first pushShellState count=%d, want 1", got)
+	}
+	if drv.shells[0].QueueVer != 5 {
+		t.Fatalf("expected QueueVer=5 on ShellState, got %d", drv.shells[0].QueueVer)
+	}
+
+	// Advancing playback position alone must NOT push full shell state again.
+	svc.mu.Lock()
+	svc.resumePosMs = 5000
+	svc.mu.Unlock()
+	svc.pushShellState()
+	if got := drv.count(); got != 1 {
+		t.Fatalf("position-only change pushed shell state again: count=%d, want 1", got)
+	}
+
+	// Changing QueueVer triggers a new driver UpdateShell.
+	svc.mu.Lock()
+	svc.queueVer = 6
+	svc.mu.Unlock()
+	svc.pushShellState()
+	if got := drv.count(); got != 2 {
+		t.Fatalf("queueVer change count=%d, want 2", got)
+	}
+
+	// Changing PlayMode triggers a new driver UpdateShell.
+	svc.mu.Lock()
+	svc.cfg.PlayMode = "shuffle"
+	svc.mu.Unlock()
+	svc.pushShellState()
+	if got := drv.count(); got != 3 {
+		t.Fatalf("playMode change count=%d, want 3", got)
+	}
+
+	// Changing TrackID triggers a new driver UpdateShell.
+	svc.mu.Lock()
+	cur2 := protocol.Track{ID: 102, Name: "Beta", Artist: "Art B"}
+	svc.current = &cur2
+	svc.mu.Unlock()
+	svc.pushShellState()
+	if got := drv.count(); got != 4 {
+		t.Fatalf("track change count=%d, want 4", got)
+	}
+}
+
 type coresvcRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (fn coresvcRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {

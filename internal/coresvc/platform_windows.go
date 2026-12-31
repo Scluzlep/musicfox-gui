@@ -5,6 +5,7 @@ package coresvc
 import (
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
@@ -14,9 +15,12 @@ import (
 )
 
 type windowsDriver struct {
-	mgr      *win32.Manager
-	smtcCtrl *smtc.Controller
-	cb       ActionCallbacks
+	mgr            *win32.Manager
+	smtcCtrl       *smtc.Controller
+	cb             ActionCallbacks
+	queueMu        sync.Mutex
+	cachedQueueVer uint64
+	cachedQueue    []win32.MiniTrackItem
 }
 
 func newPlatformDriver(_ *ExternalHooks) PlatformDriver {
@@ -154,10 +158,21 @@ func (d *windowsDriver) UpdateShell(st ShellState) {
 	if d.mgr == nil {
 		return
 	}
-	q := make([]win32.MiniTrackItem, len(st.Queue))
-	for i, it := range st.Queue {
-		q[i] = win32.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist}
+	d.queueMu.Lock()
+	if st.QueueVer == 0 || d.cachedQueueVer != st.QueueVer || len(d.cachedQueue) != len(st.Queue) {
+		if len(st.Queue) == 0 {
+			d.cachedQueue = nil
+		} else {
+			q := make([]win32.MiniTrackItem, len(st.Queue))
+			for i, it := range st.Queue {
+				q[i] = win32.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist}
+			}
+			d.cachedQueue = q
+		}
+		d.cachedQueueVer = st.QueueVer
 	}
+	q := d.cachedQueue
+	d.queueMu.Unlock()
 	d.mgr.UpdateShellState(win32.ShellState{
 		TrackID:    st.TrackID,
 		TrackName:  st.TrackName,
@@ -170,6 +185,7 @@ func (d *windowsDriver) UpdateShell(st ShellState) {
 		MiniMode:   st.MiniMode,
 		Queue:      q,
 		QueueIndex: st.QueueIndex,
+		QueueVer:   st.QueueVer,
 	})
 }
 

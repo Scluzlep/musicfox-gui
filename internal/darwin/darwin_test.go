@@ -97,3 +97,44 @@ func TestCoreTextFontsAndSystemQueries(t *testing.T) {
 	RefreshViewFrameAsync(0)
 	DetachViewWindow()
 }
+
+func TestOverlayAndTrayLyricSkipAndDedup(t *testing.T) {
+	ovl := &OverlayController{enabled: false}
+	st1 := OverlayState{Line1: "Line 1", Line2: "Sub 1", Playing: true}
+	if ovl.shouldPushOverlayLocked(st1, 10) {
+		t.Fatal("expected disabled overlay to skip lyric update")
+	}
+	if !ovl.pendingValid || ovl.pendingOv.Line1 != "Line 1" {
+		t.Fatal("expected disabled overlay to retain latest pending lyric")
+	}
+	ovl.enabled = true
+	if !ovl.shouldPushOverlayLocked(st1, 10) {
+		t.Fatal("expected enabled overlay to accept first lyric update")
+	}
+	if ovl.shouldPushOverlayLocked(st1, 10) {
+		t.Fatal("expected enabled overlay to deduplicate identical lyric update")
+	}
+	if !ovl.shouldPushOverlayLocked(st1, 11) {
+		t.Fatal("expected enabled overlay to accept changed sweep key")
+	}
+
+	tr := &TrayController{}
+	if tr.shouldPushLyricLocked("Line 1", false) {
+		t.Fatal("expected disabled menu-bar lyric to skip update")
+	}
+	if tr.lastLyr != "Line 1" {
+		t.Fatalf("expected lastLyr saved while disabled, got %q", tr.lastLyr)
+	}
+	if !tr.shouldPushLyricLocked("Line 1", true) {
+		t.Fatal("expected enabling menu-bar lyric to push update")
+	}
+	if tr.shouldPushLyricLocked("Line 1", true) {
+		t.Fatal("expected identical menu-bar lyric update to be deduplicated")
+	}
+	if !tr.shouldPushLyricLocked("Line 2", false) {
+		t.Fatal("expected disabling menu-bar lyric to push clear transition once")
+	}
+	if tr.shouldPushLyricLocked("Line 3", false) {
+		t.Fatal("expected subsequent updates while disabled to be skipped")
+	}
+}

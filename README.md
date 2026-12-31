@@ -1,6 +1,15 @@
-# MusicFox v3.1.3
+# MusicFox v3.1.4
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.1.4 核心亮点
+
+- **全平台高负载音频卡顿治理（P0 / P1）**：
+  - 按 `QueueVer` 缓存与去重托盘/壳层状态同步，消除逐字歌词 25 Hz 广播时对完整播放队列的高频重复复制与分配；
+  - **Windows WASAPI**：音频渲染线程接入 MMCSS `"Pro Audio"`（高优先级），缓冲提升至 `150ms`，并将默认设备变更检测移至独立后台线程，彻底消除渲染线程中的同步 COM 查询阻塞；
+  - **macOS CoreAudio**：音频供给线程绑定 OS 线程并提升至 `QOS_CLASS_USER_INTERACTIVE`，对环形缓冲执行页对齐预触碰与 `mlock`；关闭桌面歌词/菜单栏歌词时跳过无效 cgo/ObjC 调用与绘制；
+  - **全平台 PCM 与响度策略**：后台响度分析增加协作式让出限速（支持取消即时中止），PCM 环形缓冲扩至 6 秒并采用 `125ms -> 250ms -> 500ms` 自适应重缓冲，同时补充锁等待、供给间隔与解码耗时诊断日志。
+- **包含 macOS 全屏 Metal 与 HAL 稳定性修复**：合入 `53da068` / `3958871` / `c4a9799`，隔离 HAL 属性轮询、同步 Adreno/UniXNU 全屏 Metal 渲染并统一使用 Metal 呈递全屏帧。
 
 ## v3.1.3 核心亮点
 

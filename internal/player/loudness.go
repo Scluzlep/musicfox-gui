@@ -5,10 +5,17 @@ import (
 	"io"
 	"math"
 	"os"
+	"runtime"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/gopxl/beep/v2"
+)
+
+var (
+	loudnessPaceInterval = 8 * time.Millisecond
+	loudnessPaceSleep    = 4 * time.Millisecond
 )
 
 const (
@@ -260,6 +267,7 @@ func analyzeStreamerLoudnessCtx(ctx context.Context, decoded beep.Streamer, sr b
 		totalFrames  int
 	)
 
+	sliceStart := time.Now()
 	for {
 		if ctx != nil && ctx.Err() != nil {
 			return 0, 0, false
@@ -290,6 +298,26 @@ func analyzeStreamerLoudnessCtx(ctx context.Context, decoded beep.Streamer, sr b
 		}
 		if !streamOK {
 			break
+		}
+		if loudnessPaceInterval > 0 && time.Since(sliceStart) >= loudnessPaceInterval {
+			if loudnessPaceSleep > 0 {
+				t := time.NewTimer(loudnessPaceSleep)
+				if ctx != nil {
+					select {
+					case <-ctx.Done():
+						if !t.Stop() {
+							<-t.C
+						}
+						return 0, 0, false
+					case <-t.C:
+					}
+				} else {
+					<-t.C
+				}
+			} else {
+				runtime.Gosched()
+			}
+			sliceStart = time.Now()
 		}
 	}
 

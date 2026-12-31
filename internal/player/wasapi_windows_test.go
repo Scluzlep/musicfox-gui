@@ -270,8 +270,6 @@ func (d *mockWASAPILoopDriver) waitIdle(_ uint32) (uint32, error) {
 	return windows.WAIT_OBJECT_0, nil
 }
 
-func (d *mockWASAPILoopDriver) defaultDeviceChanged() bool { return false }
-
 func TestWASAPISinkRunLoopTimeoutRecovery(t *testing.T) {
 	s := &wasapiSink{
 		wantDeviceID: "default",
@@ -362,5 +360,51 @@ func TestWASAPISinkRunLoopTimeoutRecovery(t *testing.T) {
 	}
 	if got := drv.openCount.Load(); got != 4 {
 		t.Fatalf("total openCount = %d, want 4 (1 initial + 3 recoveries)", got)
+	}
+}
+
+func TestWASAPISinkAsyncDefaultDeviceSwitchAndMMCSS(t *testing.T) {
+	// Best-effort MMCSS smoke check (may return 0 in restricted sandboxes).
+	h := enterMMCSSProAudio()
+	leaveMMCSS(h)
+
+	s := &wasapiSink{
+		wantDeviceID: "default",
+		doneCh:       make(chan struct{}),
+	}
+	s.activeDeviceID.Store("dev-old")
+	drv := &mockWASAPILoopDriver{
+		sink:   s,
+		stepCh: make(chan mockWaitStep, 8),
+		openCh: make(chan struct{}, 8),
+	}
+
+	readyCh := make(chan error, 1)
+	go s.runLoopWithDriver(readyCh, drv)
+	if err := <-readyCh; err != nil {
+		t.Fatalf("runLoopWithDriver init failed: %v", err)
+	}
+	<-drv.openCh // drain initial openStream
+
+	// Async watcher notification wakes the loop and triggers stream reopen.
+	s.notifyDefaultRouteChanged()
+	drv.stepCh <- mockWaitStep{ev: windows.WAIT_OBJECT_0 + 1}
+	select {
+	case <-drv.openCh:
+	case <-time.After(time.Second):
+		t.Fatal("expected notifyDefaultRouteChanged to trigger openStream")
+	}
+
+	s.cfgMu.Lock()
+	s.closing = true
+	s.cfgMu.Unlock()
+	close(drv.stepCh)
+	select {
+	case <-s.doneCh:
+	case <-time.After(time.Second):
+		t.Fatal("runLoopWithDriver did not exit on closing")
+	}
+	if got := drv.openCount.Load(); got != 2 {
+		t.Fatalf("total openCount = %d, want 2 (1 initial + 1 route switch)", got)
 	}
 }

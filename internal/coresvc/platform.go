@@ -37,6 +37,7 @@ type ShellState struct {
 	MiniMode   bool
 	Queue      []MiniTrackItem
 	QueueIndex int
+	QueueVer   uint64
 	PositionMs int64
 	DurationMs int64
 }

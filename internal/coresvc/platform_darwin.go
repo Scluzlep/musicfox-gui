@@ -15,10 +15,12 @@ import (
 )
 
 type darwinDriver struct {
-	mu    sync.Mutex
-	hooks *ExternalHooks
-	mgr   *darwin.Manager
-	uiPID int
+	mu             sync.Mutex
+	hooks          *ExternalHooks
+	mgr            *darwin.Manager
+	uiPID          int
+	cachedQueueVer uint64
+	cachedQueue    []darwin.MiniTrackItem
 }
 
 func newPlatformDriver(hooks *ExternalHooks) PlatformDriver {
@@ -202,14 +204,24 @@ func (d *darwinDriver) UpdateShell(st ShellState) {
 	}
 	d.mu.Lock()
 	mgr := d.mgr
-	d.mu.Unlock()
 	if mgr == nil {
+		d.mu.Unlock()
 		return
 	}
-	q := make([]darwin.MiniTrackItem, 0, len(st.Queue))
-	for _, it := range st.Queue {
-		q = append(q, darwin.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist})
+	if st.QueueVer == 0 || d.cachedQueueVer != st.QueueVer || len(d.cachedQueue) != len(st.Queue) {
+		if len(st.Queue) == 0 {
+			d.cachedQueue = nil
+		} else {
+			q := make([]darwin.MiniTrackItem, len(st.Queue))
+			for i, it := range st.Queue {
+				q[i] = darwin.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist}
+			}
+			d.cachedQueue = q
+		}
+		d.cachedQueueVer = st.QueueVer
 	}
+	q := d.cachedQueue
+	d.mu.Unlock()
 	mgr.UpdateShell(darwin.ShellState{
 		TrackID:    st.TrackID,
 		TrackName:  st.TrackName,

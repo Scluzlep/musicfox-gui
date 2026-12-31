@@ -127,8 +127,11 @@ type coreService struct {
 	miniMode         bool
 	openRoute        string
 	openRouteSeq     uint64
-	cachedQueueVer   uint64
-	cachedMiniQueue  []MiniTrackItem
+	cachedQueueVer     uint64
+	cachedMiniQueue    []MiniTrackItem
+	shellPushMu        sync.Mutex
+	lastShellSentValid bool
+	lastShellSent      ShellState
 
 	playGen              uint64
 	playLoadedAt         time.Time
@@ -474,6 +477,10 @@ func (s *coreService) cleanup() {
 	}
 	if s.drv != nil {
 		s.drv.CloseShell()
+		s.shellPushMu.Lock()
+		s.lastShellSentValid = false
+		s.lastShellSent = ShellState{}
+		s.shellPushMu.Unlock()
 	}
 	if !s.embedded {
 		config.RemoveDaemonInfoIfPID(os.Getpid())
@@ -951,9 +958,26 @@ func (s *coreService) buildShellStateLocked(playing bool, vol float64, posMs, du
 		MiniMode:   s.miniMode,
 		Queue:      s.cachedMiniQueue,
 		QueueIndex: s.qm.ActiveIndex(s.cfg.PlayMode),
+		QueueVer:   s.queueVer,
 		PositionMs: posMs,
 		DurationMs: durMs,
 	}
+}
+
+func shellStateMetaEqual(a, b ShellState) bool {
+	return a.TrackID == b.TrackID &&
+		a.TrackName == b.TrackName &&
+		a.Artist == b.Artist &&
+		a.Album == b.Album &&
+		a.PicURL == b.PicURL &&
+		a.Liked == b.Liked &&
+		a.Playing == b.Playing &&
+		math.Abs(a.Volume-b.Volume) < 1e-4 &&
+		a.PlayMode == b.PlayMode &&
+		a.MiniMode == b.MiniMode &&
+		a.QueueVer == b.QueueVer &&
+		a.QueueIndex == b.QueueIndex &&
+		len(a.Queue) == len(b.Queue)
 }
 
 func (s *coreService) pushShellState() {
@@ -965,6 +989,14 @@ func (s *coreService) pushShellState() {
 		s.onShellPush(st)
 	}
 	if s.drv != nil && s.shellStarted {
+		s.shellPushMu.Lock()
+		if s.lastShellSentValid && shellStateMetaEqual(s.lastShellSent, st) {
+			s.shellPushMu.Unlock()
+			return
+		}
+		s.lastShellSentValid = true
+		s.lastShellSent = st
+		s.shellPushMu.Unlock()
 		s.drv.UpdateShell(st)
 	}
 }

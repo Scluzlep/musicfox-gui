@@ -6,6 +6,10 @@ package player
 #cgo LDFLAGS: -framework AudioToolbox -framework CoreAudio
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <pthread/qos.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -40,13 +44,39 @@ typedef struct {
     AudioUnit unit;
     _Atomic uint64_t read, written, missing;
     uint32_t capacity;
+    size_t alloc_bytes;
+    int locked;
     float pcm[];
 } mfOutput;
 
 static mfOutput *mfAlloc(uint32_t frames) {
-    mfOutput *s = calloc(1, sizeof(*s) + frames*2*sizeof(float));
-    if (s) s->capacity = frames;
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t pageSize = (ps > 0) ? (size_t)ps : 16384;
+    size_t rawBytes = sizeof(mfOutput) + (size_t)frames * 2 * sizeof(float);
+    size_t alignedBytes = (rawBytes + pageSize - 1) & ~(pageSize - 1);
+    void *ptr = NULL;
+    if (posix_memalign(&ptr, pageSize, alignedBytes) != 0 || !ptr) {
+        return NULL;
+    }
+    // Explicitly prefault every page into physical RAM before mlock.
+    memset(ptr, 0, alignedBytes);
+    mfOutput *s = (mfOutput *)ptr;
+    s->capacity = frames;
+    s->alloc_bytes = alignedBytes;
+    s->locked = (mlock(ptr, alignedBytes) == 0) ? 1 : 0;
     return s;
+}
+
+static void mfFree(mfOutput *s) {
+    if (!s) return;
+    if (s->locked && s->alloc_bytes > 0) {
+        munlock(s, s->alloc_bytes);
+    }
+    free(s);
+}
+
+static void mfElevateAudioThread(void) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 }
 
 static uint32_t mfQueued(mfOutput *s) {
@@ -118,6 +148,7 @@ import "C"
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -188,11 +219,11 @@ func openCoreSink() (audioSink, error) {
 		return nil, fmt.Errorf("CoreAudio: allocation failed")
 	}
 	if err := C.mfOpen(out, C.double(rate)); err != 0 {
-		C.free(unsafe.Pointer(out))
+		C.mfFree(out)
 		return nil, fmt.Errorf("CoreAudio: open failed (%d)", err)
 	}
 	s := &coreSink{output: out, route: route, rate: rate, stop: make(chan struct{}), done: make(chan struct{})}
-	audioDiagnostic("ready rate=%d buffer=%dms route=%d", rate, coreBufferMS, route.id)
+	audioDiagnostic("ready rate=%d buffer=%dms route=%d locked=%d", rate, coreBufferMS, route.id, int(out.locked))
 	go s.pump()
 	return s, nil
 }
@@ -247,8 +278,11 @@ func observeRoutes[T comparable](stop <-chan struct{}, ticks <-chan time.Time, q
 }
 
 func (s *coreSink) pump() {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	C.mfElevateAudioThread()
 	defer close(s.done)
-	defer C.free(unsafe.Pointer(s.output))
+	defer C.mfFree(s.output)
 	defer C.mfStop(s.output)
 	tick := time.NewTicker(5 * time.Millisecond)
 	poll := time.NewTicker(time.Second)
@@ -259,6 +293,8 @@ func (s *coreSink) pump() {
 	defer report.Stop()
 	chunk := make([][2]float64, int(s.rate)/100)
 	pcm := make([]float32, len(chunk)*2)
+	var lastTickAt time.Time
+	var maxTickGap, maxLockWait, maxFillDur time.Duration
 	for {
 		select {
 		case <-s.stop:
@@ -283,14 +319,33 @@ func (s *coreSink) pump() {
 		case <-report.C:
 			s.Lock()
 			missed := C.mfMissing(s.output)
+			queued := C.mfQueued(s.output)
 			active := s.src != nil
 			s.Unlock()
-			if active && missed > 0 {
-				audioDiagnostic("CoreAudio underrun: %d silent frames at %d Hz", missed, s.rate)
+			gap, lwait, fdur := maxTickGap, maxLockWait, maxFillDur
+			maxTickGap, maxLockWait, maxFillDur = 0, 0, 0
+			if active && (missed > 0 || gap >= 40*time.Millisecond || lwait >= 10*time.Millisecond || fdur >= 25*time.Millisecond) {
+				audioDiagnostic("CoreAudio stats rate=%d underrun=%d queued=%d maxTickGap=%dms maxLockWait=%dms maxFill=%dms",
+					s.rate, missed, queued, gap.Milliseconds(), lwait.Milliseconds(), fdur.Milliseconds())
 			}
 		case <-tick.C:
+			now := time.Now()
+			if !lastTickAt.IsZero() {
+				if gap := now.Sub(lastTickAt); gap > maxTickGap {
+					maxTickGap = gap
+				}
+			}
+			lastTickAt = now
+			lockStart := time.Now()
 			s.Lock()
+			if lwait := time.Since(lockStart); lwait > maxLockWait {
+				maxLockWait = lwait
+			}
+			fillStart := time.Now()
 			s.fill(chunk, pcm)
+			if fdur := time.Since(fillStart); fdur > maxFillDur {
+				maxFillDur = fdur
+			}
 			s.Unlock()
 		}
 	}
@@ -329,4 +384,28 @@ func (s *coreSink) fill(chunk [][2]float64, pcm []float32) {
 		C.AudioOutputUnitStop(out.unit)
 		s.running = false
 	}
+}
+
+func coreAudioRingRoundTrip(capFrames uint32, src []float32) ([]float32, bool, bool) {
+	out := C.mfAlloc(C.uint32_t(capFrames))
+	if out == nil {
+		return nil, false, false
+	}
+	defer C.mfFree(out)
+	locked := out.locked != 0
+	if len(src) == 0 {
+		return nil, locked, true
+	}
+	frames := uint32(len(src) / 2)
+	C.mfWrite(out, (*C.float)(unsafe.Pointer(&src[0])), C.uint32_t(frames))
+	dst := make([]float32, len(src))
+	var abl C.AudioBufferList
+	abl.mNumberBuffers = 1
+	abl.mBuffers[0].mNumberChannels = 2
+	abl.mBuffers[0].mDataByteSize = C.UInt32(len(dst) * 4)
+	abl.mBuffers[0].mData = unsafe.Pointer(&dst[0])
+	if C.mfRender(unsafe.Pointer(out), nil, nil, 0, C.UInt32(frames), &abl) != C.noErr {
+		return nil, locked, false
+	}
+	return dst, locked, true
 }

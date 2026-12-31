@@ -1996,3 +1996,51 @@ func TestDetectAndDecodeDoubleID3v2FakeSyncMP3AndWrappedFLACM4AAndFallback(t *te
 		t.Fatal("broken hires download must not be cached")
 	}
 }
+
+func TestAsyncPCMBufferAdaptiveRebufferAndDiagnostics(t *testing.T) {
+	const sr = beep.SampleRate(48000)
+	b := &asyncPCMBuffer{
+		outRate:           sr,
+		rebufferFrames:    int(sr) / 8,
+		rebufferMinFrames: int(sr) / 8,
+		rebufferMaxFrames: int(sr) / 2,
+		ring:              make([][2]float64, int(sr)),
+	}
+	b.cond = sync.NewCond(&b.mu)
+
+	buf := make([][2]float64, 512)
+	// Episode 1: underrun keeps initial 125ms target (6000 frames).
+	b.Stream(buf)
+	if b.consecutiveUnderruns != 1 || b.rebufferFrames != 6000 {
+		t.Fatalf("ep1: consec=%d target=%d want (1, 6000)", b.consecutiveUnderruns, b.rebufferFrames)
+	}
+	// Refill to exit rebuffering, then drain to trigger episode 2 -> 250ms (12000).
+	b.rebuffering = false
+	b.count = 0
+	b.Stream(buf)
+	if b.consecutiveUnderruns != 2 || b.rebufferFrames != 12000 {
+		t.Fatalf("ep2: consec=%d target=%d want (2, 12000)", b.consecutiveUnderruns, b.rebufferFrames)
+	}
+	// Episode 3 -> capped at 500ms (24000).
+	b.rebuffering = false
+	b.count = 0
+	b.Stream(buf)
+	if b.consecutiveUnderruns != 3 || b.rebufferFrames != 24000 {
+		t.Fatalf("ep3: consec=%d target=%d want (3, 24000)", b.consecutiveUnderruns, b.rebufferFrames)
+	}
+	// Episode 4 stays capped at 500ms (24000).
+	b.rebuffering = false
+	b.count = 0
+	b.Stream(buf)
+	if b.rebufferFrames != 24000 {
+		t.Fatalf("ep4: target=%d want 24000", b.rebufferFrames)
+	}
+	// Sustained 5s healthy delivery resets target back to 125ms (6000).
+	b.rebuffering = false
+	b.healthyFrames = int64(sr)*5 - int64(len(buf))
+	b.count = len(buf)
+	b.Stream(buf)
+	if b.consecutiveUnderruns != 0 || b.rebufferFrames != 6000 {
+		t.Fatalf("after healthy 5s: consec=%d target=%d want (0, 6000)", b.consecutiveUnderruns, b.rebufferFrames)
+	}
+}

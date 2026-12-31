@@ -10,6 +10,7 @@ package darwin
 import "C"
 
 import (
+	"math"
 	"sync"
 	"unsafe"
 
@@ -17,8 +18,18 @@ import (
 )
 
 type OverlayController struct {
-	mu     sync.Mutex
-	closed bool
+	mu           sync.Mutex
+	closed       bool
+	enabled      bool
+	lastValid    bool
+	lastLine1    string
+	lastLine2    string
+	lastSweepKey int
+	lastLocked   bool
+	lastDouble   bool
+	lastPlaying  bool
+	pendingValid bool
+	pendingOv    OverlayState
 }
 
 func rgbHexU32(hex string, fr, fg, fb uint8) C.uint32_t {
@@ -63,7 +74,32 @@ func toCOverlayCfg(l config.LyricConfig) C.mf_overlay_cfg_t {
 func NewOverlay(cfg config.Config) *OverlayController {
 	c := toCOverlayCfg(cfg.Lyric)
 	C.mf_overlay_create(&c)
-	return &OverlayController{}
+	return &OverlayController{enabled: cfg.Lyric.Enabled}
+}
+
+func (o *OverlayController) shouldPushOverlayLocked(ov OverlayState, sweepKey int) bool {
+	o.pendingOv = ov
+	o.pendingValid = true
+	if !o.enabled {
+		return false
+	}
+	if o.lastValid &&
+		ov.Line1 == o.lastLine1 &&
+		ov.Line2 == o.lastLine2 &&
+		sweepKey == o.lastSweepKey &&
+		ov.Locked == o.lastLocked &&
+		ov.DoubleLine == o.lastDouble &&
+		ov.Playing == o.lastPlaying {
+		return false
+	}
+	o.lastValid = true
+	o.lastLine1 = ov.Line1
+	o.lastLine2 = ov.Line2
+	o.lastSweepKey = sweepKey
+	o.lastLocked = ov.Locked
+	o.lastDouble = ov.DoubleLine
+	o.lastPlaying = ov.Playing
+	return true
 }
 
 func (o *OverlayController) ApplyConfig(cfg config.Config) {
@@ -75,17 +111,26 @@ func (o *OverlayController) ApplyConfig(cfg config.Config) {
 		o.mu.Unlock()
 		return
 	}
+	wasEnabled := o.enabled
+	o.enabled = cfg.Lyric.Enabled
+	o.lastValid = false
+	needFlush := !wasEnabled && o.enabled && o.pendingValid
+	flushOv := o.pendingOv
 	o.mu.Unlock()
 	c := toCOverlayCfg(cfg.Lyric)
 	C.mf_overlay_apply_config(&c)
+	if needFlush {
+		o.UpdateLyric(flushOv)
+	}
 }
 
 func (o *OverlayController) UpdateLyric(ov OverlayState) {
 	if o == nil {
 		return
 	}
+	sweepKey := int(math.Round(ov.SweepRatio * 800))
 	o.mu.Lock()
-	if o.closed {
+	if o.closed || !o.shouldPushOverlayLocked(ov, sweepKey) {
 		o.mu.Unlock()
 		return
 	}

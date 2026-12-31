@@ -2,12 +2,14 @@ package player
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func buildSineWAV(sampleRate int, segments []struct {
@@ -311,5 +313,44 @@ func TestAnalyzeFileLoudnessBS1770(t *testing.T) {
 	}
 	if _, _, ok := AnalyzeFileLoudness(pBad, "flac"); ok {
 		t.Fatal("expected corrupt flac to return ok=false")
+	}
+}
+
+func TestAnalyzeStreamerLoudnessPacingAndCancel(t *testing.T) {
+	origInterval, origSleep := loudnessPaceInterval, loudnessPaceSleep
+	loudnessPaceInterval = time.Nanosecond
+	loudnessPaceSleep = time.Millisecond
+	t.Cleanup(func() {
+		loudnessPaceInterval = origInterval
+		loudnessPaceSleep = origSleep
+	})
+
+	// 1. Pacing must preserve accurate LUFS/peak results.
+	amp := math.Pow(10.0, -14.0/20.0)
+	samples := make([][2]float64, 48000)
+	for i := range samples {
+		v := amp * math.Sin(2*math.Pi*997*float64(i)/48000.0)
+		samples[i] = [2]float64{v, v}
+	}
+	gainDB, peak, ok := analyzeStreamerLoudnessCtx(context.Background(), &sliceStreamer{samples: samples}, 48000)
+	if !ok {
+		t.Fatal("expected paced loudness analysis to succeed")
+	}
+	if math.Abs(gainDB) > 0.25 || math.Abs(peak-amp) > 0.01 {
+		t.Fatalf("paced result drifted: gainDB=%v peak=%v (want ~0, ~%v)", gainDB, peak, amp)
+	}
+
+	// 2. Context cancellation during pacing aborts promptly.
+	loudnessPaceSleep = 200 * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	longSamples := make([][2]float64, 48000*4)
+	start := time.Now()
+	_, _, ok = analyzeStreamerLoudnessCtx(ctx, &sliceStreamer{samples: longSamples}, 48000)
+	if ok {
+		t.Fatal("expected canceled paced loudness analysis to return ok=false")
+	}
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("cancellation during pacing took too long: %v", elapsed)
 	}
 }

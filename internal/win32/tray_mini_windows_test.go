@@ -110,6 +110,50 @@ func TestManagerUpdateShellStateCloneAndDedup(t *testing.T) {
 	}
 }
 
+func TestManagerUpdateShellStateQueueVerReuseAndO1Equal(t *testing.T) {
+	m := &Manager{}
+	q1 := []MiniTrackItem{{ID: 1, Name: "A"}, {ID: 2, Name: "B"}}
+	q2SameVer := []MiniTrackItem{{ID: 1, Name: "A"}, {ID: 2, Name: "B"}}
+	st1 := ShellState{TrackID: 1, Playing: true, Queue: q1, QueueVer: 7, QueueIndex: 0}
+	m.UpdateShellState(st1)
+	m.mu.RLock()
+	ptr1 := &m.shellState.Queue[0]
+	m.mu.RUnlock()
+
+	// Same QueueVer and length reuses existing owned queue slice.
+	st2 := ShellState{TrackID: 1, Playing: false, Queue: q2SameVer, QueueVer: 7, QueueIndex: 0}
+	m.UpdateShellState(st2)
+	m.mu.RLock()
+	ptr2 := &m.shellState.Queue[0]
+	m.mu.RUnlock()
+	if ptr2 != ptr1 {
+		t.Fatal("expected Manager.UpdateShellState to reuse queue slice when QueueVer is unchanged")
+	}
+
+	// Bumped QueueVer clones a fresh queue slice.
+	st3 := ShellState{TrackID: 1, Playing: false, Queue: q2SameVer, QueueVer: 8, QueueIndex: 0}
+	m.UpdateShellState(st3)
+	m.mu.RLock()
+	ptr3 := &m.shellState.Queue[0]
+	m.mu.RUnlock()
+	if ptr3 == ptr1 {
+		t.Fatal("expected Manager.UpdateShellState to clone new slice when QueueVer changes")
+	}
+
+	if !shellStateEqual(
+		ShellState{Queue: q1, QueueVer: 7},
+		ShellState{Queue: []MiniTrackItem{{ID: 99, Name: "IgnoredWhenVerMatches"}, {ID: 100}}, QueueVer: 7},
+	) {
+		t.Fatal("expected shellStateEqual to compare QueueVer in O(1) when both QueueVer != 0")
+	}
+	if shellStateEqual(
+		ShellState{Queue: q1, QueueVer: 7},
+		ShellState{Queue: q1, QueueVer: 8},
+	) {
+		t.Fatal("expected shellStateEqual to detect QueueVer mismatch")
+	}
+}
+
 func TestManagerUpdateLyricPassesThroughForMiniModeWhenOverlayDisabled(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Lyric.Enabled = false

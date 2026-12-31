@@ -62,6 +62,7 @@ type ShellState struct {
 	MiniMode   bool
 	Queue      []MiniTrackItem
 	QueueIndex int
+	QueueVer   uint64
 }
 
 type Manager struct{}

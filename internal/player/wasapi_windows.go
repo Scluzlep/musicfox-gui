@@ -21,6 +21,11 @@ var (
 	modOle32             = windows.NewLazySystemDLL("ole32.dll")
 	procCoCreateInstance = modOle32.NewProc("CoCreateInstance")
 
+	modAvrt                           = windows.NewLazySystemDLL("avrt.dll")
+	procAvSetMmThreadCharacteristicsW = modAvrt.NewProc("AvSetMmThreadCharacteristicsW")
+	procAvRevertMmThreadCharacteristics = modAvrt.NewProc("AvRevertMmThreadCharacteristics")
+	procAvSetMmThreadPriority         = modAvrt.NewProc("AvSetMmThreadPriority")
+
 	uuidIAudioClient2       = windows.GUID{Data1: 0x726778cd, Data2: 0xf60a, Data3: 0x4eda, Data4: [8]byte{0x82, 0xde, 0xe4, 0x76, 0x10, 0xcd, 0x78, 0xaa}}
 	uuidIAudioRenderClient  = windows.GUID{Data1: 0xf294acfc, Data2: 0x3146, Data3: 0x4483, Data4: [8]byte{0xa7, 0xbf, 0xad, 0xdc, 0xa7, 0xc2, 0x60, 0xe2}}
 	uuidIMMDeviceEnumerator = windows.GUID{Data1: 0xa95664d2, Data2: 0x9614, Data3: 0x4f35, Data4: [8]byte{0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6}}
@@ -143,8 +148,9 @@ type wasapiSink struct {
 	configDirty      bool
 	switchWaiters    []chan error
 	closing          bool
-	activeDeviceID   atomic.Value
-	pausedHint       atomic.Bool
+	activeDeviceID      atomic.Value
+	pausedHint          atomic.Bool
+	defaultRouteChanged atomic.Bool
 
 	sampleReadyEvent windows.Handle
 	controlEvent     windows.Handle
@@ -153,6 +159,13 @@ type wasapiSink struct {
 
 	sampleBuf [][2]float64
 	pcmBuf    []float32
+
+	// Diagnostics updated only from the render thread.
+	lastWriteAt time.Time
+	lastDiagAt  time.Time
+	maxLockWait time.Duration
+	maxWriteDur time.Duration
+	maxWriteGap time.Duration
 }
 
 func newAudioSink(deviceID string, enhancements bool) (audioSink, error) {
@@ -234,6 +247,20 @@ func (s *wasapiSink) ActiveDeviceID() string {
 		return v
 	}
 	return "default"
+}
+
+func (s *wasapiSink) isWantDefault() bool {
+	s.cfgMu.Lock()
+	want := s.wantDeviceID == "default"
+	s.cfgMu.Unlock()
+	return want
+}
+
+func (s *wasapiSink) notifyDefaultRouteChanged() {
+	s.defaultRouteChanged.Store(true)
+	if s.controlEvent != 0 {
+		_ = windows.SetEvent(s.controlEvent)
+	}
 }
 
 func (s *wasapiSink) SetOutputConfig(deviceID string, enhancements bool) error {
@@ -346,7 +373,41 @@ type wasapiLoopDriver interface {
 	writeFrames() (int, error)
 	waitActive(timeoutMs uint32) (uint32, error)
 	waitIdle(timeoutMs uint32) (uint32, error)
-	defaultDeviceChanged() bool
+}
+
+func enterMMCSSProAudio() uintptr {
+	if err := procAvSetMmThreadCharacteristicsW.Find(); err != nil {
+		return 0
+	}
+	for _, taskName := range []string{"Pro Audio", "Audio"} {
+		namePtr, err := windows.UTF16PtrFromString(taskName)
+		if err != nil {
+			continue
+		}
+		var taskIndex uint32
+		h, _, _ := procAvSetMmThreadCharacteristicsW.Call(
+			uintptr(unsafe.Pointer(namePtr)),
+			uintptr(unsafe.Pointer(&taskIndex)),
+		)
+		runtime.KeepAlive(namePtr)
+		if h != 0 {
+			if procAvSetMmThreadPriority.Find() == nil {
+				const avrtPriorityHigh = 1
+				_, _, _ = procAvSetMmThreadPriority.Call(h, uintptr(avrtPriorityHigh))
+			}
+			return h
+		}
+	}
+	return 0
+}
+
+func leaveMMCSS(handle uintptr) {
+	if handle == 0 {
+		return
+	}
+	if procAvRevertMmThreadCharacteristics.Find() == nil {
+		_, _, _ = procAvRevertMmThreadCharacteristics.Call(handle)
+	}
 }
 
 type realWASAPILoopDriver struct {
@@ -357,18 +418,68 @@ type realWASAPILoopDriver struct {
 	bufferFrames   uint32
 	openedDeviceID string
 	handles        []windows.Handle
+	mmcssHandle    uintptr
+	watchStop      chan struct{}
+	watchOnce      sync.Once
 }
 
 func (d *realWASAPILoopDriver) initThread() error {
 	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && !errors.Is(err, syscall.Errno(windows.S_FALSE)) {
 		return err
 	}
+	d.mmcssHandle = enterMMCSSProAudio()
 	d.handles = []windows.Handle{d.sink.sampleReadyEvent, d.sink.controlEvent}
+	d.watchStop = make(chan struct{})
+	go d.watchDefaultDevice(d.watchStop)
 	return nil
 }
 
 func (d *realWASAPILoopDriver) uninitThread() {
+	d.watchOnce.Do(func() {
+		if d.watchStop != nil {
+			close(d.watchStop)
+		}
+	})
+	leaveMMCSS(d.mmcssHandle)
+	d.mmcssHandle = 0
 	windows.CoUninitialize()
+}
+
+func (d *realWASAPILoopDriver) watchDefaultDevice(stop <-chan struct{}) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_MULTITHREADED); err != nil && !errors.Is(err, syscall.Errno(windows.S_FALSE)) {
+		return
+	}
+	defer windows.CoUninitialize()
+	enum, err := createDeviceEnumerator()
+	if err != nil {
+		return
+	}
+	defer enum.Release()
+
+	ticker := time.NewTicker(1500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			if !d.sink.isWantDefault() {
+				continue
+			}
+			defDev, err := enum.GetDefaultAudioEndpoint(eRender, eConsole)
+			if err != nil || defDev == nil {
+				continue
+			}
+			defID, idErr := defDev.GetId()
+			defDev.Release()
+			cur := d.sink.ActiveDeviceID()
+			if idErr == nil && defID != "" && cur != "" && cur != "default" && !strings.EqualFold(defID, cur) {
+				d.sink.notifyDefaultRouteChanged()
+			}
+		}
+	}
 }
 
 func (d *realWASAPILoopDriver) hasStream() bool {
@@ -467,19 +578,6 @@ func (d *realWASAPILoopDriver) waitIdle(timeoutMs uint32) (uint32, error) {
 	return windows.WaitForMultipleObjects([]windows.Handle{d.sink.controlEvent}, false, timeoutMs)
 }
 
-func (d *realWASAPILoopDriver) defaultDeviceChanged() bool {
-	if d.enum == nil {
-		return false
-	}
-	defDev, err := d.enum.GetDefaultAudioEndpoint(eRender, eConsole)
-	if err != nil || defDev == nil {
-		return false
-	}
-	defID, idErr := defDev.GetId()
-	defDev.Release()
-	return idErr == nil && defID != "" && !strings.EqualFold(defID, d.openedDeviceID)
-}
-
 func (s *wasapiSink) runLoop(readyCh chan<- error) {
 	s.runLoopWithDriver(readyCh, &realWASAPILoopDriver{sink: s})
 }
@@ -508,7 +606,7 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 	readyCh <- nil
 
 	var tracker wasapiTimeoutTracker
-	lastDefaultCheck := time.Now()
+	s.lastDiagAt = time.Now()
 
 	for {
 		s.cfgMu.Lock()
@@ -531,15 +629,16 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 			return
 		}
 
-		if dirty {
+		routeChanged := wantDev == "default" && s.defaultRouteChanged.Swap(false)
+		if dirty || routeChanged {
 			err := drv.openStream(wantDev, wantEnh)
 			if err == nil {
 				tracker.reset()
+				s.lastWriteAt = time.Time{}
 			}
 			for _, w := range waiters {
 				w <- err
 			}
-			lastDefaultCheck = time.Now()
 		}
 
 		if !drv.hasStream() {
@@ -549,6 +648,7 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 			}
 			if err := drv.openStream(wantDev, wantEnh); err == nil {
 				tracker.reset()
+				s.lastWriteAt = time.Time{}
 			}
 			continue
 		}
@@ -566,11 +666,33 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 		}
 
 		if ev == windows.WAIT_OBJECT_0 {
-			if _, err := drv.writeFrames(); err != nil {
+			now := time.Now()
+			active := s.hasActivePlayback()
+			if active && !s.lastWriteAt.IsZero() {
+				if gap := now.Sub(s.lastWriteAt); gap < 2*time.Second && gap > s.maxWriteGap {
+					s.maxWriteGap = gap
+				}
+			}
+			s.lastWriteAt = now
+			_, err := drv.writeFrames()
+			if active {
+				if wdur := time.Since(now); wdur > s.maxWriteDur {
+					s.maxWriteDur = wdur
+				}
+				if now.Sub(s.lastDiagAt) >= 2*time.Second {
+					if s.maxLockWait >= 10*time.Millisecond || s.maxWriteDur >= 40*time.Millisecond || s.maxWriteGap >= 100*time.Millisecond {
+						audioDiagnostic("WASAPI stats maxWriteGap=%dms maxLockWait=%dms maxWrite=%dms",
+							s.maxWriteGap.Milliseconds(), s.maxLockWait.Milliseconds(), s.maxWriteDur.Milliseconds())
+					}
+					s.maxLockWait, s.maxWriteDur, s.maxWriteGap = 0, 0, 0
+					s.lastDiagAt = now
+				}
+			}
+			if err != nil {
 				tracker.reset()
 				if isInvalidatedErr(err) {
 					_ = drv.openStream(wantDev, wantEnh)
-					lastDefaultCheck = time.Now()
+					s.lastWriteAt = time.Time{}
 					continue
 				}
 				drv.releaseStream()
@@ -583,7 +705,7 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 				reopen, release := tracker.onTimeout(true, err, wrote)
 				if reopen {
 					_ = drv.openStream(wantDev, wantEnh)
-					lastDefaultCheck = time.Now()
+					s.lastWriteAt = time.Time{}
 					continue
 				}
 				if release {
@@ -592,15 +714,6 @@ func (s *wasapiSink) runLoopWithDriver(readyCh chan<- error, drv wasapiLoopDrive
 				}
 			} else {
 				tracker.reset()
-			}
-		}
-
-		if wantDev == "default" && time.Since(lastDefaultCheck) >= time.Second {
-			lastDefaultCheck = time.Now()
-			if drv.defaultDeviceChanged() {
-				if err := drv.openStream(wantDev, wantEnh); err == nil {
-					tracker.reset()
-				}
 			}
 		}
 	}
@@ -629,7 +742,11 @@ func (s *wasapiSink) writeAvailableFrames(client *wasapiIAudioClient2, renderCli
 	}
 	samples := s.sampleBuf[:frames]
 
+	lockStart := time.Now()
 	s.mu.Lock()
+	if lwait := time.Since(lockStart); lwait > s.maxLockWait {
+		s.maxLockWait = lwait
+	}
 	n, ok := s.mixer.Stream(samples)
 	s.mu.Unlock()
 	if !ok || n < frames {
@@ -684,7 +801,7 @@ func activateAndInitClient(dev *wasapiIMMDevice, enhancements bool, eventHandle 
 	}
 
 	streamFlags := uint32(audclntStreamFlagsEventCallback | audclntStreamFlagsNoPersist | audclntStreamFlagsAutoconvertPCM | audclntStreamFlagsSrcDefaultQuality)
-	defaultBufDur := int64(50 * time.Millisecond / 100)
+	defaultBufDur := int64(150 * time.Millisecond / 100)
 
 	tryAttempt := func(options uint32, bufDur int64) (*wasapiIAudioClient2, error) {
 		clPtr, err := dev.Activate(&uuidIAudioClient2, clsctxAll, nil)

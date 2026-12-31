@@ -15,9 +15,11 @@ import (
 )
 
 type linuxDriver struct {
-	mu    sync.Mutex
-	hooks *ExternalHooks
-	mgr   *linux.Manager
+	mu             sync.Mutex
+	hooks          *ExternalHooks
+	mgr            *linux.Manager
+	cachedQueueVer uint64
+	cachedQueue    []linux.MiniTrackItem
 }
 
 func newPlatformDriver(hooks *ExternalHooks) PlatformDriver {
@@ -164,14 +166,24 @@ func (d *linuxDriver) UpdateShell(st ShellState) {
 	}
 	d.mu.Lock()
 	mgr := d.mgr
-	d.mu.Unlock()
 	if mgr == nil {
+		d.mu.Unlock()
 		return
 	}
-	q := make([]linux.MiniTrackItem, 0, len(st.Queue))
-	for _, it := range st.Queue {
-		q = append(q, linux.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist})
+	if st.QueueVer == 0 || d.cachedQueueVer != st.QueueVer || len(d.cachedQueue) != len(st.Queue) {
+		if len(st.Queue) == 0 {
+			d.cachedQueue = nil
+		} else {
+			q := make([]linux.MiniTrackItem, len(st.Queue))
+			for i, it := range st.Queue {
+				q[i] = linux.MiniTrackItem{ID: it.ID, Name: it.Name, Artist: it.Artist}
+			}
+			d.cachedQueue = q
+		}
+		d.cachedQueueVer = st.QueueVer
 	}
+	q := d.cachedQueue
+	d.mu.Unlock()
 	mgr.UpdateShell(linux.ShellState{
 		TrackID:    st.TrackID,
 		TrackName:  st.TrackName,
