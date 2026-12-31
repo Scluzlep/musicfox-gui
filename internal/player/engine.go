@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math"
 	"net/http"
 	"net/url"
@@ -61,6 +62,13 @@ type audioSink interface {
 	Close() error
 	SetOutputConfig(deviceID string, enhancements bool) error
 	ActiveDeviceID() string
+}
+
+func sinkRate(s audioSink) beep.SampleRate {
+	if v, ok := s.(interface{ OutputRate() beep.SampleRate }); ok {
+		return v.OutputRate()
+	}
+	return outputSampleRateForPlatform()
 }
 
 type playbackStateSink interface {
@@ -1078,6 +1086,7 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 	}
 
 	e.mu.Lock()
+	rate := sinkRate(e.sink)
 	var initSeekMs int64
 	if e.gen.Load() == myGen {
 		initSeekMs = e.pendingSeekMs
@@ -1099,7 +1108,7 @@ func (e *Engine) startDecodedWithLoudness(cancel context.CancelFunc, myGen uint6
 		}
 	}
 
-	pcmBuf := newAsyncPCMBuffer(decoded, format, pf)
+	pcmBuf := newAsyncPCMBufferAtRate(decoded, format, pf, rate)
 	loud := newLoudnessStreamer(pcmBuf, e.loudnessEnabled.Load())
 	if hasInitLoud {
 		loud.SetGain(initLoud.GainDB, initLoud.Peak)
@@ -1467,7 +1476,7 @@ func (e *Engine) SeekMs(ms int64) error {
 	var newBuf *asyncPCMBuffer
 	var newLoud *loudnessStreamer
 	if vol != nil {
-		newBuf = newAsyncPCMBuffer(st, fmtInfo, pf)
+		newBuf = newAsyncPCMBufferAtRate(st, fmtInfo, pf, sinkRate(sink))
 		newLoud = newLoudnessStreamer(newBuf, e.loudnessEnabled.Load())
 		if oldLoud != nil {
 			newLoud.linearGainBits.Store(oldLoud.linearGainBits.Load())
@@ -2630,16 +2639,17 @@ type asyncPCMBuffer struct {
 	outRate        beep.SampleRate
 	rebufferFrames int
 
-	mu           sync.Mutex
-	cond         *sync.Cond
-	ring         [][2]float64
-	head         int
-	count        int
-	eof          bool
-	rebuffering  bool
-	stopped      bool
-	durMs        int64
-	playedFrames atomic.Int64
+	mu                      sync.Mutex
+	cond                    *sync.Cond
+	ring                    [][2]float64
+	head                    int
+	count                   int
+	eof                     bool
+	rebuffering             bool
+	stopped                 bool
+	durMs                   int64
+	playedFrames            atomic.Int64
+	underruns, silentFrames int64
 
 	stopOnce sync.Once
 	stopCh   chan struct{}
@@ -2785,6 +2795,7 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 		}
 		if !b.eof && !b.stopped && b.count < rebuffTarget {
 			b.cond.Signal()
+			b.silentFrames += int64(len(samples))
 			b.mu.Unlock()
 			clear(samples)
 			return len(samples), true
@@ -2796,8 +2807,10 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 			b.mu.Unlock()
 			return 0, false
 		}
+		b.underruns++
 		b.rebuffering = true
 		b.cond.Signal()
+		b.silentFrames += int64(len(samples))
 		b.mu.Unlock()
 		clear(samples)
 		return len(samples), true
@@ -2831,8 +2844,12 @@ func (b *asyncPCMBuffer) SignalStop() {
 		close(b.stopCh)
 		b.mu.Lock()
 		b.stopped = true
+		count, frames := b.underruns, b.silentFrames
 		b.cond.Broadcast()
 		b.mu.Unlock()
+		if count > 0 && b.outRate > 0 {
+			log.Printf("PCM underruns: %d, silence: %d ms", count, frames*1000/int64(b.outRate))
+		}
 		if b.pf != nil {
 			b.pf.mu.Lock()
 			b.pf.cond.Broadcast()

@@ -17,7 +17,25 @@ import (
 	"unsafe"
 )
 
+type playbackStamp struct {
+	at       time.Time
+	playing  bool
+	pos, dur int64
+}
+
+func (p playbackStamp) needsUpdate(now time.Time, playing bool, pos, dur int64) bool {
+	if p.at.IsZero() || p.playing != playing || p.dur != dur {
+		return true
+	}
+	expected := p.pos
+	if playing {
+		expected += now.Sub(p.at).Milliseconds()
+	}
+	return pos-expected > 750 || expected-pos > 750
+}
+
 type MediaController struct {
+	last    playbackStamp
 	mu      sync.Mutex
 	closed  bool
 	trackID int64
@@ -58,6 +76,7 @@ func (m *MediaController) UpdateTrack(id int64, title, artist, album, picURL str
 	} else {
 		m.artData = nil
 	}
+	m.last = playbackStamp{}
 	m.trackID = id
 	m.title = title
 	m.artist = artist
@@ -126,11 +145,13 @@ func (m *MediaController) UpdatePlayback(playing bool, posMs, durMs int64) {
 		return
 	}
 	m.mu.Lock()
-	closed := m.closed
-	m.mu.Unlock()
-	if closed {
+	now := time.Now()
+	if m.closed || !m.last.needsUpdate(now, playing, posMs, durMs) {
+		m.mu.Unlock()
 		return
 	}
+	m.last = playbackStamp{now, playing, posMs, durMs}
+	m.mu.Unlock()
 	p := C.int(0)
 	if playing {
 		p = 1

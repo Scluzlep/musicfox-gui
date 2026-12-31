@@ -1,6 +1,11 @@
-# MusicFox v3.1.2
+# MusicFox v3.1.3
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.1.3 核心亮点
+
+- macOS 改用原生 CoreAudio 输出，启动时读取默认设备采样率，播放中跟随系统默认设备和采样率变化。
+- 增加输出和 PCM 缓冲欠载日志，减少系统媒体中心重复更新。
 
 ## v3.1.2 核心亮点
 
