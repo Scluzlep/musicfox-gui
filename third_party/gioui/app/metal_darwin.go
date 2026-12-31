@@ -75,12 +75,13 @@ static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 import "C"
 
 type mtlContext struct {
-	dev      C.CFTypeRef
-	view     C.CFTypeRef
-	layer    C.CFTypeRef
-	queue    C.CFTypeRef
-	drawable C.CFTypeRef
-	texture  C.CFTypeRef
+	waitForFrame func() bool
+	dev          C.CFTypeRef
+	view         C.CFTypeRef
+	layer        C.CFTypeRef
+	queue        C.CFTypeRef
+	drawable     C.CFTypeRef
+	texture      C.CFTypeRef
 }
 
 func newMtlContext(w *window) (*mtlContext, error) {
@@ -102,10 +103,11 @@ func newMtlContext(w *window) (*mtlContext, error) {
 	}
 	C.setupLayer(layer, dev)
 	c := &mtlContext{
-		dev:   dev,
-		view:  view,
-		layer: layer,
-		queue: queue,
+		dev:          dev,
+		waitForFrame: metalFramePolicy(w, dev),
+		view:         view,
+		layer:        layer,
+		queue:        queue,
 	}
 	return c, nil
 }
@@ -123,7 +125,8 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 		return nil, errors.New("metal: CADrawable.texture is nil")
 	}
 	return gpu.MetalRenderTarget{
-		Texture: uintptr(c.texture),
+		Texture:           uintptr(c.texture),
+		WaitForCompletion: c.waitForFrame != nil && c.waitForFrame(),
 	}, nil
 }
 

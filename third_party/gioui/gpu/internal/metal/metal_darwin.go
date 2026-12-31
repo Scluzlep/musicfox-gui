@@ -65,6 +65,9 @@ static void cmdBufferWaitUntilCompleted(CFTypeRef cmdBufRef) {
 	@autoreleasepool {
 		id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)cmdBufRef;
 		[cmdBuf waitUntilCompleted];
+		if (cmdBuf.status == MTLCommandBufferStatusError) {
+			NSLog(@"MusicFox Metal render failed: %@", cmdBuf.error);
+		}
 	}
 }
 
@@ -427,6 +430,7 @@ type Backend struct {
 
 	cmdBuffer     C.CFTypeRef
 	lastCmdBuffer C.CFTypeRef
+	waitForFrame  bool
 	renderEnc     C.CFTypeRef
 	computeEnc    C.CFTypeRef
 	blitEnc       C.CFTypeRef
@@ -514,11 +518,13 @@ func (b *Backend) BeginFrame(target driver.RenderTarget, clear bool, viewport im
 		C.cmdBufferWaitUntilCompleted(b.lastCmdBuffer)
 		b.stagingOff = 0
 	}
+	b.waitForFrame = false
 	if target == nil {
 		return nil
 	}
 	switch t := target.(type) {
 	case driver.MetalRenderTarget:
+		b.waitForFrame = t.WaitForCompletion
 		texture := C.CFTypeRef(t.Texture)
 		return &Texture{texture: texture, foreign: true}
 	case *Texture:
@@ -567,7 +573,8 @@ func (b *Backend) CopyTexture(dst driver.Texture, dorig image.Point, src driver.
 }
 
 func (b *Backend) EndFrame() {
-	b.endCmdBuffer(false)
+	// Wait on the actual rendering commands, before Gio presents the drawable.
+	b.endCmdBuffer(b.waitForFrame)
 }
 
 func (b *Backend) endCmdBuffer(wait bool) {

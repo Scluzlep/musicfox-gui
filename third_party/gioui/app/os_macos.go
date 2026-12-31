@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"runtime/cgo"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -355,10 +356,11 @@ type AppKitViewEvent struct {
 }
 
 type window struct {
-	view        C.CFTypeRef
-	w           *callbacks
-	anim        bool
-	displayLink *displayLink
+	metalFullscreen atomic.Bool // AppKit writes, render thread reads.
+	view            C.CFTypeRef
+	w               *callbacks
+	anim            bool
+	displayLink     *displayLink
 	// redraw is a single entry channel for making sure only one
 	// display link redraw request is in flight.
 	redraw      chan struct{}
@@ -921,6 +923,7 @@ func gio_firstRectForCharacterRange(h C.uintptr_t, crng C.NSRange, actual C.NSRa
 func (w *window) draw() {
 	cnf := w.config
 	w.updateWindowMode()
+	w.metalFullscreen.Store(w.config.Mode == Fullscreen)
 	if w.config != cnf {
 		w.ProcessEvent(ConfigEvent{Config: w.config})
 	}

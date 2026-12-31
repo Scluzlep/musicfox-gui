@@ -27,6 +27,8 @@ type Direct3D11RenderTarget struct {
 }
 
 type MetalRenderTarget struct {
+	// WaitForCompletion synchronizes the render command buffer before presentation.
+	WaitForCompletion bool
 	// Texture is a MTLTexture.
 	Texture uintptr
 }
