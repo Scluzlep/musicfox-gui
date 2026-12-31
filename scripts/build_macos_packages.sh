@@ -29,12 +29,15 @@ esac
 DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$DIST_DIR"
 
-# Generate MusicFox.icns once from assets/musicfox.png using sips + iconutil
+# Generate legacy fallback AppIcon.icns once from assets/musicfox.png using sips + iconutil
 ICON_WORK="$DIST_DIR/.musicfox-icon"
-ICNS_PATH="$ICON_WORK/MusicFox.icns"
-ICONSET_DIR="$ICON_WORK/MusicFox.iconset"
+ICNS_PATH="$ICON_WORK/AppIcon.icns"
+CAR_OUT_DIR="$ICON_WORK/car"
+ASSETS_CAR_PATH="$CAR_OUT_DIR/Assets.car"
+ICONSET_DIR="$ICON_WORK/AppIcon.iconset"
+ICON_BUNDLE_DIR="$ROOT_DIR/assets/macos/AppIcon.icon"
 rm -rf "$ICON_WORK"
-mkdir -p "$ICONSET_DIR"
+mkdir -p "$ICONSET_DIR" "$CAR_OUT_DIR"
 
 for sz in 16 32 128 256 512; do
   sips -z "$sz" "$sz" "$ROOT_DIR/assets/musicfox.png" --out "$ICONSET_DIR/icon_${sz}x${sz}.png" >/dev/null
@@ -43,6 +46,43 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
 echo "Generated $ICNS_PATH"
+
+# Compile macOS 26/27 Liquid Glass AppIcon.icon into Assets.car via actool when available
+HAS_ASSETS_CAR=0
+if [[ -d "$ICON_BUNDLE_DIR" ]]; then
+  if xcrun --find actool >/dev/null 2>&1; then
+    echo "Compiling Liquid Glass icon bundle with actool..."
+    if xcrun actool "$ICON_BUNDLE_DIR" \
+      --compile "$CAR_OUT_DIR" \
+      --app-icon AppIcon \
+      --platform macosx \
+      --target-device mac \
+      --minimum-deployment-target 26.0 \
+      --enable-on-demand-resources NO \
+      --output-partial-info-plist "$ICON_WORK/assetcatalog_info.plist" < /dev/null; then
+      if [[ -f "$ASSETS_CAR_PATH" ]]; then
+        HAS_ASSETS_CAR=1
+        echo "Compiled $ASSETS_CAR_PATH"
+        xcrun --sdk macosx assetutil --info "$ASSETS_CAR_PATH" | head -n 60 || true
+      fi
+    else
+      echo "warning: actool failed to compile $ICON_BUNDLE_DIR" >&2
+      if [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
+        echo "error: REQUIRE_LIQUID_GLASS_ICON=1 is set; aborting" >&2
+        exit 1
+      fi
+    fi
+  else
+    echo "warning: actool not found; skipping Assets.car compilation" >&2
+    if [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
+      echo "error: REQUIRE_LIQUID_GLASS_ICON=1 is set and actool is unavailable" >&2
+      exit 1
+    fi
+  fi
+elif [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
+  echo "error: $ICON_BUNDLE_DIR missing" >&2
+  exit 1
+fi
 
 export MACOSX_DEPLOYMENT_TARGET=13.0
 SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
@@ -82,8 +122,12 @@ build_arch() {
     chmod 0755 "$macos_dir/$out_name"
   done
 
-  cp "$ICNS_PATH" "$res_dir/MusicFox.icns"
-  chmod 0644 "$res_dir/MusicFox.icns"
+  cp "$ICNS_PATH" "$res_dir/AppIcon.icns"
+  chmod 0644 "$res_dir/AppIcon.icns"
+  if [[ "$HAS_ASSETS_CAR" -eq 1 ]]; then
+    cp "$ASSETS_CAR_PATH" "$res_dir/Assets.car"
+    chmod 0644 "$res_dir/Assets.car"
+  fi
 
   cat >"$app_dir/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -97,7 +141,9 @@ build_arch() {
 	<key>CFBundleExecutable</key>
 	<string>MusicFox</string>
 	<key>CFBundleIconFile</key>
-	<string>MusicFox.icns</string>
+	<string>AppIcon.icns</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.scluzlep.musicfox</string>
 	<key>CFBundleInfoDictionaryVersion</key>

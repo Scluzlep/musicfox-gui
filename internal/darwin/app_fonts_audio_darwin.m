@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "darwin_bridge.h"
+#include "_cgo_export.h"
 
 static void mf_on_main_sync(dispatch_block_t block) {
     if ([NSThread isMainThread]) {
@@ -441,6 +442,7 @@ int mf_system_accent_rgb(uint8_t *r, uint8_t *g, uint8_t *b) {
     }
 }
 
+// NOTE: Must only be invoked from a non-event-loop goroutine (never inside Gio's event handler loop).
 int mf_browse_folder(const char *title, const char *initial_dir, char *out_path, int out_cap) {
     NSString *nsTitle = (title && title[0]) ? [NSString stringWithUTF8String:title] : @"选择文件夹";
     NSString *nsInit = (initial_dir && initial_dir[0]) ? [NSString stringWithUTF8String:initial_dir] : nil;
@@ -476,73 +478,137 @@ static CGFloat mf_primary_screen_height(void) {
     return 900.0;
 }
 
-void mf_view_query_frame(uintptr_t view_ptr, int *x, int *y, int *w, int *h,
-                         int *zoomed, int *mini, int *fullscreen, int *ok) {
-    if (ok) *ok = 0;
-    if (view_ptr == 0) return;
-    mf_on_main_sync(^{
-        @autoreleasepool {
-            NSView *view = (__bridge NSView *)(void *)view_ptr;
-            NSWindow *win = view.window;
-            if (!win) return;
-            NSRect f = win.frame;
-            CGFloat primH = mf_primary_screen_height();
-            int topY = (int)llround(primH - (f.origin.y + f.size.height));
-            if (x) *x = (int)llround(f.origin.x);
-            if (y) *y = topY;
-            if (w) *w = (int)llround(f.size.width);
-            if (h) *h = (int)llround(f.size.height);
-            if (zoomed) *zoomed = win.isZoomed ? 1 : 0;
-            if (mini) *mini = win.isMiniaturized ? 1 : 0;
-            if (fullscreen) *fullscreen = ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) ? 1 : 0;
-            if (ok) *ok = 1;
-        }
-    });
+static void mf_emit_window_frame(NSWindow *win) {
+    if (!win) return;
+    NSRect f = win.frame;
+    CGFloat primH = mf_primary_screen_height();
+    int topY = (int)llround(primH - (f.origin.y + f.size.height));
+    int zoomed = win.isZoomed ? 1 : 0;
+    int mini = win.isMiniaturized ? 1 : 0;
+    int fullscreen = ((win.styleMask & NSWindowStyleMaskFullScreen) != 0) ? 1 : 0;
+    goDarwinOnWindowFrameChanged(
+        (int)llround(f.origin.x),
+        topY,
+        (int)llround(f.size.width),
+        (int)llround(f.size.height),
+        zoomed,
+        mini,
+        fullscreen
+    );
 }
 
-void mf_view_set_frame_origin(uintptr_t view_ptr, int x, int y, int w, int h) {
-    if (view_ptr == 0) return;
-    mf_on_main_sync(^{
-        @autoreleasepool {
-            NSView *view = (__bridge NSView *)(void *)view_ptr;
-            NSWindow *win = view.window;
-            if (!win) return;
-            CGFloat primH = mf_primary_screen_height();
-            CGFloat fw = w > 0 ? (CGFloat)w : win.frame.size.width;
-            CGFloat fh = h > 0 ? (CGFloat)h : win.frame.size.height;
-            CGFloat cocoaY = primH - (CGFloat)y - fh;
-            NSRect desired = NSMakeRect((CGFloat)x, cocoaY, fw, fh);
+@interface MFWindowObserver : NSObject
+@property (nonatomic, weak) NSWindow *window;
+@property (nonatomic, strong) NSArray<id> *tokens;
+- (instancetype)initWithWindow:(NSWindow *)win;
+- (void)detach;
+@end
 
-            // Clamp onto an active screen if disconnected monitor left coordinates offscreen
-            BOOL onScreen = NO;
-            for (NSScreen *s in [NSScreen screens]) {
-                if (NSIntersectsRect(NSInsetRect(desired, 40, 40), s.visibleFrame)) {
-                    onScreen = YES;
-                    break;
-                }
+@implementation MFWindowObserver
+- (instancetype)initWithWindow:(NSWindow *)win {
+    self = [super init];
+    if (self && win) {
+        _window = win;
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        __weak MFWindowObserver *weakSelf = self;
+        void (^onChange)(NSNotification *) = ^(NSNotification *note) {
+            (void)note;
+            MFWindowObserver *strongSelf = weakSelf;
+            if (strongSelf && strongSelf.window) {
+                mf_emit_window_frame(strongSelf.window);
             }
-            if (!onScreen) {
-                NSScreen *mainScr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
-                if (mainScr) {
-                    NSRect vis = mainScr.visibleFrame;
-                    desired.origin.x = vis.origin.x + (vis.size.width - desired.size.width) * 0.5;
-                    desired.origin.y = vis.origin.y + (vis.size.height - desired.size.height) * 0.5;
-                }
-            }
-            [win setFrame:desired display:YES];
+        };
+        NSArray<NSNotificationName> *names = @[
+            NSWindowDidMoveNotification,
+            NSWindowDidResizeNotification,
+            NSWindowDidMiniaturizeNotification,
+            NSWindowDidDeminiaturizeNotification,
+            NSWindowDidEnterFullScreenNotification,
+            NSWindowDidExitFullScreenNotification,
+        ];
+        NSMutableArray<id> *toks = [NSMutableArray arrayWithCapacity:names.count + 1];
+        for (NSNotificationName name in names) {
+            id tok = [nc addObserverForName:name object:win queue:[NSOperationQueue mainQueue] usingBlock:onChange];
+            if (tok) [toks addObject:tok];
         }
-    });
+        id closeTok = [nc addObserverForName:NSWindowWillCloseNotification object:win queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            (void)note;
+            MFWindowObserver *strongSelf = weakSelf;
+            if (strongSelf && strongSelf.window) {
+                mf_emit_window_frame(strongSelf.window);
+                [strongSelf detach];
+            }
+        }];
+        if (closeTok) [toks addObject:closeTok];
+        _tokens = toks;
+    }
+    return self;
 }
 
-void mf_view_configure_window(uintptr_t view_ptr) {
+- (void)detach {
+    if (_tokens.count > 0) {
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        for (id tok in _tokens) {
+            [nc removeObserver:tok];
+        }
+        _tokens = nil;
+    }
+    _window = nil;
+}
+
+- (void)dealloc {
+    [self detach];
+}
+@end
+
+static MFWindowObserver *gWindowObserver = nil;
+
+void mf_view_attach_window(uintptr_t view_ptr, int apply_pos, int x, int y, int w, int h) {
     if (view_ptr == 0) return;
-    mf_on_main_sync(^{
+    // Retain synchronously before dispatching asynchronously so NSView stays alive
+    // until the main-queue block runs (AppKitViewEvent guarantees validity during handler).
+    CFTypeRef retained = CFRetain((CFTypeRef)(void *)view_ptr);
+    dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            NSView *view = (__bridge NSView *)(void *)view_ptr;
+            NSView *view = (__bridge_transfer NSView *)retained;
             NSWindow *win = view.window;
             if (!win) return;
+
             win.movableByWindowBackground = NO;
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+
+            if (apply_pos != 0) {
+                CGFloat primH = mf_primary_screen_height();
+                CGFloat fw = w > 0 ? (CGFloat)w : win.frame.size.width;
+                CGFloat fh = h > 0 ? (CGFloat)h : win.frame.size.height;
+                CGFloat cocoaY = primH - (CGFloat)y - fh;
+                NSRect desired = NSMakeRect((CGFloat)x, cocoaY, fw, fh);
+
+                // Clamp onto an active screen if disconnected monitor left coordinates offscreen
+                BOOL onScreen = NO;
+                for (NSScreen *s in [NSScreen screens]) {
+                    if (NSIntersectsRect(NSInsetRect(desired, 40, 40), s.visibleFrame)) {
+                        onScreen = YES;
+                        break;
+                    }
+                }
+                if (!onScreen) {
+                    NSScreen *mainScr = [NSScreen mainScreen] ?: [[NSScreen screens] firstObject];
+                    if (mainScr) {
+                        NSRect vis = mainScr.visibleFrame;
+                        desired.origin.x = vis.origin.x + (vis.size.width - desired.size.width) * 0.5;
+                        desired.origin.y = vis.origin.y + (vis.size.height - desired.size.height) * 0.5;
+                    }
+                }
+                [win setFrame:desired display:YES];
+            }
+
+            if (gWindowObserver) {
+                [gWindowObserver detach];
+                gWindowObserver = nil;
+            }
+            gWindowObserver = [[MFWindowObserver alloc] initWithWindow:win];
+
             // Ensure musicfox-ui activates properly when launched from MusicFox.app / musicfox-core
             [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 #pragma clang diagnostic push
@@ -550,6 +616,33 @@ void mf_view_configure_window(uintptr_t view_ptr) {
             [NSApp activateIgnoringOtherApps:YES];
 #pragma clang diagnostic pop
             [win makeKeyAndOrderFront:nil];
+
+            mf_emit_window_frame(win);
+        }
+    });
+}
+
+void mf_view_detach_window(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            if (gWindowObserver) {
+                [gWindowObserver detach];
+                gWindowObserver = nil;
+            }
+        }
+    });
+}
+
+void mf_view_refresh_frame_async(uintptr_t view_ptr) {
+    if (view_ptr == 0) return;
+    CFTypeRef retained = CFRetain((CFTypeRef)(void *)view_ptr);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSView *view = (__bridge_transfer NSView *)retained;
+            NSWindow *win = view.window;
+            if (win) {
+                mf_emit_window_frame(win);
+            }
         }
     });
 }

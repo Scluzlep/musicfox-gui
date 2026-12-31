@@ -17,6 +17,9 @@ var MusicFoxICO []byte
 //go:embed musicfox.png
 var MusicFoxPNG []byte
 
+//go:embed musicfox_menubar.png
+var MusicFoxMenuBarPNG []byte
+
 // ExtractPNG256 extracts the embedded 256x256 PNG payload from assets/musicfox.ico.
 func ExtractPNG256() ([]byte, error) {
 	if len(MusicFoxICO) < 6 {
@@ -63,6 +66,18 @@ func DecodeIconRGBA(size int) (*image.RGBA, error) {
 			return nil, err
 		}
 	}
+	return decodeAndScaleRGBA(raw, size)
+}
+
+// DecodeMenuBarIconRGBA decodes the embedded monochrome transparent macOS menu bar template icon.
+func DecodeMenuBarIconRGBA(size int) (*image.RGBA, error) {
+	if len(MusicFoxMenuBarPNG) == 0 {
+		return nil, errors.New("musicfox_menubar.png is empty")
+	}
+	return decodeAndScaleRGBA(MusicFoxMenuBarPNG, size)
+}
+
+func decodeAndScaleRGBA(raw []byte, size int) (*image.RGBA, error) {
 	img, err := png.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err

@@ -63,28 +63,28 @@ func BrowseFolder(title, initialDir string) (string, bool) {
 	return "", false
 }
 
-// QueryViewFrame returns top-left screen coordinates and state for a Gio NSView pointer.
-func QueryViewFrame(viewPtr uintptr) (x, y, w, h int, zoomed, mini, fullscreen, ok bool) {
-	if viewPtr == 0 {
-		return 0, 0, 0, 0, false, false, false, false
-	}
-	var cx, cy, cw, ch, cz, cm, cf, cok C.int
-	C.mf_view_query_frame(C.uintptr_t(viewPtr), &cx, &cy, &cw, &ch, &cz, &cm, &cf, &cok)
-	return int(cx), int(cy), int(cw), int(ch), cz != 0, cm != 0, cf != 0, cok != 0
-}
-
-// SetViewFrameOrigin moves and sizes the NSWindow hosting viewPtr using top-left coordinates.
-func SetViewFrameOrigin(viewPtr uintptr, x, y, w, h int) {
+// AttachViewWindow asynchronously configures the NSWindow hosting viewPtr, optionally applies
+// saved top-left coordinates, attaches frame notifications, and raises the window on the main queue.
+func AttachViewWindow(viewPtr uintptr, applyPos bool, x, y, w, h int) {
 	if viewPtr == 0 {
 		return
 	}
-	C.mf_view_set_frame_origin(C.uintptr_t(viewPtr), C.int(x), C.int(y), C.int(w), C.int(h))
+	ap := C.int(0)
+	if applyPos {
+		ap = 1
+	}
+	C.mf_view_attach_window(C.uintptr_t(viewPtr), ap, C.int(x), C.int(y), C.int(w), C.int(h))
 }
 
-// ConfigureViewWindow applies MusicFox frameless window settings to the Gio NSWindow.
-func ConfigureViewWindow(viewPtr uintptr) {
+// DetachViewWindow asynchronously unregisters window frame notifications.
+func DetachViewWindow() {
+	C.mf_view_detach_window()
+}
+
+// RefreshViewFrameAsync asynchronously requests an updated window frame callback from the main queue.
+func RefreshViewFrameAsync(viewPtr uintptr) {
 	if viewPtr == 0 {
 		return
 	}
-	C.mf_view_configure_window(C.uintptr_t(viewPtr))
+	C.mf_view_refresh_frame_async(C.uintptr_t(viewPtr))
 }

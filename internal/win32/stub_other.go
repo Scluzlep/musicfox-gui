@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/Scluzlep/musicfox-gui/internal/config"
@@ -115,6 +116,7 @@ func (m *Manager) Close() {}
 
 func StartDetached(exePath string, args ...string) (*os.Process, error) {
 	cmd := exec.Command(exePath, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

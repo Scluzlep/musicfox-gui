@@ -3,6 +3,7 @@
 package ui
 
 import (
+	"math"
 	"os"
 	"sync"
 	"time"
@@ -20,15 +21,60 @@ var (
 	darwinDarkAt   time.Time
 	darwinDarkLast bool
 
-	darwinPlaceMu      sync.Mutex
-	darwinViewPtr      uintptr
-	darwinPendingPos   config.UIWindowState
-	darwinAppliedPos   bool
-	darwinPlaceCached  struct {
-		x, y, w, h                   int
+	darwinFrameOnce   sync.Once
+	darwinPlaceMu     sync.Mutex
+	darwinViewPtr     uintptr
+	darwinPendingPos  config.UIWindowState
+	darwinAppliedPos  bool
+	darwinPlaceCached struct {
+		x, y, w, h                     int
 		maximized, minimized, full, ok bool
 	}
 )
+
+func ensureDarwinFrameCallback() {
+	darwinFrameOnce.Do(func() {
+		darwin.SetWindowFrameCallback(updateDarwinPlacementCache)
+	})
+}
+
+func updateDarwinPlacementCache(x, y, w, h int, zoomed, mini, full bool) {
+	darwinPlaceMu.Lock()
+	darwinPlaceCached.x = x
+	darwinPlaceCached.y = y
+	darwinPlaceCached.w = w
+	darwinPlaceCached.h = h
+	darwinPlaceCached.maximized = zoomed
+	darwinPlaceCached.minimized = mini
+	darwinPlaceCached.full = full
+	darwinPlaceCached.ok = true
+	darwinPlaceMu.Unlock()
+}
+
+func updateDarwinPlacementFromConfig(a *App, e app.ConfigEvent) {
+	if e.Config.Size.X <= 0 || e.Config.Size.Y <= 0 {
+		return
+	}
+	a.mu.Lock()
+	pxPerDp := a.lastPxPerDp
+	if pxPerDp <= 0 {
+		pxPerDp = 1
+	}
+	a.mu.Unlock()
+	wDp := int(math.Round(float64(e.Config.Size.X) / float64(pxPerDp)))
+	hDp := int(math.Round(float64(e.Config.Size.Y) / float64(pxPerDp)))
+
+	darwinPlaceMu.Lock()
+	darwinPlaceCached.maximized = e.Config.Mode == app.Maximized
+	darwinPlaceCached.minimized = e.Config.Mode == app.Minimized
+	darwinPlaceCached.full = e.Config.Mode == app.Fullscreen
+	if !darwinPlaceCached.ok || (!darwinPlaceCached.maximized && !darwinPlaceCached.minimized && !darwinPlaceCached.full) {
+		darwinPlaceCached.w = wDp
+		darwinPlaceCached.h = hDp
+		darwinPlaceCached.ok = true
+	}
+	darwinPlaceMu.Unlock()
+}
 
 func platformIsSystemDark() bool {
 	darwinDarkMu.Lock()
@@ -53,6 +99,7 @@ func platformSystemAccent() (uint8, uint8, uint8, bool) {
 }
 
 func platformInitWindowOptions(savedWin config.UIWindowState) (winOpts []app.Option, initState config.UIWindowState, initMode app.WindowMode, restoreW, restoreH unit.Dp, dpiScale float32) {
+	ensureDarwinFrameCallback()
 	dpiScale = 1.0
 	restoreW, restoreH = unit.Dp(1120), unit.Dp(740)
 	winOpts = []app.Option{
@@ -104,24 +151,8 @@ func platformMinSizeOptions() []app.Option {
 	return []app.Option{app.MinSize(unit.Dp(860), unit.Dp(580))}
 }
 
-func refreshDarwinPlacementLocked(viewPtr uintptr) {
-	if viewPtr == 0 {
-		return
-	}
-	x, y, w, h, zoomed, mini, full, ok := darwin.QueryViewFrame(viewPtr)
-	if ok {
-		darwinPlaceCached.x = x
-		darwinPlaceCached.y = y
-		darwinPlaceCached.w = w
-		darwinPlaceCached.h = h
-		darwinPlaceCached.maximized = zoomed
-		darwinPlaceCached.minimized = mini
-		darwinPlaceCached.full = full
-		darwinPlaceCached.ok = true
-	}
-}
-
 func platformHandleViewEvent(a *App, ev event.Event) bool {
+	ensureDarwinFrameCallback()
 	if e, ok := ev.(app.AppKitViewEvent); ok {
 		if e.Valid() && e.View != 0 {
 			darwinPlaceMu.Lock()
@@ -133,43 +164,39 @@ func platformHandleViewEvent(a *App, ev event.Event) bool {
 			}
 			darwinPlaceMu.Unlock()
 
-			darwin.ConfigureViewWindow(e.View)
-			if needApply && !pending.Maximized {
-				darwin.SetViewFrameOrigin(e.View, pending.X, pending.Y, pending.Width, pending.Height)
-			}
-
-			darwinPlaceMu.Lock()
-			refreshDarwinPlacementLocked(e.View)
-			darwinPlaceMu.Unlock()
+			// Must be 100% async: gio_createWindow triggers AppKitViewEvent synchronously
+			// on Thread 0 while blocking until the Go UI loop returns to consume the event.
+			darwin.AttachViewWindow(e.View, needApply && !pending.Maximized, pending.X, pending.Y, pending.Width, pending.Height)
 
 			a.mu.Lock()
 			a.hwnd = e.View
 			a.mu.Unlock()
 			a.syncWindowState(false)
+		} else {
+			darwinPlaceMu.Lock()
+			darwinViewPtr = 0
+			darwinPlaceMu.Unlock()
+			darwin.DetachViewWindow()
 		}
 		return true
 	}
-	if _, ok := ev.(app.ConfigEvent); ok {
+	if e, ok := ev.(app.ConfigEvent); ok {
+		updateDarwinPlacementFromConfig(a, e)
 		darwinPlaceMu.Lock()
 		vp := darwinViewPtr
-		if vp != 0 {
-			refreshDarwinPlacementLocked(vp)
-		}
 		darwinPlaceMu.Unlock()
+		if vp != 0 {
+			darwin.RefreshViewFrameAsync(vp)
+		}
 		return true
 	}
 	return false
 }
 
-func platformQueryPlacement(hwnd uintptr) (x, y, w, h int, maximized, minimized, fullscreen, ok bool) {
+// platformQueryPlacement reads only the cached frame updated by async NSWindow notifications
+// and ConfigEvent so callers never block on the Cocoa main thread.
+func platformQueryPlacement(_ uintptr) (x, y, w, h int, maximized, minimized, fullscreen, ok bool) {
 	darwinPlaceMu.Lock()
-	vp := darwinViewPtr
-	if vp == 0 {
-		vp = hwnd
-	}
-	if vp != 0 {
-		refreshDarwinPlacementLocked(vp)
-	}
 	c := darwinPlaceCached
 	darwinPlaceMu.Unlock()
 	if !c.ok {
@@ -185,8 +212,8 @@ func platformAllowForeground()                                 {}
 func platformStartGUIProcess(exe string) (*os.Process, error) {
 	return win32.StartGUIProcess(exe)
 }
-func platformOpenURL(u string) error         { return win32.OpenURL(u) }
-func platformOpenFolder(dir string) error    { return win32.OpenFolder(dir) }
+func platformOpenURL(u string) error      { return win32.OpenURL(u) }
+func platformOpenFolder(dir string) error { return win32.OpenFolder(dir) }
 func platformBrowseFolder(title, cur string) (string, bool) {
 	return darwin.BrowseFolder(title, cur)
 }

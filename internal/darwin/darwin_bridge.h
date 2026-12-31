@@ -92,10 +92,9 @@ void mf_hotkeys_destroy(void);
 int mf_is_dark_mode(void);
 int mf_system_accent_rgb(uint8_t *r, uint8_t *g, uint8_t *b);
 int mf_browse_folder(const char *title, const char *initial_dir, char *out_path, int out_cap);
-void mf_view_query_frame(uintptr_t view_ptr, int *x, int *y, int *w, int *h,
-                         int *zoomed, int *mini, int *fullscreen, int *ok);
-void mf_view_set_frame_origin(uintptr_t view_ptr, int x, int y, int w, int h);
-void mf_view_configure_window(uintptr_t view_ptr);
+void mf_view_attach_window(uintptr_t view_ptr, int apply_pos, int x, int y, int w, int h);
+void mf_view_detach_window(void);
+void mf_view_refresh_frame_async(uintptr_t view_ptr);
 
 #ifdef __cplusplus
 }

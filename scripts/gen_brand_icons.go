@@ -410,4 +410,61 @@ func main() {
 
 	_ = os.Remove(filepath.Join(resRoot, "drawable-xxhdpi", "ic_notification.png"))
 	fmt.Println("generated Android mipmaps and ic_stat_musicfox monochrome drawables")
+
+	// 4. macOS native monochrome template menu bar icon (64x64 transparent background)
+	writePNG(filepath.Join("assets", "musicfox_menubar.png"), renderIcon(64, shapeNoneTransparent, 1.24, offX*1.24, 0.015))
+	fmt.Println("generated assets/musicfox_menubar.png (64x64 template)")
+
+	// 5. macOS 26/27 Liquid Glass Icon Composer bundle (assets/macos/AppIcon.icon)
+	iconBundleDir := filepath.Join("assets", "macos", "AppIcon.icon")
+	writePNG(filepath.Join(iconBundleDir, "Assets", "MusicFoxForeground.png"), renderIcon(1024, shapeNoneTransparent, 0.92, offX*0.92, 0.015))
+	iconJSON := `{
+  "fill-specializations" : [
+    {
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.95686,0.29020,0.29020,1.00000",
+          "display-p3:0.80000,0.13333,0.13333,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance" : "dark",
+      "value" : {
+        "linear-gradient" : [
+          "display-p3:0.19608,0.06667,0.07843,1.00000",
+          "display-p3:0.09412,0.03922,0.04706,1.00000"
+        ]
+      }
+    }
+  ],
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "glass" : true,
+          "image-name" : "MusicFoxForeground.png",
+          "name" : "MusicFoxForeground"
+        }
+      ],
+      "shadow" : {
+        "kind" : "neutral",
+        "opacity" : 0.5
+      },
+      "specular" : true,
+      "translucency" : {
+        "enabled" : true,
+        "value" : 0.5
+      }
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : "shared"
+  }
+}
+`
+	if err := os.WriteFile(filepath.Join(iconBundleDir, "icon.json"), []byte(iconJSON), 0o644); err != nil {
+		panic(err)
+	}
+	fmt.Println("generated assets/macos/AppIcon.icon (1024x1024 foreground + icon.json)")
 }

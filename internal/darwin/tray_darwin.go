@@ -27,7 +27,10 @@ type TrayController struct {
 }
 
 func NewTray(cfg config.Config) *TrayController {
-	rgba, err := assets.DecodeIconRGBA(36)
+	rgba, err := assets.DecodeMenuBarIconRGBA(36)
+	if err != nil || rgba == nil || len(rgba.Pix) == 0 {
+		rgba, err = assets.DecodeIconRGBA(36)
+	}
 	if err == nil && rgba != nil && len(rgba.Pix) > 0 {
 		C.mf_tray_create((*C.uint8_t)(unsafe.Pointer(&rgba.Pix[0])), C.int(rgba.Bounds().Dx()), C.int(rgba.Bounds().Dy()))
 	} else {

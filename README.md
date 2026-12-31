@@ -1,6 +1,12 @@
-# MusicFox v3.1.0
+# MusicFox v3.1.1
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.1.1 核心亮点
+
+- **修复 macOS `musicfox-ui` 启动主线程死锁**：将 `AppKitViewEvent` / `ConfigEvent` 窗口配置、位置恢复与状态查询从 `dispatch_sync(dispatch_get_main_queue())` 全部改为异步 `dispatch_async` 与 `NSWindow` 通知驱动的内存缓存（消除 Gio `gio_createWindow` 与 Go UI 协程互等死锁），同时为 Unix/macOS `StartDetached` 增加 `Setsid: true` 进程组隔离。
+- **macOS 26/27 Liquid Glass 应用图标（浅色 / 深色 / 透明 / 色调）**：新增 `assets/macos/AppIcon.icon` 分层图标包并在 CI 使用 Xcode 26 `actool` 编译 `Contents/Resources/Assets.car`（保留 `AppIcon.icns` 兜底兼容 macOS 13–15）。
+- **macOS 原生顶部菜单栏模板图标**：新增透明底单色 `assets/musicfox_menubar.png` 并启用 `NSImage.template = YES`，自动适配深/浅色菜单栏。
 
 ## v3.1.0 核心亮点
 

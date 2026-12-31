@@ -82,4 +82,18 @@ func TestCoreTextFontsAndSystemQueries(t *testing.T) {
 
 	_ = IsDarkMode()
 	_, _, _, _ = SystemAccentColor()
+
+	var called bool
+	SetWindowFrameCallback(func(x, y, w, h int, zoomed, mini, fullscreen bool) {
+		called = x == 10 && y == 20 && w == 800 && h == 600 && zoomed && !mini && !fullscreen
+	})
+	t.Cleanup(func() { SetWindowFrameCallback(nil) })
+	goDarwinOnWindowFrameChanged(10, 20, 800, 600, 1, 0, 0)
+	if !called {
+		t.Fatal("SetWindowFrameCallback was not invoked with expected frame values")
+	}
+
+	// Zero-pointer and detach calls must be non-blocking and safe.
+	RefreshViewFrameAsync(0)
+	DetachViewWindow()
 }

@@ -10,9 +10,19 @@ import "C"
 import "sync"
 
 var (
-	bridgeMu sync.RWMutex
-	bridgeCB ActionCallbacks
+	bridgeMu      sync.RWMutex
+	bridgeCB      ActionCallbacks
+	windowFrameMu sync.RWMutex
+	windowFrameCB func(x, y, w, h int, zoomed, mini, fullscreen bool)
 )
+
+// SetWindowFrameCallback registers an in-memory cache updater for async NSWindow frame notifications.
+// The callback runs synchronously on the Cocoa main thread and must never block or call back into AppKit.
+func SetWindowFrameCallback(fn func(x, y, w, h int, zoomed, mini, fullscreen bool)) {
+	windowFrameMu.Lock()
+	windowFrameCB = fn
+	windowFrameMu.Unlock()
+}
 
 func setBridgeCallbacks(cb ActionCallbacks) {
 	bridgeMu.Lock()
@@ -175,5 +185,15 @@ func goDarwinOnOverlayPositionSaved(x C.int, y C.int, width C.int, fontSize C.fl
 	cb := getBridgeCallbacks()
 	if cb.OnPositionSaved != nil {
 		go cb.OnPositionSaved(int(x), int(y), int(width), float32(fontSize))
+	}
+}
+
+//export goDarwinOnWindowFrameChanged
+func goDarwinOnWindowFrameChanged(x, y, w, h, zoomed, mini, fullscreen C.int) {
+	windowFrameMu.RLock()
+	fn := windowFrameCB
+	windowFrameMu.RUnlock()
+	if fn != nil {
+		fn(int(x), int(y), int(w), int(h), zoomed != 0, mini != 0, fullscreen != 0)
 	}
 }

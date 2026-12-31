@@ -59,3 +59,37 @@ func TestExtractAndDecodeIcon(t *testing.T) {
 		t.Fatalf("brand icon pixel check failed: hasRedBg=%v hasWhiteMark=%v", hasRedBg, hasWhiteMark)
 	}
 }
+
+func TestDecodeMenuBarTemplateIcon(t *testing.T) {
+	cfg, err := png.DecodeConfig(bytes.NewReader(MusicFoxMenuBarPNG))
+	if err != nil || cfg.Width != 64 || cfg.Height != 64 {
+		t.Fatalf("MusicFoxMenuBarPNG dims = %dx%d err=%v, want 64x64", cfg.Width, cfg.Height, err)
+	}
+	rgba, err := DecodeMenuBarIconRGBA(36)
+	if err != nil {
+		t.Fatalf("DecodeMenuBarIconRGBA(36) failed: %v", err)
+	}
+	if rgba.Bounds().Dx() != 36 || rgba.Bounds().Dy() != 36 {
+		t.Fatalf("decoded bounds = %v, want 36x36", rgba.Bounds())
+	}
+	for _, pt := range [][2]int{{0, 0}, {35, 0}, {0, 35}, {35, 35}} {
+		if a := rgba.RGBAAt(pt[0], pt[1]).A; a != 0 {
+			t.Fatalf("corner (%d,%d) alpha = %d, want 0 (transparent background)", pt[0], pt[1], a)
+		}
+	}
+	hasOpaqueGlyph := false
+	for y := 6; y < 30; y++ {
+		for x := 6; x < 30; x++ {
+			if rgba.RGBAAt(x, y).A > 200 {
+				hasOpaqueGlyph = true
+				break
+			}
+		}
+		if hasOpaqueGlyph {
+			break
+		}
+	}
+	if !hasOpaqueGlyph {
+		t.Fatal("expected non-zero opaque glyph pixels in center of menu bar template icon")
+	}
+}

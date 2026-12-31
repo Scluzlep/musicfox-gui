@@ -64,7 +64,7 @@ static NSImage *mf_image_from_rgba(const uint8_t *rgba, int w, int h, CGFloat pt
     memcpy(dst, rgba, (size_t)(w * h * 4));
     NSImage *img = [[NSImage alloc] initWithSize:NSMakeSize(ptSize, ptSize)];
     [img addRepresentation:rep];
-    [img setTemplate:NO];
+    [img setTemplate:YES];
     return img;
 }
 
