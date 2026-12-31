@@ -86,6 +86,10 @@ func (i *Instance) InvokeAction(action string) {
 		if cb.OnToggleEnabled != nil {
 			cb.OnToggleEnabled()
 		}
+	case "toggle_menu_bar_lyric":
+		if cb.OnToggleMenuBar != nil {
+			cb.OnToggleMenuBar()
+		}
 	case "toggle_lyric_lock":
 		if cb.OnToggleLock != nil {
 			cb.OnToggleLock()
@@ -819,7 +823,7 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 	hasSubs := s.hasSubscribers()
 	if !hasSubs {
 		s.mu.RLock()
-		needOverlay := s.cfg.Lyric.Enabled || s.miniMode
+		needOverlay := s.cfg.Lyric.Enabled || s.cfg.Lyric.MenuBarEnabled || s.miniMode
 		s.mu.RUnlock()
 		if !needOverlay {
 			if tick%25 == 0 {
@@ -843,7 +847,7 @@ func (s *coreService) tickPlaying(tick, lastLine int) int {
 
 	posMs, durMs, playing := s.effectivePositionMs()
 	s.mu.RLock()
-	needOverlay := s.cfg.Lyric.Enabled || s.miniMode
+	needOverlay := s.cfg.Lyric.Enabled || s.cfg.Lyric.MenuBarEnabled || s.miniMode
 	ov, activeLine, hasYRC := s.computeOverlayStateLocked(posMs, playing)
 	s.mu.RUnlock()
 
@@ -1050,6 +1054,7 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		ActiveLine:          activeLine,
 		WordProgress:        sweep,
 		LyricEnabled:        s.cfg.Lyric.Enabled,
+		MenuBarLyricEnabled: s.cfg.Lyric.MenuBarEnabled,
 		LyricLocked:         s.cfg.Lyric.Locked,
 		LyricWidth:          s.cfg.Lyric.Width,
 		LyricFontSize:       s.cfg.Lyric.FontSize,
@@ -1507,6 +1512,16 @@ func (s *coreService) toggleLyricEnabled() {
 	s.broadcastSnapshot()
 }
 
+func (s *coreService) toggleLyricMenuBar() {
+	s.mu.Lock()
+	s.cfg.Lyric.MenuBarEnabled = !s.cfg.Lyric.MenuBarEnabled
+	cfg := s.cfg
+	s.mu.Unlock()
+	_ = config.SaveConfig(cfg)
+	s.applyConfigToDriver(cfg)
+	s.broadcastSnapshot()
+}
+
 func (s *coreService) toggleLyricLock() {
 	s.mu.Lock()
 	s.cfg.Lyric.Locked = !s.cfg.Lyric.Locked
@@ -1576,6 +1591,7 @@ func (s *coreService) actionCallbacks() ActionCallbacks {
 		OnPrev:            func() { s.stepTrack(-1) },
 		OnLike:            func() { _ = s.toggleLikeCurrent() },
 		OnToggleEnabled:   s.toggleLyricEnabled,
+		OnToggleMenuBar:   s.toggleLyricMenuBar,
 		OnToggleLock:      s.toggleLyricLock,
 		OnToggleDouble:    s.toggleDoubleLine,
 		OnToggleTriple:    s.toggleTripleClick,

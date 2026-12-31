@@ -7,6 +7,10 @@ import (
 	"syscall"
 )
 
+func findFFmpegPath() (string, error) {
+	return exec.LookPath("ffmpeg")
+}
+
 func configureFFmpegCmd(cmd *exec.Cmd) {
 	if cmd == nil {
 		return

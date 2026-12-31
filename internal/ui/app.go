@@ -547,6 +547,7 @@ type App struct {
 	btnHotkeyElevate    widget.Clickable
 	qualityClicks       []widget.Clickable
 	btnSetEnabled   widget.Clickable
+	btnSetMenuBar   widget.Clickable
 	btnSetLock      widget.Clickable
 	btnSetDouble    widget.Clickable
 	btnSetTriple    widget.Clickable
@@ -975,6 +976,7 @@ func Run(client *protocol.Client) {
 				Volume:              cfg.Volume,
 				PlayMode:            cfg.PlayMode,
 				LyricEnabled:        cfg.Lyric.Enabled,
+				MenuBarLyricEnabled: cfg.Lyric.MenuBarEnabled,
 				LyricLocked:         cfg.Lyric.Locked,
 				LyricWidth:          cfg.Lyric.Width,
 				LyricFontSize:       cfg.Lyric.FontSize,
@@ -2568,6 +2570,7 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		a.LyricsVer != b.LyricsVer ||
 		len(a.Lyrics) != len(b.Lyrics) ||
 		a.LyricEnabled != b.LyricEnabled ||
+		a.MenuBarLyricEnabled != b.MenuBarLyricEnabled ||
 		a.LyricLocked != b.LyricLocked ||
 		a.LyricWidth != b.LyricWidth ||
 		math.Abs(float64(a.LyricFontSize-b.LyricFontSize)) > 0.1 ||

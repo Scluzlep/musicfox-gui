@@ -173,6 +173,9 @@ func OpenURL(rawURL string) error {
 	if runtime.GOOS == "linux" {
 		return exec.Command("xdg-open", rawURL).Start()
 	}
+	if runtime.GOOS == "darwin" {
+		return exec.Command("open", rawURL).Start()
+	}
 	return nil
 }
 
@@ -185,6 +188,9 @@ func OpenFolder(dir string) error {
 	}
 	if runtime.GOOS == "linux" {
 		return exec.Command("xdg-open", dir).Start()
+	}
+	if runtime.GOOS == "darwin" {
+		return exec.Command("open", dir).Start()
 	}
 	return nil
 }

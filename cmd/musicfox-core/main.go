@@ -7,5 +7,5 @@ import (
 )
 
 func main() {
-	os.Exit(coresvc.RunCLI(os.Args[1:]))
+	os.Exit(coresvc.RunCoreMain(os.Args[1:]))
 }

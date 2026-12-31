@@ -195,6 +195,7 @@ type PlayerSnapshot struct {
 	ActiveLine          int                  `json:"active_line"`
 	WordProgress        float64              `json:"word_progress"`
 	LyricEnabled        bool                 `json:"lyric_enabled"`
+	MenuBarLyricEnabled bool                 `json:"menu_bar_lyric_enabled,omitempty"`
 	LyricLocked         bool                 `json:"lyric_locked"`
 	LyricWidth          int                  `json:"lyric_width"`
 	LyricFontSize       float32              `json:"lyric_font_size"`

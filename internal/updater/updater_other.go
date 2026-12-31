@@ -37,7 +37,34 @@ func readSystemProxyURL() string {
 }
 
 func selectReleaseAsset(assets []githubAsset, _ bool) githubAsset {
-	return selectPlatformReleaseAsset(assets, runtime.GOOS, runtime.GOARCH, getAndroidABIs(), isSystemLinuxInstall())
+	preferAlt := isSystemLinuxInstall()
+	if runtime.GOOS == "darwin" {
+		// Inside a writable .app bundle prefer .tar.gz for in-place replacement; otherwise prefer .dmg.
+		_, writable := resolveDarwinAppBundle()
+		preferAlt = !writable
+	}
+	return selectPlatformReleaseAsset(assets, runtime.GOOS, runtime.GOARCH, getAndroidABIs(), preferAlt)
+}
+
+func resolveDarwinAppBundle() (appPath string, writable bool) {
+	if runtime.GOOS != "darwin" {
+		return "", false
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", false
+	}
+	if real, err := filepath.EvalSymlinks(exe); err == nil && real != "" {
+		exe = real
+	}
+	// Expected path: .../MusicFox.app/Contents/MacOS/musicfox-ui (or musicfox-core)
+	macOSDir := filepath.Dir(exe)
+	contentsDir := filepath.Dir(macOSDir)
+	appDir := filepath.Dir(contentsDir)
+	if filepath.Base(macOSDir) == "MacOS" && filepath.Base(contentsDir) == "Contents" && strings.HasSuffix(strings.ToLower(appDir), ".app") {
+		return appDir, isWritableDir(filepath.Dir(appDir))
+	}
+	return "", false
 }
 
 func getAndroidABIs() []string {
@@ -92,6 +119,24 @@ func selectPlatformReleaseAsset(assets []githubAsset, goos, goarch string, abis 
 		return githubAsset{}
 	}
 
+	if goos == "darwin" {
+		archTag := goarch
+		dmgSuffix := "darwin-" + archTag + ".dmg"
+		tarSuffix := "darwin-" + archTag + ".tar.gz"
+		order := []string{tarSuffix, dmgSuffix}
+		if preferDeb {
+			order = []string{dmgSuffix, tarSuffix}
+		}
+		for _, suf := range order {
+			for _, a := range assets {
+				if strings.HasSuffix(strings.ToLower(a.Name), suf) {
+					return a
+				}
+			}
+		}
+		return githubAsset{}
+	}
+
 	archTag := goarch
 	debSuffix := "linux-" + archTag + ".deb"
 	tarSuffix := "linux-" + archTag + ".tar.gz"
@@ -131,6 +176,12 @@ func ApplyUpdate(assetPath string, _ bool, exeDir string, beforeExit func()) err
 	}
 
 	lower := strings.ToLower(absAsset)
+	if runtime.GOOS == "darwin" && strings.HasSuffix(lower, ".dmg") {
+		if err := win32.OpenURL(absAsset); err != nil {
+			return win32.OpenFolder(filepath.Dir(absAsset))
+		}
+		return nil
+	}
 	if strings.HasSuffix(lower, ".deb") {
 		if err := win32.OpenURL(absAsset); err != nil {
 			return win32.OpenFolder(filepath.Dir(absAsset))
@@ -139,6 +190,23 @@ func ApplyUpdate(assetPath string, _ bool, exeDir string, beforeExit func()) err
 	}
 
 	if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".tgz") {
+		if runtime.GOOS == "darwin" {
+			appPath, writable := resolveDarwinAppBundle()
+			if appPath == "" || !writable {
+				return win32.OpenFolder(filepath.Dir(absAsset))
+			}
+			stagedDir := filepath.Join(resolveUpdateDir(), "staged-darwin")
+			if err := extractTarGzSafe(absAsset, stagedDir); err != nil {
+				return err
+			}
+			if err := launchDarwinAppReplacement(stagedDir, appPath); err != nil {
+				return err
+			}
+			if beforeExit != nil {
+				beforeExit()
+			}
+			os.Exit(0)
+		}
 		if strings.TrimSpace(exeDir) == "" {
 			if exe, err := os.Executable(); err == nil {
 				exeDir = filepath.Dir(exe)
@@ -279,6 +347,42 @@ exec "$2/musicfox" >/dev/null 2>&1 &`
 	cmd := exec.Command("/bin/sh", "-c", script, "sh", srcDir, exeDir, stagedDir)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch updater helper: %w", err)
+	}
+	if cmd.Process != nil {
+		_ = cmd.Process.Release()
+	}
+	return nil
+}
+
+func launchDarwinAppReplacement(stagedDir, appPath string) error {
+	srcApp := filepath.Join(stagedDir, "MusicFox.app")
+	if info, err := os.Stat(srcApp); err != nil || !info.IsDir() {
+		return fmt.Errorf("staged MusicFox.app not found in %s", stagedDir)
+	}
+	script := `set -e
+SRC="$1"
+DST="$2"
+STAGE="$3"
+BAK="${DST}.bak"
+sleep 1
+rm -rf "$BAK"
+if [ -e "$DST" ]; then
+  mv "$DST" "$BAK"
+fi
+if mv "$SRC" "$DST"; then
+  rm -rf "$BAK" "$STAGE"
+  xattr -r -d com.apple.quarantine "$DST" >/dev/null 2>&1 || true
+  open -n "$DST" >/dev/null 2>&1 &
+else
+  if [ -e "$BAK" ]; then
+    mv "$BAK" "$DST"
+  fi
+  rm -rf "$STAGE"
+  exit 1
+fi`
+	cmd := exec.Command("/bin/sh", "-c", script, "sh", srcApp, appPath, stagedDir)
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("launch darwin updater helper: %w", err)
 	}
 	if cmd.Process != nil {
 		_ = cmd.Process.Release()

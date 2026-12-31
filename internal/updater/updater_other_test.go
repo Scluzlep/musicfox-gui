@@ -17,9 +17,30 @@ func TestSelectPlatformReleaseAsset(t *testing.T) {
 		{Name: "MusicFox-v3.0.0-linux-amd64.tar.gz"},
 		{Name: "MusicFox-v3.0.0-linux-amd64.deb"},
 		{Name: "MusicFox-v3.0.0-linux-arm64.deb"},
+		{Name: "MusicFox-v3.1.0-darwin-arm64.dmg"},
+		{Name: "MusicFox-v3.1.0-darwin-arm64.tar.gz"},
+		{Name: "MusicFox-v3.1.0-darwin-amd64.dmg"},
+		{Name: "MusicFox-v3.1.0-darwin-amd64.tar.gz"},
 		{Name: "MusicFox-v3.0.0-android-arm64-v8a.apk"},
 		{Name: "MusicFox-v3.0.0-android-armeabi-v7a.apk"},
 		{Name: "MusicFox-v3.0.0-android-universal.apk"},
+	}
+
+	gotDarwinArmTar := selectPlatformReleaseAsset(assets, "darwin", "arm64", nil, false)
+	if gotDarwinArmTar.Name != "MusicFox-v3.1.0-darwin-arm64.tar.gz" {
+		t.Fatalf("darwin arm64 tar = %q", gotDarwinArmTar.Name)
+	}
+	gotDarwinArmDmg := selectPlatformReleaseAsset(assets, "darwin", "arm64", nil, true)
+	if gotDarwinArmDmg.Name != "MusicFox-v3.1.0-darwin-arm64.dmg" {
+		t.Fatalf("darwin arm64 dmg = %q", gotDarwinArmDmg.Name)
+	}
+	gotDarwinAmdDmg := selectPlatformReleaseAsset(assets, "darwin", "amd64", nil, true)
+	if gotDarwinAmdDmg.Name != "MusicFox-v3.1.0-darwin-amd64.dmg" {
+		t.Fatalf("darwin amd64 dmg = %q", gotDarwinAmdDmg.Name)
+	}
+	gotDarwinAmdTar := selectPlatformReleaseAsset(assets, "darwin", "amd64", nil, false)
+	if gotDarwinAmdTar.Name != "MusicFox-v3.1.0-darwin-amd64.tar.gz" {
+		t.Fatalf("darwin amd64 tar = %q", gotDarwinAmdTar.Name)
 	}
 
 	gotLinuxTar := selectPlatformReleaseAsset(assets, "linux", "amd64", nil, false)

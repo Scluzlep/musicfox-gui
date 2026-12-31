@@ -50,6 +50,7 @@ type ActionCallbacks struct {
 	OnPrev            func()
 	OnLike            func()
 	OnToggleEnabled   func()
+	OnToggleMenuBar   func()
 	OnToggleLock      func()
 	OnToggleDouble    func()
 	OnToggleTriple    func()

@@ -747,6 +747,18 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		} else {
 			s.toggleLyricEnabled()
 		}
+	case "lyric_menu_bar":
+		if req.Enabled != nil {
+			s.mu.Lock()
+			s.cfg.Lyric.MenuBarEnabled = *req.Enabled
+			cfg := s.cfg
+			s.mu.Unlock()
+			_ = config.SaveConfig(cfg)
+			s.applyConfigToDriver(cfg)
+			s.broadcastSnapshot()
+		} else {
+			s.toggleLyricMenuBar()
+		}
 	case "lyric_lock":
 		if req.Locked != nil {
 			s.mu.Lock()

@@ -64,7 +64,7 @@ func decodeFFmpegFallback(formatKind string, data []byte, closeFn func() error) 
 	if len(data) == 0 {
 		return nil, beep.Format{}, errors.New("empty audio payload")
 	}
-	ffmpegPath, err := exec.LookPath("ffmpeg")
+	ffmpegPath, err := findFFmpegPath()
 	if err != nil {
 		return nil, beep.Format{}, fmt.Errorf("ffmpeg unavailable: %w", err)
 	}

@@ -6093,6 +6093,16 @@ var (
 		{"Noto Sans", "Noto Sans SC"},
 		{"DejaVu", "DejaVu Sans"},
 	}
+	lyricQuickFontsDarwin = [5]struct {
+		label  string
+		family string
+	}{
+		{"苹方", "PingFang SC"},
+		{"冬青黑体", "Hiragino Sans GB"},
+		{"华文黑体", "STHeiti"},
+		{"宋体", "Songti SC"},
+		{"SF Pro", "SF Pro"},
+	}
 	lyricColorTargetLabels = [4]string{"已唱", "文字", "副行", "描边"}
 	lyricColorSwatches     = [10]struct {
 		hex   string
@@ -6123,15 +6133,23 @@ func (a *App) layoutDesktopLyricSettingsCard(gtx layout.Context, v frameView) la
 	}
 	curFamily := strings.TrimSpace(snap.LyricFontFamily)
 	if curFamily == "" {
-		if runtime.GOOS == "windows" {
+		switch runtime.GOOS {
+		case "windows":
 			curFamily = "Microsoft YaHei UI"
-		} else {
+		case "darwin":
+			curFamily = "PingFang SC"
+		default:
 			curFamily = "Noto Sans CJK SC"
 		}
 	}
 	quickFonts := lyricQuickFonts
 	if runtime.GOOS == "linux" {
 		quickFonts = lyricQuickFontsLinux
+	} else if runtime.GOOS == "darwin" {
+		quickFonts = lyricQuickFontsDarwin
+		if strings.EqualFold(curFamily, "Microsoft YaHei UI") {
+			curFamily = "PingFang SC"
+		}
 	}
 	curWeight := config.NormalizeFontWeight(snap.LyricFontWeight)
 	if snap.LyricFontWeight <= 0 {
@@ -6170,14 +6188,25 @@ func (a *App) layoutDesktopLyricSettingsCard(gtx layout.Context, v frameView) la
 
 	return a.settingsCard(gtx, v.pal, "桌面歌词", func(gtx layout.Context) layout.Dimensions {
 		needPerm := runtime.GOOS == "android" && !platformHasOverlayPermission()
+		isDarwin := runtime.GOOS == "darwin"
 		nTopBtns := 5
-		if needPerm {
+		if needPerm || isDarwin {
 			nTopBtns = 6
 		}
 		rows := []layout.FlexChild{
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), nTopBtns, func(gtx layout.Context, i int) layout.Dimensions {
-					switch i {
+					if isDarwin && i == 1 {
+						return a.segOptionButton(gtx, v.pal, &a.btnSetMenuBar, "菜单栏", snap.MenuBarLyricEnabled, func() {
+							next := !snap.MenuBarLyricEnabled
+							a.sendControl(protocol.ControlRequest{Action: "lyric_menu_bar", Enabled: &next})
+						})
+					}
+					idx := i
+					if isDarwin && i > 1 {
+						idx = i - 1
+					}
+					switch idx {
 					case 0:
 						return a.segOptionButton(gtx, v.pal, &a.btnSetEnabled, "显示", snap.LyricEnabled, func() {
 							next := !snap.LyricEnabled

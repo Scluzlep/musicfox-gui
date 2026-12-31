@@ -31,7 +31,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
 
       - name: Download dependencies
@@ -107,7 +107,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
 
       - name: Install Linux X11/Wayland/ALSA build dependencies
@@ -188,7 +188,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
           cache: true
 
       - name: Set up Java 17
@@ -262,11 +262,101 @@ jobs:
             dist/MusicFox-*-android-*.apk
           if-no-files-found: error
 
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version_tag }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.5'
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run go vet (darwin/arm64)
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: arm64
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: go vet ./...
+
+      - name: Run tests (darwin/arm64)
+        env:
+          CGO_ENABLED: '1'
+          GOOS: darwin
+          GOARCH: arm64
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: go test -v -count=1 ./assets ./cmd/... ./internal/...
+
+      - name: Import optional Apple Developer ID certificate
+        id: apple_cert
+        if: env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          CERT_PATH="$RUNNER_TEMP/build_certificate.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+          KC_PASS="${KEYCHAIN_PASSWORD:-musicfox-ci-temp}"
+          echo -n "$APPLE_CERTIFICATE" | base64 --decode -o "$CERT_PATH"
+          security create-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KC_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KC_PASS" "$KEYCHAIN_PATH" >/dev/null
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+          echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Build macOS arm64 and amd64 packages (.dmg & .tar.gz)
+        env:
+          APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
+        run: |
+          set -euo pipefail
+          perl -pi -e 's/\r\n/\n/g' scripts/build_macos_packages.sh
+          chmod +x scripts/build_macos_packages.sh
+          TAG_INPUT="${{ inputs.version_tag }}"
+          if [[ -n "$TAG_INPUT" ]]; then
+            VER="$TAG_INPUT"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            VER="${{ github.ref_name }}"
+          else
+            APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
+            VER="v${APP_VER:-3.1.0}"
+          fi
+          bash scripts/build_macos_packages.sh "$VER" all
+          ls -lh dist/MusicFox-*-darwin-*
+
+      - name: Clean up temporary signing keychain
+        if: always() && steps.apple_cert.outputs.keychain_path != ''
+        run: |
+          security delete-keychain "${{ steps.apple_cert.outputs.keychain_path }}" || true
+          rm -f "$RUNNER_TEMP/build_certificate.p12"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MusicFox-macos
+          path: |
+            dist/MusicFox-*-darwin-arm64.dmg
+            dist/MusicFox-*-darwin-arm64.tar.gz
+            dist/MusicFox-*-darwin-amd64.dmg
+            dist/MusicFox-*-darwin-amd64.tar.gz
+          if-no-files-found: error
+
   release:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.version_tag != ''
     permissions:
       contents: write
-    needs: [build-windows, build-linux, build-android]
+    needs: [build-windows, build-linux, build-android, build-macos]
     runs-on: ubuntu-24.04
     steps:
       - name: Download all artifacts
@@ -275,21 +365,21 @@ jobs:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Verify all 11 binary assets and generate SHA256SUMS.txt
+      - name: Verify all 15 binary assets and generate SHA256SUMS.txt
         working-directory: release-artifacts
         shell: bash
         run: |
           set -euo pipefail
           ls -lh
           COUNT=$(find . -maxdepth 1 -type f -name 'MusicFox-*' | wc -l)
-          if [[ "$COUNT" -ne 11 ]]; then
-            echo "error: expected 11 binary assets (2 Windows + 4 Linux + 5 Android), got $COUNT" >&2
+          if [[ "$COUNT" -ne 15 ]]; then
+            echo "error: expected 15 binary assets (2 Windows + 4 Linux + 5 Android + 4 macOS), got $COUNT" >&2
             exit 1
           fi
           sha256sum MusicFox-* | tee SHA256SUMS.txt
           TOTAL=$(find . -maxdepth 1 -type f | wc -l)
-          if [[ "$TOTAL" -ne 12 ]]; then
-            echo "error: expected 12 total release files including SHA256SUMS.txt, got $TOTAL" >&2
+          if [[ "$TOTAL" -ne 16 ]]; then
+            echo "error: expected 16 total release files including SHA256SUMS.txt, got $TOTAL" >&2
             exit 1
           fi
 
@@ -300,4 +390,10 @@ jobs:
           name: ${{ inputs.version_tag || github.ref_name }}
           prerelease: ${{ contains(inputs.version_tag || github.ref_name, '-') }}
           generate_release_notes: true
+          body: |
+            ### macOS 首次打开提示
+            macOS 构建默认使用 ad-hoc 签名，首次拖入 `/Applications` 后如提示「已损坏」或「无法验证开发者」，请在终端执行：
+            ```bash
+            sudo xattr -r -d com.apple.quarantine /Applications/MusicFox.app
+            ```
           files: release-artifacts/*

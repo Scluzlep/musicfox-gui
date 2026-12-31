@@ -26,6 +26,7 @@ const (
 
 type LyricConfig struct {
 	Enabled            bool    `json:"enabled"`
+	MenuBarEnabled     bool    `json:"menu_bar_enabled"`
 	Locked             bool    `json:"locked"`
 	X                  int     `json:"x"`
 	Y                  int     `json:"y"`
@@ -325,6 +326,7 @@ func DefaultConfig() Config {
 		CacheMaxMB:        2048,
 		Lyric: LyricConfig{
 			Enabled:            true,
+			MenuBarEnabled:     runtime.GOOS == "darwin",
 			Locked:             true,
 			X:                  -1,
 			Y:                  -3,
