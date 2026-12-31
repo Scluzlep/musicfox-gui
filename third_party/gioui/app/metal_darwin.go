@@ -54,11 +54,28 @@ static CFTypeRef drawableTexture(CFTypeRef drawableRef) {
 	}
 }
 
-static void presentDrawable(CFTypeRef queueRef, CFTypeRef drawableRef) {
+static int transactionMode(CFTypeRef layerRef) {
+	return ((__bridge CAMetalLayer *)layerRef).presentsWithTransaction;
+}
+
+static void setTransactionMode(CFTypeRef layerRef, int enabled) {
+	@autoreleasepool {
+		CAMetalLayer *layer = (__bridge CAMetalLayer *)layerRef;
+		layer.presentsWithTransaction = enabled != 0;
+		NSLog(@"MusicFox Metal presentsWithTransaction=%d", enabled);
+	}
+}
+
+static void presentDrawable(CFTypeRef queueRef, CFTypeRef drawableRef, int direct) {
 	@autoreleasepool {
 		id<MTLDrawable> drawable = (__bridge id<MTLDrawable>)drawableRef;
 		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queueRef;
 		id<MTLCommandBuffer> cmdBuffer = [queue commandBuffer];
+		if (direct) {
+			[cmdBuffer presentDrawable:drawable];
+			[cmdBuffer commit];
+			return;
+		}
 		[cmdBuffer commit];
 		[cmdBuffer waitUntilScheduled];
 		[drawable present];
@@ -75,13 +92,15 @@ static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 import "C"
 
 type mtlContext struct {
-	waitForFrame func() bool
-	dev          C.CFTypeRef
-	view         C.CFTypeRef
-	layer        C.CFTypeRef
-	queue        C.CFTypeRef
-	drawable     C.CFTypeRef
-	texture      C.CFTypeRef
+	waitForFrame        func() bool
+	originalTransaction C.int
+	direct              C.int
+	dev                 C.CFTypeRef
+	view                C.CFTypeRef
+	layer               C.CFTypeRef
+	queue               C.CFTypeRef
+	drawable            C.CFTypeRef
+	texture             C.CFTypeRef
 }
 
 func newMtlContext(w *window) (*mtlContext, error) {
@@ -103,11 +122,12 @@ func newMtlContext(w *window) (*mtlContext, error) {
 	}
 	C.setupLayer(layer, dev)
 	c := &mtlContext{
-		dev:          dev,
-		waitForFrame: metalFramePolicy(w, dev),
-		view:         view,
-		layer:        layer,
-		queue:        queue,
+		dev:                 dev,
+		waitForFrame:        metalFramePolicy(w, dev),
+		originalTransaction: C.transactionMode(layer),
+		view:                view,
+		layer:               layer,
+		queue:               queue,
 	}
 	return c, nil
 }
@@ -115,6 +135,21 @@ func newMtlContext(w *window) (*mtlContext, error) {
 func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 	if c.drawable != 0 || c.texture != 0 {
 		return nil, errors.New("metal:a previous RenderTarget wasn't Presented")
+	}
+	// Snapshot once so the same frame uses one presentation mode even
+	// during an AppKit fullscreen transition.
+	syncFrame := c.waitForFrame != nil && c.waitForFrame()
+	var direct C.int
+	if syncFrame {
+		direct = 1
+	}
+	if direct != c.direct {
+		mode := c.originalTransaction
+		if syncFrame {
+			mode = 0
+		}
+		C.setTransactionMode(c.layer, mode)
+		c.direct = direct
 	}
 	c.drawable = C.nextDrawable(c.layer)
 	if c.drawable == 0 {
@@ -126,7 +161,7 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 	}
 	return gpu.MetalRenderTarget{
 		Texture:           uintptr(c.texture),
-		WaitForCompletion: c.waitForFrame != nil && c.waitForFrame(),
+		WaitForCompletion: syncFrame,
 	}, nil
 }
 
@@ -154,7 +189,7 @@ func (c *mtlContext) Release() {
 func (c *mtlContext) Present() error {
 	C.CFRelease(c.texture)
 	c.texture = 0
-	C.presentDrawable(c.queue, c.drawable)
+	C.presentDrawable(c.queue, c.drawable, c.direct)
 	C.CFRelease(c.drawable)
 	c.drawable = 0
 	return nil

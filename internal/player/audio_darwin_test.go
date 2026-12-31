@@ -62,3 +62,25 @@ func TestCoreAudioDevice(t *testing.T) {
 		}
 	}
 }
+
+func TestRouteQueryDoesNotBlockShutdown(t *testing.T) {
+	stop, ticks := make(chan struct{}), make(chan time.Time, 1)
+	started, release := make(chan struct{}), make(chan struct{})
+	ticks <- time.Now()
+	routes := observeRoutes(stop, ticks, func() int { close(started); <-release; return 1 })
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("route watcher stalled")
+	}
+	close(stop)
+	close(release)
+	select {
+	case _, ok := <-routes:
+		if ok {
+			t.Fatal("route delivered after shutdown")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("route watcher leaked")
+	}
+}

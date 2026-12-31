@@ -28,6 +28,8 @@ import (
 	"github.com/gopxl/beep/v2/wav"
 )
 
+var audioDiagnostic = log.Printf
+
 const outputSampleRate = beep.SampleRate(44100)
 
 var androidOutputRateHz atomic.Int32
@@ -2808,6 +2810,9 @@ func (b *asyncPCMBuffer) Stream(samples [][2]float64) (int, bool) {
 			return 0, false
 		}
 		b.underruns++
+		if runtime.GOOS == "darwin" && b.underruns <= 5 {
+			go audioDiagnostic("PCM starvation episode=%d rate=%d", b.underruns, b.outRate)
+		}
 		b.rebuffering = true
 		b.cond.Signal()
 		b.silentFrames += int64(len(samples))
@@ -2848,7 +2853,7 @@ func (b *asyncPCMBuffer) SignalStop() {
 		b.cond.Broadcast()
 		b.mu.Unlock()
 		if count > 0 && b.outRate > 0 {
-			log.Printf("PCM underruns: %d, silence: %d ms", count, frames*1000/int64(b.outRate))
+			audioDiagnostic("PCM underruns: %d, silence: %d ms", count, frames*1000/int64(b.outRate))
 		}
 		if b.pf != nil {
 			b.pf.mu.Lock()

@@ -9,6 +9,11 @@ package player
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <os/log.h>
+
+static void mfLog(const char *msg) {
+    os_log(OS_LOG_DEFAULT, "MusicFox Audio %{public}s", msg);
+}
 
 typedef struct {
     AudioDeviceID id;
@@ -113,7 +118,6 @@ import "C"
 
 import (
 	"fmt"
-	"log"
 	"sync"
 	"time"
 	"unsafe"
@@ -121,7 +125,15 @@ import (
 	"github.com/gopxl/beep/v2"
 )
 
-const coreBufferMS = 120
+const coreBufferMS = 300
+
+func init() {
+	audioDiagnostic = func(format string, args ...any) {
+		msg := C.CString(fmt.Sprintf(format, args...))
+		C.mfLog(msg)
+		C.free(unsafe.Pointer(msg))
+	}
+}
 
 type coreSink struct {
 	sync.Mutex
@@ -180,6 +192,7 @@ func openCoreSink() (audioSink, error) {
 		return nil, fmt.Errorf("CoreAudio: open failed (%d)", err)
 	}
 	s := &coreSink{output: out, route: route, rate: rate, stop: make(chan struct{}), done: make(chan struct{})}
+	audioDiagnostic("ready rate=%d buffer=%dms route=%d", rate, coreBufferMS, route.id)
 	go s.pump()
 	return s, nil
 }
@@ -197,11 +210,40 @@ func (s *coreSink) Clear() {
 		s.running = false
 	}
 	C.mfReset(s.output)
+	C.mfMissing(s.output)
 }
 func (s *coreSink) Close() error {
 	close(s.stop)
 	<-s.done
 	return nil
+}
+
+// HAL property queries can stall. Never let them block PCM delivery or shutdown.
+// The observer owns no native output pointers and exits after any pending query.
+func observeRoutes[T comparable](stop <-chan struct{}, ticks <-chan time.Time, query func() T) <-chan T {
+	routes := make(chan T)
+	go func() {
+		defer close(routes)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticks:
+				route := query()
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				select {
+				case routes <- route:
+				case <-stop:
+					return
+				}
+			}
+		}
+	}()
+	return routes
 }
 
 func (s *coreSink) pump() {
@@ -212,14 +254,19 @@ func (s *coreSink) pump() {
 	poll := time.NewTicker(time.Second)
 	defer tick.Stop()
 	defer poll.Stop()
+	routes := observeRoutes(s.stop, poll.C, func() C.mfRoute { return C.mfRouteNow() })
+	report := time.NewTicker(time.Second)
+	defer report.Stop()
 	chunk := make([][2]float64, int(s.rate)/100)
 	pcm := make([]float32, len(chunk)*2)
 	for {
 		select {
 		case <-s.stop:
 			return
-		case <-poll.C:
-			route := C.mfRouteNow()
+		case route, ok := <-routes:
+			if !ok {
+				return
+			}
 			s.Lock()
 			// Keep the client clock and queued frames stable across route changes.
 			// DefaultOutput converts to the new hardware clock when they differ.
@@ -227,16 +274,19 @@ func (s *coreSink) pump() {
 				C.mfStop(s.output)
 				s.running = false
 				if err := C.mfOpen(s.output, C.double(s.rate)); err != 0 {
-					log.Printf("CoreAudio reopen: %d", err)
+					audioDiagnostic("CoreAudio reopen: %d", err)
 				} else {
 					s.route = route
 				}
 			}
+			s.Unlock()
+		case <-report.C:
+			s.Lock()
 			missed := C.mfMissing(s.output)
 			active := s.src != nil
 			s.Unlock()
 			if active && missed > 0 {
-				log.Printf("CoreAudio underrun: %d silent frames at %d Hz", missed, s.rate)
+				audioDiagnostic("CoreAudio underrun: %d silent frames at %d Hz", missed, s.rate)
 			}
 		case <-tick.C:
 			s.Lock()
@@ -270,7 +320,7 @@ func (s *coreSink) fill(chunk [][2]float64, pcm []float32) {
 	queued := C.mfQueued(out)
 	if !s.running && queued > 0 {
 		if err := C.mfStart(out); err != 0 {
-			log.Printf("CoreAudio start: %d", err)
+			audioDiagnostic("CoreAudio start: %d", err)
 			C.mfStop(out)
 		} else {
 			s.running = true
