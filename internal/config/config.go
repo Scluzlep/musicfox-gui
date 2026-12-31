@@ -203,6 +203,31 @@ func legacyDefaultCacheDir() string {
 	return ""
 }
 
+func evalExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if r, err := filepath.EvalSymlinks(clean); err == nil {
+		return filepath.Clean(r)
+	}
+	var tail []string
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if r, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, filepath.Clean(r))
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
 func samePath(a, b string) bool {
 	ca := absCleanPath(a)
 	cb := absCleanPath(b)
@@ -215,13 +240,7 @@ func samePath(a, b string) bool {
 	if ca == cb {
 		return true
 	}
-	if ra, err := filepath.EvalSymlinks(ca); err == nil {
-		ca = filepath.Clean(ra)
-	}
-	if rb, err := filepath.EvalSymlinks(cb); err == nil {
-		cb = filepath.Clean(rb)
-	}
-	return ca == cb
+	return evalExistingPrefix(ca) == evalExistingPrefix(cb)
 }
 
 var (
