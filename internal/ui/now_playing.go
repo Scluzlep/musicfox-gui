@@ -289,10 +289,14 @@ func (a *App) layoutNowPlayingTopBar(gtx layout.Context, v frameView, fg color.N
 	winHoverBg := scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 36}, chromeA)
 	dividerCol := scaleColorAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 48}, chromeA)
 	npQualityAnchorX := barW - gtx.Dp(unit.Dp(242))
+	if !platformShowDesktopWindowControls() {
+		npQualityAnchorX = barW - gtx.Dp(unit.Dp(74))
+	}
 
 	srcLabel := formatPlaySourceLabel(snap.Source)
 
-	return layout.Inset{Left: unit.Dp(18), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	leftInset := unit.Dp(18) + platformTopLeftInset(v.winMode)
+	return layout.Inset{Left: leftInset, Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				if chromeA <= 0.02 {

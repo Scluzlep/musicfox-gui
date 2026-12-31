@@ -1,5 +1,5 @@
 package config
 
-var AppVersion = "3.1.1"
+var AppVersion = "3.1.2"
 
 

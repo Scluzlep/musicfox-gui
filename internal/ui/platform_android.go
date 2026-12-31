@@ -58,7 +58,10 @@ func platformDPIForPlacement(_ uintptr, _, _, _, _ int) float32 { return 1.0 }
 // Android keeps the Go core & PlaybackService alive even when Activity/GioView is destroyed.
 func platformExitOnDestroy() bool             { return false }
 func platformShowDesktopWindowControls() bool { return false }
-func platformAllowForeground()                {}
+func platformTopLeftInset(_ app.WindowMode) unit.Dp {
+	return 0
+}
+func platformAllowForeground() {}
 func platformStartGUIProcess(_ string) (*os.Process, error) {
 	return nil, os.ErrInvalid
 }

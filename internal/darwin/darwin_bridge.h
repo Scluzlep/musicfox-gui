@@ -95,6 +95,7 @@ int mf_browse_folder(const char *title, const char *initial_dir, char *out_path,
 void mf_view_attach_window(uintptr_t view_ptr, int apply_pos, int x, int y, int w, int h);
 void mf_view_detach_window(void);
 void mf_view_refresh_frame_async(uintptr_t view_ptr);
+void mf_view_set_appearance(uintptr_t view_ptr, int dark);
 
 #ifdef __cplusplus
 }

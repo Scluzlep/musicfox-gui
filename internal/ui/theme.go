@@ -376,6 +376,24 @@ func fontCacheKey(path string, faceIdx int) string {
 	return fmt.Sprintf("%s#%d", norm, faceIdx)
 }
 
+func faceHasRenderableOutline(face *fontapi.Face) bool {
+	if face == nil {
+		return false
+	}
+	probed := false
+	for _, r := range []rune{'中', 'A', '0', 'a'} {
+		gid, ok := face.NominalGlyph(r)
+		if !ok {
+			continue
+		}
+		probed = true
+		if face.GlyphData(gid) != nil {
+			return true
+		}
+	}
+	return !probed
+}
+
 func loadSingleFontFace(path string, faceIdx int) (font.Face, bool) {
 	if strings.TrimSpace(path) == "" {
 		return nil, false
@@ -398,7 +416,11 @@ func loadSingleFontFace(path string, faceIdx int) (font.Face, bool) {
 	if err != nil || ft == nil {
 		return nil, false
 	}
-	return singleFontFace{ft: ft, face: fontapi.NewFace(ft)}, true
+	face := fontapi.NewFace(ft)
+	if !faceHasRenderableOutline(face) {
+		return nil, false
+	}
+	return singleFontFace{ft: ft, face: face}, true
 }
 
 func loadCachedFontFaceLocked(path string, faceIdx int, nextCache map[string]font.Face) (font.Face, bool) {

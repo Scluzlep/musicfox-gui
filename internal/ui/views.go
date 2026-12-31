@@ -161,9 +161,10 @@ func (a *App) layoutTopBar(gtx layout.Context, v frameView) layout.Dimensions {
 		searchBoxDp = unit.Dp(140)
 		maxNameDp = unit.Dp(54)
 	}
-	topInset := layout.Inset{Left: unit.Dp(18), Right: unit.Dp(10)}
+	leadInset := platformTopLeftInset(v.winMode)
+	topInset := layout.Inset{Left: unit.Dp(18) + leadInset, Right: unit.Dp(10)}
 	if compact {
-		topInset = layout.Inset{Left: unit.Dp(10), Right: unit.Dp(6)}
+		topInset = layout.Inset{Left: unit.Dp(10) + leadInset, Right: unit.Dp(6)}
 	}
 	canBack, canFwd := a.navCapabilities()
 

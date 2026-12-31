@@ -576,6 +576,9 @@ void mf_view_attach_window(uintptr_t view_ptr, int apply_pos, int x, int y, int 
 
             win.movableByWindowBackground = NO;
             win.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
+            if (@available(macOS 11.0, *)) {
+                win.titlebarSeparatorStyle = NSTitlebarSeparatorStyleNone;
+            }
 
             if (apply_pos != 0) {
                 CGFloat primH = mf_primary_screen_height();
@@ -643,6 +646,20 @@ void mf_view_refresh_frame_async(uintptr_t view_ptr) {
             if (win) {
                 mf_emit_window_frame(win);
             }
+        }
+    });
+}
+
+void mf_view_set_appearance(uintptr_t view_ptr, int dark) {
+    if (view_ptr == 0) return;
+    CFTypeRef retained = CFRetain((CFTypeRef)(void *)view_ptr);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @autoreleasepool {
+            NSView *view = (__bridge_transfer NSView *)retained;
+            NSWindow *win = view.window;
+            if (!win) return;
+            NSAppearanceName name = dark ? NSAppearanceNameDarkAqua : NSAppearanceNameAqua;
+            win.appearance = [NSAppearance appearanceNamed:name];
         }
     });
 }

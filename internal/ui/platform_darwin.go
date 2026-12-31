@@ -206,9 +206,15 @@ func platformQueryPlacement(_ uintptr) (x, y, w, h int, maximized, minimized, fu
 }
 
 func platformDPIForPlacement(_ uintptr, _, _, _, _ int) float32 { return 1.0 }
-func platformExitOnDestroy() bool                              { return true }
-func platformShowDesktopWindowControls() bool                  { return true }
-func platformAllowForeground()                                 {}
+func platformExitOnDestroy() bool             { return true }
+func platformShowDesktopWindowControls() bool { return false }
+func platformTopLeftInset(mode app.WindowMode) unit.Dp {
+	if mode == app.Fullscreen {
+		return 0
+	}
+	return unit.Dp(68)
+}
+func platformAllowForeground() {}
 func platformStartGUIProcess(exe string) (*os.Process, error) {
 	return win32.StartGUIProcess(exe)
 }
@@ -217,4 +223,22 @@ func platformOpenFolder(dir string) error { return win32.OpenFolder(dir) }
 func platformBrowseFolder(title, cur string) (string, bool) {
 	return darwin.BrowseFolder(title, cur)
 }
-func (a *App) platformSyncSystemBars(_ ThemePalette, _ bool) {}
+func (a *App) platformSyncSystemBars(pal ThemePalette, npOpen bool) {
+	darwinPlaceMu.Lock()
+	vp := darwinViewPtr
+	darwinPlaceMu.Unlock()
+	if vp == 0 {
+		return
+	}
+	wantDark := pal.Dark || npOpen
+	a.mu.Lock()
+	changed := !a.lastBarColSet || a.lastBarLightIcons != wantDark
+	if changed {
+		a.lastBarLightIcons = wantDark
+		a.lastBarColSet = true
+	}
+	a.mu.Unlock()
+	if changed {
+		darwin.SetViewAppearance(vp, wantDark)
+	}
+}

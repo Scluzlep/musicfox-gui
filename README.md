@@ -1,6 +1,11 @@
-# MusicFox v3.1.1
+# MusicFox v3.1.2
 
 零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.1.2 核心亮点
+
+- **修复 macOS 15/26/27 中文缺字**：增加字库可渲染轮廓校验（自动拒绝仅含 Apple 私有 `hvgl` 轮廓表的 `PingFangUI.ttc`），默认优先加载标准轮廓 `Hiragino Sans GB.ttc`（`CFF `）与 `STHeiti`（`glyf`）。
+- **适配 macOS 系统原生红黄绿窗口按钮**：保持 `FullSizeContentView` 透明标题栏与隐藏标题文本，保留原生关闭/最小化/缩放按钮并移除标题栏分隔线；同步窗口 `NSAppearance` 适配深浅色模式与播放页；主界面与播放页顶栏左侧预留安全区（全屏自动收起），并隐藏右上角 Windows 风格窗口按钮与直角外框。
 
 ## v3.1.1 核心亮点
 

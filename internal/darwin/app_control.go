@@ -88,3 +88,15 @@ func RefreshViewFrameAsync(viewPtr uintptr) {
 	}
 	C.mf_view_refresh_frame_async(C.uintptr_t(viewPtr))
 }
+
+// SetViewAppearance asynchronously updates the hosting NSWindow appearance to Dark Aqua or Aqua.
+func SetViewAppearance(viewPtr uintptr, dark bool) {
+	if viewPtr == 0 {
+		return
+	}
+	d := C.int(0)
+	if dark {
+		d = 1
+	}
+	C.mf_view_set_appearance(C.uintptr_t(viewPtr), d)
+}

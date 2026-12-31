@@ -99,7 +99,10 @@ func platformDPIForPlacement(hwnd uintptr, x, y, w, h int) float32 {
 
 func platformExitOnDestroy() bool             { return true }
 func platformShowDesktopWindowControls() bool { return true }
-func platformAllowForeground()                { win32.AllowForeground() }
+func platformTopLeftInset(_ app.WindowMode) unit.Dp {
+	return 0
+}
+func platformAllowForeground() { win32.AllowForeground() }
 func platformStartGUIProcess(exe string) (*os.Process, error) {
 	return win32.StartGUIProcess(exe)
 }

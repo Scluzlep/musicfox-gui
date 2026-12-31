@@ -30,7 +30,10 @@ func platformQueryPlacement(_ uintptr) (int, int, int, int, bool, bool, bool, bo
 func platformDPIForPlacement(_ uintptr, _, _, _, _ int) float32 { return 1.0 }
 func platformExitOnDestroy() bool             { return true }
 func platformShowDesktopWindowControls() bool { return true }
-func platformAllowForeground()                {}
+func platformTopLeftInset(_ app.WindowMode) unit.Dp {
+	return 0
+}
+func platformAllowForeground() {}
 func platformStartGUIProcess(exe string) (*os.Process, error) {
 	return win32.StartGUIProcess(exe)
 }

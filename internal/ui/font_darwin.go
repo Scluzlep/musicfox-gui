@@ -11,7 +11,7 @@ import (
 	"github.com/Scluzlep/musicfox-gui/internal/darwin"
 )
 
-const platformSysFallbackTail = ", PingFang SC, Hiragino Sans GB, STHeiti, Heiti SC, Songti SC, Apple Symbols, Apple Color Emoji, sans-serif, emoji"
+const platformSysFallbackTail = ", Hiragino Sans GB, STHeiti, Heiti SC, PingFang SC, Songti SC, Apple Symbols, Apple Color Emoji, sans-serif, emoji"
 
 func resolveCustomFontFilesForWeight(fam string, baseWeight int) (regPath string, regIdx int, boldPath string, boldIdx int, ok bool) {
 	return darwin.ResolveFontFilesForWeight(fam, baseWeight)
@@ -31,11 +31,11 @@ func initDarwinDefaultFontCandidates() {
 				*dst = append(*dst, fontCandidate{path: path, idx: darwin.FindTTCFaceIndex(path, ps, fam)})
 			}
 		}
-		// Prefer preinstalled macOS CJK font collections directly via pure-Go SFNT index matching
-		// (covers macOS 13..26 including PingFangUI.ttc without invoking CoreText on optional/downloadable families).
+		// Prefer standard glyf/CFF CJK collections directly via pure-Go SFNT index matching.
+		// On macOS 15+, PingFangUI.ttc uses Apple's proprietary hvgl table without glyf/CFF
+		// outlines, so only probe legacy /System/Library/Fonts/PingFang.ttc here and fall
+		// straight through to Hiragino Sans GB (CFF) and STHeiti (glyf).
 		for _, p := range []string{
-			"/System/Library/PrivateFrameworks/FontServices.framework/Resources/Reserved/PingFangUI.ttc",
-			"/System/Library/PrivateFrameworks/FontServices.framework/Versions/A/Resources/Reserved/PingFangUI.ttc",
 			"/System/Library/Fonts/PingFang.ttc",
 		} {
 			add(&darwinRegCands, p, "PingFangSC-Regular", "PingFang SC")
