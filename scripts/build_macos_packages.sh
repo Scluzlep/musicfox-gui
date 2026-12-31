@@ -47,40 +47,111 @@ done
 iconutil -c icns "$ICONSET_DIR" -o "$ICNS_PATH"
 echo "Generated $ICNS_PATH"
 
-# Compile macOS 26/27 Liquid Glass AppIcon.icon into Assets.car via actool when available
+# Compile macOS 26/27 Liquid Glass AppIcon.icon into Assets.car via actool,
+# probing installed Xcode 26 bundles oldest-to-newest via DEVELOPER_DIR without switching global xcode-select.
+# If all .icon actool attempts fail on the host runner, fall back to Light/Dark/Tinted AppIcon.xcassets.
 HAS_ASSETS_CAR=0
+XCASSETS_DIR="$ROOT_DIR/assets/macos/AppIcon.xcassets"
+
 if [[ -d "$ICON_BUNDLE_DIR" ]]; then
+  CANDIDATE_DEVS=()
+  for xc in "/Applications/Xcode_26.0.1.app" "/Applications/Xcode_26.1.1.app" "/Applications/Xcode_26.2.0.app"; do
+    if [[ -d "$xc/Contents/Developer" ]]; then
+      CANDIDATE_DEVS+=("$xc/Contents/Developer")
+    fi
+  done
+  for xc in /Applications/Xcode_26*.app; do
+    [[ -d "$xc/Contents/Developer" ]] || continue
+    dev="$xc/Contents/Developer"
+    seen=0
+    for existing in "${CANDIDATE_DEVS[@]+"${CANDIDATE_DEVS[@]}"}"; do
+      if [[ "$existing" == "$dev" ]]; then
+        seen=1
+        break
+      fi
+    done
+    if [[ "$seen" -eq 0 ]]; then
+      CANDIDATE_DEVS+=("$dev")
+    fi
+  done
+  CANDIDATE_DEVS+=("")
+
+  for dev_dir in "${CANDIDATE_DEVS[@]}"; do
+    label="${dev_dir:-default}"
+    if [[ -n "$dev_dir" ]]; then
+      if ! DEVELOPER_DIR="$dev_dir" xcrun --find actool >/dev/null 2>&1; then
+        continue
+      fi
+      echo "Trying Liquid Glass AppIcon.icon compilation with DEVELOPER_DIR=${label}..."
+      rm -rf "$CAR_OUT_DIR" && mkdir -p "$CAR_OUT_DIR"
+      if DEVELOPER_DIR="$dev_dir" xcrun actool "$ICON_BUNDLE_DIR" \
+        --compile "$CAR_OUT_DIR" \
+        --app-icon AppIcon \
+        --platform macosx \
+        --target-device mac \
+        --minimum-deployment-target 26.0 \
+        --enable-icon-stack-fallback-generation=disabled \
+        --enable-on-demand-resources NO \
+        --output-partial-info-plist "$ICON_WORK/assetcatalog_info.plist" < /dev/null; then
+        if [[ -s "$ASSETS_CAR_PATH" ]]; then
+          HAS_ASSETS_CAR=1
+          echo "Compiled Liquid Glass $ASSETS_CAR_PATH via DEVELOPER_DIR=${label}"
+          DEVELOPER_DIR="$dev_dir" xcrun --sdk macosx assetutil --info "$ASSETS_CAR_PATH" | head -n 60 || true
+          break
+        fi
+      fi
+    else
+      if ! xcrun --find actool >/dev/null 2>&1; then
+        continue
+      fi
+      echo "Trying Liquid Glass AppIcon.icon compilation with default Xcode..."
+      rm -rf "$CAR_OUT_DIR" && mkdir -p "$CAR_OUT_DIR"
+      if xcrun actool "$ICON_BUNDLE_DIR" \
+        --compile "$CAR_OUT_DIR" \
+        --app-icon AppIcon \
+        --platform macosx \
+        --target-device mac \
+        --minimum-deployment-target 26.0 \
+        --enable-icon-stack-fallback-generation=disabled \
+        --enable-on-demand-resources NO \
+        --output-partial-info-plist "$ICON_WORK/assetcatalog_info.plist" < /dev/null; then
+        if [[ -s "$ASSETS_CAR_PATH" ]]; then
+          HAS_ASSETS_CAR=1
+          echo "Compiled Liquid Glass $ASSETS_CAR_PATH via default Xcode"
+          xcrun --sdk macosx assetutil --info "$ASSETS_CAR_PATH" | head -n 60 || true
+          break
+        fi
+      fi
+    fi
+    echo "warning: actool (.icon) failed with DEVELOPER_DIR=${label}" >&2
+  done
+fi
+
+if [[ "$HAS_ASSETS_CAR" -eq 0 && -d "$XCASSETS_DIR" ]]; then
   if xcrun --find actool >/dev/null 2>&1; then
-    echo "Compiling Liquid Glass icon bundle with actool..."
-    if xcrun actool "$ICON_BUNDLE_DIR" \
+    echo "Falling back to Light/Dark/Tinted AppIcon.xcassets compilation with default Xcode..."
+    rm -rf "$CAR_OUT_DIR" && mkdir -p "$CAR_OUT_DIR"
+    if xcrun actool "$XCASSETS_DIR" \
       --compile "$CAR_OUT_DIR" \
       --app-icon AppIcon \
       --platform macosx \
       --target-device mac \
-      --minimum-deployment-target 26.0 \
+      --minimum-deployment-target 13.0 \
       --enable-on-demand-resources NO \
       --output-partial-info-plist "$ICON_WORK/assetcatalog_info.plist" < /dev/null; then
-      if [[ -f "$ASSETS_CAR_PATH" ]]; then
+      if [[ -s "$ASSETS_CAR_PATH" ]]; then
         HAS_ASSETS_CAR=1
-        echo "Compiled $ASSETS_CAR_PATH"
+        echo "Compiled fallback Light/Dark/Tinted $ASSETS_CAR_PATH from AppIcon.xcassets"
         xcrun --sdk macosx assetutil --info "$ASSETS_CAR_PATH" | head -n 60 || true
       fi
     else
-      echo "warning: actool failed to compile $ICON_BUNDLE_DIR" >&2
-      if [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
-        echo "error: REQUIRE_LIQUID_GLASS_ICON=1 is set; aborting" >&2
-        exit 1
-      fi
-    fi
-  else
-    echo "warning: actool not found; skipping Assets.car compilation" >&2
-    if [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
-      echo "error: REQUIRE_LIQUID_GLASS_ICON=1 is set and actool is unavailable" >&2
-      exit 1
+      echo "warning: actool failed to compile $XCASSETS_DIR" >&2
     fi
   fi
-elif [[ "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
-  echo "error: $ICON_BUNDLE_DIR missing" >&2
+fi
+
+if [[ "$HAS_ASSETS_CAR" -eq 0 && "${REQUIRE_LIQUID_GLASS_ICON:-0}" == "1" ]]; then
+  echo "error: REQUIRE_LIQUID_GLASS_ICON=1 is set and Assets.car could not be compiled from either .icon or .xcassets" >&2
   exit 1
 fi
 

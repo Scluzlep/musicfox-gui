@@ -316,26 +316,14 @@ jobs:
           security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
           echo "keychain_path=$KEYCHAIN_PATH" >> "$GITHUB_OUTPUT"
 
-      - name: Select Xcode 26 for Liquid Glass icon compilation
-        run: |
-          set -euo pipefail
-          ls -d /Applications/Xcode*.app || true
-          XCODE_26="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n1 || true)"
-          if [[ -n "$XCODE_26" ]]; then
-            echo "Selecting $XCODE_26"
-            sudo xcode-select -s "$XCODE_26/Contents/Developer"
-          else
-            echo "warning: no Xcode_26*.app found; using default Xcode" >&2
-          fi
-          xcodebuild -version
-          xcrun --find actool
-
       - name: Build macOS arm64 and amd64 packages (.dmg & .tar.gz)
         env:
           APPLE_SIGN_IDENTITY: ${{ secrets.APPLE_SIGN_IDENTITY }}
           REQUIRE_LIQUID_GLASS_ICON: '1'
         run: |
           set -euo pipefail
+          ls -d /Applications/Xcode*.app || true
+          xcodebuild -version || true
           perl -pi -e 's/\r\n/\n/g' scripts/build_macos_packages.sh
           chmod +x scripts/build_macos_packages.sh
           TAG_INPUT="${{ inputs.version_tag }}"

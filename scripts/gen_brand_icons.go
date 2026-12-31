@@ -256,9 +256,22 @@ func evalGradient(u, v float64) (uint8, uint8, uint8) {
 	return uint8(math.Round(r)), uint8(math.Round(g)), uint8(math.Round(b))
 }
 
-func renderIcon(size int, shape bgShape, markScale, markOffsetX, markOffsetY float64) *image.NRGBA {
+func evalDarkGradient(u, v float64) (uint8, uint8, uint8) {
+	// Deep crimson-charcoal gradient (#321114 -> #180A0C) for macOS Dark appearance
+	t := clamp(0.60*u+0.40*v, 0, 1)
+	r := lerp(50, 24, t)
+	g := lerp(17, 10, t)
+	b := lerp(20, 12, t)
+	sheen := math.Exp(-((u-0.25)*(u-0.25)+(v-0.18)*(v-0.18))/0.12) * 10.0
+	r = clamp(r+sheen, 0, 255)
+	g = clamp(g+sheen*0.40, 0, 255)
+	b = clamp(b+sheen*0.40, 0, 255)
+	return uint8(math.Round(r)), uint8(math.Round(g)), uint8(math.Round(b))
+}
+
+func renderIconWithPalette(size int, shape bgShape, markScale, markOffsetX, markOffsetY float64, grad func(u, v float64) (uint8, uint8, uint8), markR, markG, markB float64) *image.NRGBA {
 	img := image.NewNRGBA(image.Rect(0, 0, size, size))
-	// 4x4 stratified supersampling keeps edges razor-sharp from 16px to 512px
+	// 4x4 stratified supersampling keeps edges razor-sharp from 16px to 1024px
 	const ss = 4
 	aa := 0.9 / float64(size)
 	markAA := aa / markScale
@@ -278,16 +291,16 @@ func renderIcon(size int, shape bgShape, markScale, markOffsetX, markOffsetY flo
 					case shapeSquircle:
 						dBg := sdRoundBox(p, vec2{0, 0}, vec2{0.465, 0.465}, 0.195)
 						bgAlpha = clamp(0.5-dBg/aa, 0, 1)
-						r, g, b := evalGradient(u, v)
+						r, g, b := grad(u, v)
 						br, bg, bb = float64(r), float64(g), float64(b)
 					case shapeCircle:
 						dBg := sdCircle(p, vec2{0, 0}, 0.468)
 						bgAlpha = clamp(0.5-dBg/aa, 0, 1)
-						r, g, b := evalGradient(u, v)
+						r, g, b := grad(u, v)
 						br, bg, bb = float64(r), float64(g), float64(b)
 					case shapeFullRect:
 						bgAlpha = 1.0
-						r, g, b := evalGradient(u, v)
+						r, g, b := grad(u, v)
 						br, bg, bb = float64(r), float64(g), float64(b)
 					case shapeNoneTransparent:
 						bgAlpha = 0.0
@@ -299,13 +312,12 @@ func renderIcon(size int, shape bgShape, markScale, markOffsetX, markOffsetY flo
 
 					var sr, sg, sb, sa float64
 					if shape == shapeNoneTransparent {
-						sr, sg, sb = 255, 255, 255
+						sr, sg, sb = markR, markG, markB
 						sa = markAlpha
 					} else {
-						// Composite pure-white emblem over red gradient background
-						sr = lerp(br, 255, markAlpha)
-						sg = lerp(bg, 255, markAlpha)
-						sb = lerp(bb, 255, markAlpha)
+						sr = lerp(br, markR, markAlpha)
+						sg = lerp(bg, markG, markAlpha)
+						sb = lerp(bb, markB, markAlpha)
 						sa = bgAlpha
 					}
 					accR += sr * sa
@@ -331,6 +343,18 @@ func renderIcon(size int, shape bgShape, markScale, markOffsetX, markOffsetY flo
 		}
 	}
 	return img
+}
+
+func renderIcon(size int, shape bgShape, markScale, markOffsetX, markOffsetY float64) *image.NRGBA {
+	return renderIconWithPalette(size, shape, markScale, markOffsetX, markOffsetY, evalGradient, 255, 255, 255)
+}
+
+func renderDarkIcon(size int, markScale, markOffsetX, markOffsetY float64) *image.NRGBA {
+	return renderIconWithPalette(size, shapeSquircle, markScale, markOffsetX, markOffsetY, evalDarkGradient, 255, 92, 92)
+}
+
+func renderTintedIcon(size int, markScale, markOffsetX, markOffsetY float64) *image.NRGBA {
+	return renderIconWithPalette(size, shapeNoneTransparent, markScale, markOffsetX, markOffsetY, evalGradient, 255, 255, 255)
 }
 
 func writePNG(path string, img image.Image) {
@@ -467,4 +491,103 @@ func main() {
 		panic(err)
 	}
 	fmt.Println("generated assets/macos/AppIcon.icon (1024x1024 foreground + icon.json)")
+
+	// 6. macOS fallback AppIcon.xcassets (Light / Dark / Tinted appearances for macOS 13..27)
+	xcDir := filepath.Join("assets", "macos", "AppIcon.xcassets")
+	appIconSet := filepath.Join(xcDir, "AppIcon.appiconset")
+	if err := os.WriteFile(filepath.Join(xcDir, "Contents.json"), []byte(`{
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+`), 0o644); err != nil {
+		// Directory may not exist yet; create it first.
+		if err2 := os.MkdirAll(appIconSet, 0o755); err2 != nil {
+			panic(err2)
+		}
+		if err2 := os.WriteFile(filepath.Join(xcDir, "Contents.json"), []byte(`{
+  "info" : {
+    "author" : "xcode",
+    "version" : 1
+  }
+}
+`), 0o644); err2 != nil {
+			panic(err2)
+		}
+	}
+	if err := os.MkdirAll(appIconSet, 0o755); err != nil {
+		panic(err)
+	}
+	type xcSlot struct {
+		pt    string
+		scale string
+		px    int
+	}
+	slots := []xcSlot{
+		{"16x16", "1x", 16},
+		{"16x16", "2x", 32},
+		{"32x32", "1x", 32},
+		{"32x32", "2x", 64},
+		{"128x128", "1x", 128},
+		{"128x128", "2x", 256},
+		{"256x256", "1x", 256},
+		{"256x256", "2x", 512},
+		{"512x512", "1x", 512},
+		{"512x512", "2x", 1024},
+	}
+	cacheLight := map[int]*image.NRGBA{}
+	cacheDark := map[int]*image.NRGBA{}
+	cacheTinted := map[int]*image.NRGBA{}
+	entries := ""
+	for _, s := range slots {
+		if cacheLight[s.px] == nil {
+			cacheLight[s.px] = renderIcon(s.px, shapeSquircle, 1.0, offX, 0.015)
+			cacheDark[s.px] = renderDarkIcon(s.px, 1.0, offX, 0.015)
+			cacheTinted[s.px] = renderTintedIcon(s.px, 0.92, offX*0.92, 0.015)
+		}
+		lightName := fmt.Sprintf("icon_%s_%s.png", s.pt, s.scale)
+		darkName := fmt.Sprintf("icon_dark_%s_%s.png", s.pt, s.scale)
+		tintedName := fmt.Sprintf("icon_tinted_%s_%s.png", s.pt, s.scale)
+		writePNG(filepath.Join(appIconSet, lightName), cacheLight[s.px])
+		writePNG(filepath.Join(appIconSet, darkName), cacheDark[s.px])
+		writePNG(filepath.Join(appIconSet, tintedName), cacheTinted[s.px])
+		entries += fmt.Sprintf(`    {
+      "filename" : %q,
+      "idiom" : "mac",
+      "scale" : %q,
+      "size" : %q
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "dark"
+        }
+      ],
+      "filename" : %q,
+      "idiom" : "mac",
+      "scale" : %q,
+      "size" : %q
+    },
+    {
+      "appearances" : [
+        {
+          "appearance" : "luminosity",
+          "value" : "tinted"
+        }
+      ],
+      "filename" : %q,
+      "idiom" : "mac",
+      "scale" : %q,
+      "size" : %q
+    },
+`, lightName, s.scale, s.pt, darkName, s.scale, s.pt, tintedName, s.scale, s.pt)
+	}
+	entries = entries[:len(entries)-2] + "\n"
+	contentsJSON := fmt.Sprintf("{\n  \"images\" : [\n%s  ],\n  \"info\" : {\n    \"author\" : \"xcode\",\n    \"version\" : 1\n  }\n}\n", entries)
+	if err := os.WriteFile(filepath.Join(appIconSet, "Contents.json"), []byte(contentsJSON), 0o644); err != nil {
+		panic(err)
+	}
+	fmt.Println("generated assets/macos/AppIcon.xcassets (Light / Dark / Tinted)")
 }
