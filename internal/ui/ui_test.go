@@ -1211,6 +1211,9 @@ func probeButtonBox(a *App, r *input.Router, now *time.Time, w, h int, clk *widg
 }
 
 func TestWindowControlsLockedAcrossRoutesAndNowPlaying(t *testing.T) {
+	if !platformShowDesktopWindowControls() {
+		t.Skip("custom desktop window controls are disabled on this platform")
+	}
 	a := newHeadlessTestApp()
 	a.snap.User = &protocol.UserProfile{UserID: 7, Nickname: "Tester"}
 	pl := protocol.Playlist{ID: 12, Name: "PL", Creator: "Tester"}
@@ -1737,12 +1740,22 @@ func TestTopBar860dpLargeFontLoggedInNoOverflow(t *testing.T) {
 
 	var fr input.Router
 	renderTestFrameSize(a, &fr, now, 860, 580)
-	closeBox := probeButtonBox(a, &fr, &now, 860, 580, &a.btnWinClose)
-	if closeBox.Empty() {
-		t.Fatalf("expected btnWinClose to have non-empty hit box at 860x580")
-	}
-	if closeBox.Max.X > 860 {
-		t.Fatalf("expected btnWinClose to fit inside 860px width, got Max.X=%d (box=%v)", closeBox.Max.X, closeBox)
+	if platformShowDesktopWindowControls() {
+		closeBox := probeButtonBox(a, &fr, &now, 860, 580, &a.btnWinClose)
+		if closeBox.Empty() {
+			t.Fatalf("expected btnWinClose to have non-empty hit box at 860x580")
+		}
+		if closeBox.Max.X > 860 {
+			t.Fatalf("expected btnWinClose to fit inside 860px width, got Max.X=%d (box=%v)", closeBox.Max.X, closeBox)
+		}
+	} else {
+		settingsBox := probeButtonBox(a, &fr, &now, 860, 580, &a.btnTopSettings)
+		if settingsBox.Empty() {
+			t.Fatalf("expected btnTopSettings to have non-empty hit box at 860x580")
+		}
+		if settingsBox.Max.X > 860 {
+			t.Fatalf("expected btnTopSettings to fit inside 860px width, got Max.X=%d (box=%v)", settingsBox.Max.X, settingsBox)
+		}
 	}
 }
 
@@ -3262,22 +3275,24 @@ func TestEnterMiniModeAndOpenRouteSettings(t *testing.T) {
 	var r input.Router
 	now := time.Now()
 	renderTestFrame(a, &r, now)
-	if a.widgetAnims[&a.btnTopMiniMode] == nil {
-		t.Fatalf("expected btnTopMiniMode to render in top bar")
-	}
+	if platformShowDesktopWindowControls() {
+		if a.widgetAnims[&a.btnTopMiniMode] == nil {
+			t.Fatalf("expected btnTopMiniMode to render in top bar")
+		}
 
-	a.btnTopMiniMode.Click()
-	now = now.Add(16 * time.Millisecond)
-	renderTestFrame(a, &r, now)
+		a.btnTopMiniMode.Click()
+		now = now.Add(16 * time.Millisecond)
+		renderTestFrame(a, &r, now)
 
-	if !closed.Load() {
-		t.Fatalf("expected clicking btnTopMiniMode to trigger system.ActionClose")
-	}
-	mu.Lock()
-	gotReqs := append([]protocol.ControlRequest(nil), reqs...)
-	mu.Unlock()
-	if len(gotReqs) < 2 || gotReqs[0].Action != "lyric_enabled" || gotReqs[len(gotReqs)-1].Action != "enter_mini_mode" {
-		t.Fatalf("expected lyric_enabled restore followed by enter_mini_mode, got %+v", gotReqs)
+		if !closed.Load() {
+			t.Fatalf("expected clicking btnTopMiniMode to trigger system.ActionClose")
+		}
+		mu.Lock()
+		gotReqs := append([]protocol.ControlRequest(nil), reqs...)
+		mu.Unlock()
+		if len(gotReqs) < 2 || gotReqs[0].Action != "lyric_enabled" || gotReqs[len(gotReqs)-1].Action != "enter_mini_mode" {
+			t.Fatalf("expected lyric_enabled restore followed by enter_mini_mode, got %+v", gotReqs)
+		}
 	}
 
 	// 3. OpenRouteSeq in applySnapshot navigates to settings and closes NowPlaying + QueueDrawer.
