@@ -181,10 +181,7 @@ int mf_fonts_resolve(const char *family, int weight,
         int ok = mf_extract_font_info(regFont, reg_path, reg_path_cap, reg_ps, reg_ps_len);
         if (ok) {
             int targetBold = (weight >= 650) ? 900 : 700;
-            CTFontRef boldFont = CTFontCreateCopyWithSymbolicTraits(regFont, 16.0, NULL, kCTFontBoldTrait, kCTFontBoldTrait);
-            if (!boldFont) {
-                boldFont = mf_create_ctfont(nsFam, targetBold);
-            }
+            CTFontRef boldFont = mf_create_ctfont(nsFam, targetBold);
             if (boldFont) {
                 mf_extract_font_info(boldFont, bold_path, bold_path_cap, bold_ps, bold_ps_len);
                 CFRelease(boldFont);

@@ -1329,6 +1329,7 @@ func TestShellStateQueueReuseAndTickPlayingInMiniMode(t *testing.T) {
 	}
 	svc.resumePosMs = 6000
 	svc.cfg.Lyric.Enabled = false
+	svc.cfg.Lyric.MenuBarEnabled = false
 	svc.miniMode = false
 	svc.mu.Unlock()
 

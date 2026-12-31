@@ -100,6 +100,12 @@ func ResolveFontFilesForWeight(family string, baseWeight int) (regPath string, r
 	return rp, ri, bp, bi, true
 }
 
+// FindTTCFaceIndex inspects SFNT name tables inside a .ttc file to locate the exact face matching
+// postScriptName (nameID 6) or family (nameID 1/16) so SC variants are selected cleanly.
+func FindTTCFaceIndex(path, postScriptName, family string) int {
+	return findTTCFaceIndex(path, postScriptName, family)
+}
+
 // findTTCFaceIndex inspects SFNT name tables inside a .ttc file to locate the exact face matching
 // postScriptName (nameID 6) or family (nameID 1/16) so SC variants are selected cleanly.
 func findTTCFaceIndex(path, postScriptName, family string) int {

@@ -212,6 +212,15 @@ func samePath(a, b string) bool {
 	if runtime.GOOS == "windows" {
 		return strings.EqualFold(ca, cb)
 	}
+	if ca == cb {
+		return true
+	}
+	if ra, err := filepath.EvalSymlinks(ca); err == nil {
+		ca = filepath.Clean(ra)
+	}
+	if rb, err := filepath.EvalSymlinks(cb); err == nil {
+		cb = filepath.Clean(rb)
+	}
 	return ca == cb
 }
 
