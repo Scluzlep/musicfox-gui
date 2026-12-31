@@ -8,7 +8,7 @@ VERSION="${1:-}"
 GOARCH_ARG="${2:-all}"
 
 if [[ -z "$VERSION" ]]; then
-  APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
+  APP_VER="$(sed -En 's/.*var[[:space:]]+AppVersion[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' internal/config/version.go | head -n1)"
   VERSION="v${APP_VER:-3.1.0}"
 fi
 if [[ "$VERSION" != v* ]]; then

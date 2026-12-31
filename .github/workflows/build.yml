@@ -332,7 +332,7 @@ jobs:
           elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
             VER="${{ github.ref_name }}"
           else
-            APP_VER="$(sed -n 's/.*var[[:space:]]\+AppVersion[[:space:]]*=[[:space:]]*"\([^"]\+\)".*/\1/p' internal/config/version.go | head -n1)"
+            APP_VER="$(sed -En 's/.*var[[:space:]]+AppVersion[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' internal/config/version.go | head -n1)"
             VER="v${APP_VER:-3.1.0}"
           fi
           bash scripts/build_macos_packages.sh "$VER" all
