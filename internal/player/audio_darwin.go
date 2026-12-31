@@ -397,15 +397,22 @@ func coreAudioRingRoundTrip(capFrames uint32, src []float32) ([]float32, bool, b
 		return nil, locked, true
 	}
 	frames := uint32(len(src) / 2)
+	byteLen := len(src) * 4
+	cBuf := C.malloc(C.size_t(byteLen))
+	if cBuf == nil {
+		return nil, locked, false
+	}
+	defer C.free(cBuf)
 	C.mfWrite(out, (*C.float)(unsafe.Pointer(&src[0])), C.uint32_t(frames))
-	dst := make([]float32, len(src))
 	var abl C.AudioBufferList
 	abl.mNumberBuffers = 1
 	abl.mBuffers[0].mNumberChannels = 2
-	abl.mBuffers[0].mDataByteSize = C.UInt32(len(dst) * 4)
-	abl.mBuffers[0].mData = unsafe.Pointer(&dst[0])
+	abl.mBuffers[0].mDataByteSize = C.UInt32(byteLen)
+	abl.mBuffers[0].mData = cBuf
 	if C.mfRender(unsafe.Pointer(out), nil, nil, 0, C.UInt32(frames), &abl) != C.noErr {
 		return nil, locked, false
 	}
+	dst := make([]float32, len(src))
+	copy(dst, unsafe.Slice((*float32)(cBuf), len(src)))
 	return dst, locked, true
 }
