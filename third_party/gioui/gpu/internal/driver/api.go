@@ -27,10 +27,13 @@ type Direct3D11RenderTarget struct {
 }
 
 type MetalRenderTarget struct {
-	// WaitForCompletion synchronizes the render command buffer before presentation.
-	WaitForCompletion bool
 	// Texture is a MTLTexture.
 	Texture uintptr
+	// Drawable is an optional MTLDrawable borrowed through EndFrame.
+	// Leave it zero for offscreen targets and caller-managed presentation.
+	Drawable uintptr
+	// PresentsWithTransaction must match the drawable's CAMetalLayer.
+	PresentsWithTransaction bool
 }
 
 type VulkanRenderTarget struct {

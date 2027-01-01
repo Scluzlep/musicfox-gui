@@ -54,30 +54,6 @@ static CFTypeRef drawableTexture(CFTypeRef drawableRef) {
 	}
 }
 
-static void setTransactionMode(CFTypeRef layerRef, int enabled) {
-	@autoreleasepool {
-		CAMetalLayer *layer = (__bridge CAMetalLayer *)layerRef;
-		layer.presentsWithTransaction = enabled != 0;
-		NSLog(@"MusicFox Metal presentsWithTransaction=%d", enabled);
-	}
-}
-
-static void presentDrawable(CFTypeRef queueRef, CFTypeRef drawableRef, int direct) {
-	@autoreleasepool {
-		id<MTLDrawable> drawable = (__bridge id<MTLDrawable>)drawableRef;
-		id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queueRef;
-		id<MTLCommandBuffer> cmdBuffer = [queue commandBuffer];
-		if (direct) {
-			[cmdBuffer presentDrawable:drawable];
-			[cmdBuffer commit];
-			return;
-		}
-		[cmdBuffer commit];
-		[cmdBuffer waitUntilScheduled];
-		[drawable present];
-	}
-}
-
 static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 	@autoreleasepool {
 		id<MTLDevice> dev = (__bridge id<MTLDevice>)devRef;
@@ -88,14 +64,13 @@ static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 import "C"
 
 type mtlContext struct {
-	waitForFrame func() bool
-	direct       C.int
-	dev          C.CFTypeRef
-	view         C.CFTypeRef
-	layer        C.CFTypeRef
-	queue        C.CFTypeRef
-	drawable     C.CFTypeRef
-	texture      C.CFTypeRef
+	transaction bool
+	dev         C.CFTypeRef
+	view        C.CFTypeRef
+	layer       C.CFTypeRef
+	queue       C.CFTypeRef
+	drawable    C.CFTypeRef
+	texture     C.CFTypeRef
 }
 
 func newMtlContext(w *window) (*mtlContext, error) {
@@ -116,28 +91,19 @@ func newMtlContext(w *window) (*mtlContext, error) {
 		return nil, errors.New("metal: [MTLDevice newCommandQueue] failed")
 	}
 	C.setupLayer(layer, dev)
-	c := &mtlContext{
-		dev:          dev,
-		waitForFrame: metalFramePolicy(w, dev),
-		view:         view,
-		layer:        layer,
-		queue:        queue,
-	}
-	// Use one presentation mode for the lifetime of this layer. Switching
-	// modes on entry to fullscreen can expose a stale transaction-backed
-	// surface when AppKit composites the menu bar. Only the GPU wait varies.
-	if c.waitForFrame != nil {
-		C.setTransactionMode(layer, 0)
-		c.direct = 1
-	}
-	return c, nil
+	return &mtlContext{
+		dev:         dev,
+		transaction: configureMetalPresentation(layer, dev),
+		view:        view,
+		layer:       layer,
+		queue:       queue,
+	}, nil
 }
 
 func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 	if c.drawable != 0 || c.texture != 0 {
 		return nil, errors.New("metal:a previous RenderTarget wasn't Presented")
 	}
-	syncFrame := c.waitForFrame != nil && c.waitForFrame()
 	c.drawable = C.nextDrawable(c.layer)
 	if c.drawable == 0 {
 		return nil, errors.New("metal: [CAMetalLayer nextDrawable] failed")
@@ -147,8 +113,9 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 		return nil, errors.New("metal: CADrawable.texture is nil")
 	}
 	return gpu.MetalRenderTarget{
-		Texture:           uintptr(c.texture),
-		WaitForCompletion: syncFrame,
+		Texture:                 uintptr(c.texture),
+		Drawable:                uintptr(c.drawable),
+		PresentsWithTransaction: c.transaction,
 	}, nil
 }
 
@@ -173,10 +140,11 @@ func (c *mtlContext) Release() {
 	*c = mtlContext{}
 }
 
+// EndFrame submits the drawable with the rendering commands. The context
+// owns both references until then, including on a failed or abandoned frame.
 func (c *mtlContext) Present() error {
 	C.CFRelease(c.texture)
 	c.texture = 0
-	C.presentDrawable(c.queue, c.drawable, c.direct)
 	C.CFRelease(c.drawable)
 	c.drawable = 0
 	return nil

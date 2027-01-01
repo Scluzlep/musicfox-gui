@@ -41,7 +41,7 @@ static void resizeDrawable(CFTypeRef viewRef, CFTypeRef layerRef) {
 */
 import "C"
 
-func metalFramePolicy(*window, C.CFTypeRef) func() bool { return nil }
+func configureMetalPresentation(_, _ C.CFTypeRef) bool { return true }
 
 func getMetalLayer(view C.CFTypeRef) C.CFTypeRef {
 	return C.getMetalLayer(view)

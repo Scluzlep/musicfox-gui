@@ -16,6 +16,7 @@ import (
 #cgo CFLAGS: -Werror -xobjective-c -fobjc-arc
 #cgo LDFLAGS: -framework CoreGraphics -framework Metal -framework Foundation
 
+#include <stdbool.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Metal/Metal.h>
 
@@ -54,10 +55,20 @@ static CFTypeRef queueNewBuffer(CFTypeRef queueRef) {
 	}
 }
 
-static void cmdBufferCommit(CFTypeRef cmdBufRef) {
+static void cmdBufferCommit(CFTypeRef cmdBufRef, CFTypeRef drawableRef, bool transaction) {
 	@autoreleasepool {
 		id<MTLCommandBuffer> cmdBuf = (__bridge id<MTLCommandBuffer>)cmdBufRef;
+		id<MTLDrawable> drawable = (__bridge id<MTLDrawable>)drawableRef;
+		if (drawable && !transaction) {
+			[cmdBuf presentDrawable:drawable];
+		}
 		[cmdBuf commit];
+		if (drawable && transaction) {
+			// Present inside the current Core Animation transaction, on the
+			// calling thread, once the actual render commands are scheduled.
+			[cmdBuf waitUntilScheduled];
+			[drawable present];
+		}
 	}
 }
 
@@ -430,7 +441,7 @@ type Backend struct {
 
 	cmdBuffer     C.CFTypeRef
 	lastCmdBuffer C.CFTypeRef
-	waitForFrame  bool
+	target        driver.MetalRenderTarget
 	renderEnc     C.CFTypeRef
 	computeEnc    C.CFTypeRef
 	blitEnc       C.CFTypeRef
@@ -518,13 +529,13 @@ func (b *Backend) BeginFrame(target driver.RenderTarget, clear bool, viewport im
 		C.cmdBufferWaitUntilCompleted(b.lastCmdBuffer)
 		b.stagingOff = 0
 	}
-	b.waitForFrame = false
+	b.target = driver.MetalRenderTarget{}
 	if target == nil {
 		return nil
 	}
 	switch t := target.(type) {
 	case driver.MetalRenderTarget:
-		b.waitForFrame = t.WaitForCompletion
+		b.target = t
 		texture := C.CFTypeRef(t.Texture)
 		return &Texture{texture: texture, foreign: true}
 	case *Texture:
@@ -573,16 +584,19 @@ func (b *Backend) CopyTexture(dst driver.Texture, dorig image.Point, src driver.
 }
 
 func (b *Backend) EndFrame() {
-	// Wait on the actual rendering commands, before Gio presents the drawable.
-	b.endCmdBuffer(b.waitForFrame)
+	// Only the final submission can present. Mid-frame readbacks must
+	// flush and wait without consuming the drawable.
+	target := b.target
+	b.target = driver.MetalRenderTarget{}
+	b.endCmdBuffer(false, target)
 }
 
-func (b *Backend) endCmdBuffer(wait bool) {
+func (b *Backend) endCmdBuffer(wait bool, target driver.MetalRenderTarget) {
 	b.endEncoder()
 	if b.cmdBuffer == 0 {
 		return
 	}
-	C.cmdBufferCommit(b.cmdBuffer)
+	C.cmdBufferCommit(b.cmdBuffer, C.CFTypeRef(target.Drawable), C.bool(target.PresentsWithTransaction))
 	if wait {
 		C.cmdBufferWaitUntilCompleted(b.cmdBuffer)
 	}
@@ -1078,7 +1092,7 @@ func (b *Buffer) Download(data []byte) error {
 	buf, off := b.backend.stagingBuffer(len(data))
 	enc := b.backend.startBlit()
 	C.blitEncCopyBufferToBuffer(enc, b.buffer, buf, 0, C.NSUInteger(off), C.NSUInteger(len(data)))
-	b.backend.endCmdBuffer(true)
+	b.backend.endCmdBuffer(true, driver.MetalRenderTarget{})
 	store := bufferSlice(buf, off, len(data))
 	copy(data, store)
 	return nil
@@ -1135,7 +1149,7 @@ func (t *Texture) ReadPixels(src image.Rectangle, pixels []byte, stride int) err
 	buf, off := t.backend.stagingBuffer(n)
 	enc := t.backend.startBlit()
 	C.blitEncCopyTextureToBuffer(enc, t.texture, buf, C.NSUInteger(off), C.NSUInteger(stageStride), C.NSUInteger(n), msize, orig)
-	t.backend.endCmdBuffer(true)
+	t.backend.endCmdBuffer(true, driver.MetalRenderTarget{})
 	store := bufferSlice(buf, off, n)
 	var srcOff, dstOff int
 	for y := 0; y < sz.Y; y++ {

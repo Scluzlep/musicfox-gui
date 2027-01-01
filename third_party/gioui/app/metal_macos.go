@@ -11,6 +11,8 @@ package app
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <stdlib.h>
+#include <string.h>
 
 CALayer *gio_layerFactory(BOOL presentWithTrans) {
 	@autoreleasepool {
@@ -22,16 +24,18 @@ CALayer *gio_layerFactory(BOOL presentWithTrans) {
 	}
 }
 
-static int needsFullscreenSync(CFTypeRef device) {
+static char *copyMetalDeviceName(CFTypeRef device) {
 	@autoreleasepool {
-		NSString *name = ((__bridge id<MTLDevice>)device).name.lowercaseString;
-		return [name containsString:@"adreno"] || [name containsString:@"unixnu"];
+		const char *name = ((__bridge id<MTLDevice>)device).name.UTF8String;
+		return strdup(name ?: "");
 	}
 }
 
-static void logFullscreenSync(CFTypeRef device, int enabled) {
-	@autoreleasepool {
-		NSLog(@"MusicFox Metal device=%@ fullscreenSync=%d", ((__bridge id<MTLDevice>)device).name, enabled);
+static void setMetalPresentation(CFTypeRef layerRef, int transaction) {
+	CAMetalLayer *layer = (__bridge CAMetalLayer *)layerRef;
+	layer.presentsWithTransaction = transaction != 0;
+	if (@available(macOS 10.13, *)) {
+		layer.displaySyncEnabled = YES;
 	}
 }
 
@@ -59,25 +63,35 @@ import "C"
 
 import (
 	"os"
+	"strings"
+	"unsafe"
 )
 
-// Only serialize native fullscreen frames on affected GPUs. The override
-// allows an A/B comparison without changing layouts or the window mode.
-func metalFramePolicy(w *window, device C.CFTypeRef) func() bool {
-	policy := fullscreenWaitPolicy(w, C.needsFullscreenSync(device) != 0, os.Getenv("MUSICFOX_METAL_FULLSCREEN_SYNC"))
+// Keep one presentation policy across windowed and native fullscreen frames.
+// NativeMetal needs presentDrawable: on the writer's command buffer so that
+// the driver can attach its display barrier and order the handoff itself.
+func configureMetalPresentation(layer, device C.CFTypeRef) bool {
+	name := C.copyMetalDeviceName(device)
+	defer C.free(unsafe.Pointer(name))
+	transaction := metalUsesTransaction(C.GoString(name), os.Getenv("MUSICFOX_METAL_FULLSCREEN_SYNC"))
 	var enabled C.int
-	if policy != nil {
+	if transaction {
 		enabled = 1
 	}
-	C.logFullscreenSync(device, enabled)
-	return policy
+	C.setMetalPresentation(layer, enabled)
+	return transaction
 }
 
-func fullscreenWaitPolicy(w *window, affected bool, override string) func() bool {
-	if override == "0" || (override != "1" && !affected) {
-		return nil
+func metalUsesTransaction(name, override string) bool {
+	// Preserve the existing override: 1 selects the Adreno path, 0 the system path.
+	switch override {
+	case "0":
+		return true
+	case "1":
+		return false
 	}
-	return w.metalFullscreen.Load
+	name = strings.ToLower(name)
+	return !strings.Contains(name, "adreno") && !strings.Contains(name, "unixnu") && !strings.Contains(name, "nativemetal")
 }
 
 func getMetalLayer(view C.CFTypeRef) C.CFTypeRef {

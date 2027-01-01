@@ -4,24 +4,24 @@ package app
 
 import "testing"
 
-func TestMetalFullscreenPolicy(t *testing.T) {
+func TestMetalFullscreenPresentation(t *testing.T) {
 	for _, tc := range []struct {
-		affected bool
-		override string
-		enabled  bool
+		name, override string
+		transaction    bool
 	}{
-		{true, "", true}, {false, "", false}, {true, "0", false}, {false, "1", true},
+		{"Apple M4", "", true},
+		{"AMD Radeon Pro 5500M", "", true},
+		{"Intel Iris Plus Graphics", "", true},
+		{"", "", true},
+		{"Qualcomm Adreno 740", "", false},
+		{"UniXNU", "", false},
+		{"NativeMetal V2", "", false},
+		{"ADRENO 740", "auto", false},
+		{"Adreno 740", "0", true},
+		{"Apple M4", "1", false},
 	} {
-		w := new(window)
-		policy := fullscreenWaitPolicy(w, tc.affected, tc.override)
-		for _, full := range []bool{false, true, false} {
-			w.metalFullscreen.Store(full)
-			if direct := policy != nil; direct != tc.enabled {
-				t.Fatalf("policy %+v fullscreen=%v direct=%v", tc, full, direct)
-			}
-			if got := policy != nil && policy(); got != (full && tc.enabled) {
-				t.Fatalf("policy %+v fullscreen=%v wait=%v", tc, full, got)
-			}
+		if got := metalUsesTransaction(tc.name, tc.override); got != tc.transaction {
+			t.Errorf("device %q override %q: transaction=%v, want %v", tc.name, tc.override, got, tc.transaction)
 		}
 	}
 }
