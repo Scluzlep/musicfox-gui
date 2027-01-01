@@ -1,6 +1,11 @@
-# MusicFox v3.2.3
+# MusicFox v3.2.4
 
 零 Chromium / 零 WebView2 / 原生 Go 架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.2.4 更新
+
+- 针对 UniXNU / Adreno 设备在 macOS 全屏、系统菜单栏隐藏时出现的画面撕裂，调整了 NativeMetal 的帧同步。全屏时先等 GPU 绘制完当前帧，再获取下一帧的缓冲区。
+- 绘制和呈现继续使用同一个命令缓冲区。唤出或收起菜单栏时无需切换呈现方式。窗口模式和标准 Metal 的同步策略保持不变。
 
 ## v3.2.3 更新
 
