@@ -1,6 +1,11 @@
-# MusicFox v3.2.2
+# MusicFox v3.2.3
 
 零 Chromium / 零 WebView2 / 原生 Go 架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.2.3 更新
+
+- macOS 根据显卡自动选择 Metal 呈现方式。标准 Metal 在渲染命令调度后，随当前 Core Animation 事务呈现画面。UniXNU / Adreno 的 NativeMetal 在同一个命令缓冲区内提交绘制和呈现，减少全屏切换及唤出菜单栏时出现撕裂、旧帧闪回的风险。
+- 窗口与全屏使用一致的呈现方式，保持垂直同步。保留原生全屏、歌词布局、时钟和控件自动隐藏。无需更改设置。
 
 ## v3.2.2 更新
 
