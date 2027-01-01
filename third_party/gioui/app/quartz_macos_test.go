@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"gioui.org/f32"
+	"gioui.org/font/gofont"
 	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
+	"gioui.org/text"
 )
 
 func TestQuartzFrameWithoutGPU(t *testing.T) {
@@ -75,6 +77,35 @@ func TestQuartzStrokeAndGradient(t *testing.T) {
 		img := b.pixels()
 		if img.RGBAAt(1, 5).B > 60 || img.RGBAAt(18, 5).R > 60 || img.RGBAAt(10, 0).G != 255 {
 			t.Error("unexpected stroke or gradient")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestQuartzGlyphOutline(t *testing.T) {
+	shaper := text.NewShaper(text.NoSystemFonts(), text.WithCollection(gofont.Collection()))
+	shaper.LayoutString(text.Parameters{PxPerEm: 32 << 6, MaxWidth: 120}, "Music")
+	var glyphs []text.Glyph
+	for g, ok := shaper.NextGlyph(); ok; g, ok = shaper.NextGlyph() {
+		glyphs = append(glyphs, g)
+	}
+	var frame op.Ops
+	op.Offset(image.Pt(5, 36)).Add(&frame)
+	paint.FillShape(&frame, color.NRGBA{A: 255}, clip.Outline{Path: shaper.Shape(glyphs)}.Op())
+	if err := renderBitmap(&frame, image.Pt(120, 48), func(b bitmap) error {
+		img := b.pixels()
+		ink := 0
+		for y := range 48 {
+			for x := range 120 {
+				if img.RGBAAt(x, y).R < 128 {
+					ink++
+				}
+			}
+		}
+		if ink < 150 || ink > 1800 {
+			t.Errorf("unexpected glyph coverage: %d", ink)
 		}
 		return nil
 	}); err != nil {

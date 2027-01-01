@@ -3,7 +3,7 @@
 //go:build darwin && !ios
 
 #import <AppKit/AppKit.h>
-#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/QuartzCore.h>
 
 #include "_cgo_export.h"
 
