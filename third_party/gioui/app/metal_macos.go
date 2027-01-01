@@ -10,7 +10,9 @@ package app
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #include <CoreFoundation/CoreFoundation.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -46,10 +48,19 @@ static CFTypeRef getMetalLayer(CFTypeRef viewRef) {
 	}
 }
 
-static void resizeDrawable(CFTypeRef viewRef, CFTypeRef layerRef) {
+static void refreshDrawable(CFTypeRef layerRef, bool composite) {
 	@autoreleasepool {
-		NSView *view = (__bridge NSView *)viewRef;
 		CAMetalLayer *layer = (__bridge CAMetalLayer *)layerRef;
+		// CAMetalLayer defaults to opaque. Allow Core Animation to blend
+		// NativeMetal fullscreen content even without a menu bar overlay.
+		// Gio still clears with alpha 1. Do not dim or scale the content.
+		BOOL opaque = composite ? NO : YES;
+		if (!layer.presentsWithTransaction && layer.opaque != opaque) {
+			[CATransaction begin];
+			[CATransaction setDisableActions:YES];
+			layer.opaque = opaque;
+			[CATransaction commit];
+		}
 		CGSize size = layer.bounds.size;
 		size.width *= layer.contentsScale;
 		size.height *= layer.contentsScale;
@@ -94,16 +105,19 @@ func metalUsesTransaction(name, override string) bool {
 	return !strings.Contains(name, "adreno") && !strings.Contains(name, "unixnu") && !strings.Contains(name, "nativemetal")
 }
 
-// Keep the layer policy stable even when the menu bar covers fullscreen.
-// Only NativeMetal needs the render fence before acquiring another drawable.
-func (c *mtlContext) waitForMetalFrame() bool {
-	return !c.transaction && c.window.metalFullscreen.Load()
+// The menu bar can appear without an AppKit mode change. Keep the same
+// composition and fence policy for the entire native fullscreen session.
+func (c *mtlContext) framePolicy() metalFramePolicy {
+	if !c.transaction && c.window.metalFullscreen.Load() {
+		return metalFramePolicy{composite: true, waitForCompletion: true}
+	}
+	return metalFramePolicy{}
 }
 
 func getMetalLayer(view C.CFTypeRef) C.CFTypeRef {
 	return C.getMetalLayer(view)
 }
 
-func resizeDrawable(view, layer C.CFTypeRef) {
-	C.resizeDrawable(view, layer)
+func (c *mtlContext) refreshDrawable() {
+	C.refreshDrawable(c.layer, C.bool(c.framePolicy().composite))
 }

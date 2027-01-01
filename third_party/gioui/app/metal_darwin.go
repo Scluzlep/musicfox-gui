@@ -74,6 +74,11 @@ type mtlContext struct {
 	texture     C.CFTypeRef
 }
 
+type metalFramePolicy struct {
+	composite         bool
+	waitForCompletion bool
+}
+
 func newMtlContext(w *window) (*mtlContext, error) {
 	dev := C.createMetalDevice()
 	if dev == 0 {
@@ -118,7 +123,7 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 		Texture:                 uintptr(c.texture),
 		Drawable:                uintptr(c.drawable),
 		PresentsWithTransaction: c.transaction,
-		WaitForCompletion:       c.waitForMetalFrame(),
+		WaitForCompletion:       c.framePolicy().waitForCompletion,
 	}, nil
 }
 
@@ -160,7 +165,7 @@ func (c *mtlContext) Lock() error {
 func (c *mtlContext) Unlock() {}
 
 func (c *mtlContext) Refresh() error {
-	resizeDrawable(c.view, c.layer)
+	c.refreshDrawable()
 	return nil
 }
 

@@ -24,10 +24,15 @@ func TestMetalFullscreenPresentation(t *testing.T) {
 		if c.transaction != tc.transaction {
 			t.Errorf("device %q override %q: transaction=%v, want %v", tc.name, tc.override, c.transaction, tc.transaction)
 		}
-		for _, fullscreen := range []bool{false, true, false} {
+		// Repeated fullscreen frames include showing and hiding the menu bar.
+		for _, fullscreen := range []bool{false, true, true, false, true, false} {
 			c.window.metalFullscreen.Store(fullscreen)
-			if got, want := c.waitForMetalFrame(), fullscreen && !tc.transaction; got != want {
-				t.Errorf("device %q override %q fullscreen=%v: wait=%v, want %v", tc.name, tc.override, fullscreen, got, want)
+			var want metalFramePolicy
+			if fullscreen && !tc.transaction {
+				want = metalFramePolicy{composite: true, waitForCompletion: true}
+			}
+			if got := c.framePolicy(); got != want {
+				t.Errorf("device %q override %q fullscreen=%v: policy=%+v, want %+v", tc.name, tc.override, fullscreen, got, want)
 			}
 		}
 	}
