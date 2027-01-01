@@ -12,6 +12,23 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 @interface GioAppDelegate : NSObject<NSApplicationDelegate>
 @end
 
+// AppKit normally constrains a titled fullscreen window below the camera
+// housing. Allow only our explicit full-display frame. The renderer bleeds
+// the background and reports the actual overlap as a Gio content inset.
+@interface GioWindow : NSWindow
+@property BOOL allowFullscreenBleed;
+@end
+
+@implementation GioWindow
+- (NSRect)constrainFrameRect:(NSRect)frame toScreen:(NSScreen *)screen {
+	if (self.allowFullscreenBleed && (self.styleMask & NSWindowStyleMaskFullScreen) &&
+		NSEqualRects(frame, (screen ?: self.screen).frame)) {
+		return frame;
+	}
+	return [super constrainFrameRect:frame toScreen:screen];
+}
+@end
+
 @interface GioWindowDelegate : NSObject<NSWindowDelegate>
 @end
 
@@ -57,11 +74,12 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 	[window.contentView setNeedsDisplay:YES];
 }
 - (void)windowWillExitFullScreen:(NSNotification *)notification {
-	NSWindow *window = notification.object;
+	GioWindow *window = notification.object;
+	window.allowFullscreenBleed = NO;
 	[window.contentView setNeedsDisplay:YES];
 }
 
-- (void)syncFullscreenView:(NSWindow *)window entered:(BOOL)entered {
+- (void)syncFullscreenView:(GioWindow *)window entered:(BOOL)entered {
 	GioView *view = (GioView *)window.contentView;
 	NSScreen *screen = window.screen;
 	CGFloat safeTop = 0;
@@ -69,12 +87,14 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 	if (entered && safeTop > 0 && (window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
 		NSRect frame = window.frame, display = screen.frame;
 		CGFloat gap = NSMaxY(display) - NSMaxY(frame);
+		CGFloat bar = MAX(NSApp.mainMenu.menuBarHeight, NSMaxY(display)-NSMaxY(screen.visibleFrame));
 		// AppKit can still position the window below the camera strip after
 		// accepting the requested content size. Only fill that specific gap.
 		if (fabs(NSMinX(frame)-NSMinX(display)) < 1 && fabs(NSMaxX(frame)-NSMaxX(display)) < 1 &&
 			fabs(NSMinY(frame)-NSMinY(display)) < 1 && gap > 0 &&
-			gap <= MAX(safeTop, NSApp.mainMenu.menuBarHeight) + 1 &&
+			gap <= MAX(safeTop, bar) + 1 &&
 			window.maxFullScreenContentSize.height >= display.size.height) {
+			window.allowFullscreenBleed = YES;
 			[window setFrame:display display:NO];
 		}
 	}
@@ -96,7 +116,15 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 		NSStringFromRect(view.bounds), NSStringFromRect(layer.bounds), layer.contentsScale, NSStringFromSize(drawable));
 }
 - (void)windowDidEnterFullScreen:(NSNotification *)notification {
-	[self syncFullscreenView:notification.object entered:YES];
+	// WindowServer may still apply the safe frame after the did-enter
+	// callback. Wait for AppKit to finish its current transition transaction.
+	__weak GioWindow *window = notification.object;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		GioWindow *win = window;
+		if (win.isVisible && (win.styleMask & NSWindowStyleMaskFullScreen)) {
+			[self syncFullscreenView:win entered:YES];
+		}
+	});
 }
 - (void)windowDidExitFullScreen:(NSNotification *)notification {
 	[self syncFullscreenView:notification.object entered:NO];
@@ -447,7 +475,7 @@ CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height) {
 			NSMiniaturizableWindowMask |
 			NSClosableWindowMask;
 
-		NSWindow* window = [[NSWindow alloc] initWithContentRect:rect
+		NSWindow* window = [[GioWindow alloc] initWithContentRect:rect
 													   styleMask:styleMask
 														 backing:NSBackingStoreBuffered
 														   defer:NO];
