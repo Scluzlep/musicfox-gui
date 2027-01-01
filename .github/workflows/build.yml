@@ -314,6 +314,11 @@ jobs:
           MUSICFOX_REQUIRE_NATIVE_BASS_TESTS: '1'
         run: go test -timeout 3m -v -count=1 ./assets ./cmd/... ./internal/...
 
+      - name: Test macOS software rendering and fullscreen policy
+        env:
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
+        run: go test -v -count=1 -run 'Test(Quartz|MetalFullscreen|Fullscreen)' gioui.org/app
+
       - name: Import optional Apple Developer ID certificate
         id: apple_cert
         if: env.APPLE_CERTIFICATE != '' && env.APPLE_CERTIFICATE_PASSWORD != ''

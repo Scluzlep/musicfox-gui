@@ -46,6 +46,8 @@ type Window struct {
 
 	ctx context
 	gpu gpu.GPU
+	// A platform bitmap renderer can bypass GPU creation entirely.
+	softwareFrame func(*op.Ops, image.Point) error
 	// timer tracks the delayed invalidate goroutine.
 	timer struct {
 		// quit is shuts down the goroutine.
@@ -139,6 +141,13 @@ func (w *Window) validateAndProcess(size image.Point, sync bool, frame *op.Ops, 
 		}
 	}
 	defer signal()
+	if w.softwareFrame != nil {
+		if err := w.softwareFrame(frame, size); err != nil {
+			return err
+		}
+		w.queue.Frame(frame)
+		return nil
+	}
 	for {
 		if w.gpu == nil && !w.nocontext {
 			var err error
@@ -650,6 +659,7 @@ func (w *Window) processEvent(e event.Event) bool {
 			e2.Err = w.gpuErr
 		}
 		w.destroyGPU()
+		w.softwareFrame = nil
 		w.invMu.Lock()
 		w.mayInvalidate = false
 		w.driver = nil

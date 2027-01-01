@@ -17,6 +17,7 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
 @interface GioView : NSView <CALayerDelegate,NSTextInputClient>
 @property uintptr_t handle;
 @property BOOL presentWithTrans;
+@property BOOL software;
 @end
 
 @implementation GioWindowDelegate
@@ -93,7 +94,13 @@ static void handleMouse(GioView *view, NSEvent *event, int typ, CGFloat dx, CGFl
 	gio_onDraw(self.handle);
 }
 - (CALayer *)makeBackingLayer {
-	CALayer *layer = gio_layerFactory(self.presentWithTrans);
+	CALayer *layer = self.software ? [CALayer layer] : gio_layerFactory(self.presentWithTrans);
+	if (self.software) {
+		layer.opaque = YES;
+		layer.needsDisplayOnBoundsChange = YES;
+		layer.autoresizingMask = kCALayerHeightSizable | kCALayerWidthSizable;
+		NSLog(@"MusicFox renderer=CPU (CoreGraphics bitmap) layer=%@", layer.class);
+	}
 	layer.delegate = self;
 	return layer;
 }
@@ -396,11 +403,12 @@ CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height) {
 	}
 }
 
-CFTypeRef gio_createView(int presentWithTrans) {
+CFTypeRef gio_createView(int presentWithTrans, int software) {
 	@autoreleasepool {
 		NSRect frame = NSMakeRect(0, 0, 0, 0);
 		GioView* view = [[GioView alloc] initWithFrame:frame];
 		view.presentWithTrans = presentWithTrans ? YES : NO;
+		view.software = software != 0;
 		view.wantsLayer = YES;
 		view.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
 

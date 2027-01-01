@@ -8,6 +8,7 @@ import (
 	"errors"
 	"image"
 	"io"
+	"os"
 	"runtime"
 	"runtime/cgo"
 	"strings"
@@ -41,7 +42,7 @@ import (
 
 __attribute__ ((visibility ("hidden"))) void gio_main(void);
 __attribute__ ((visibility ("hidden"))) void gio_init(void);
-__attribute__ ((visibility ("hidden"))) CFTypeRef gio_createView(int presentWithTrans);
+__attribute__ ((visibility ("hidden"))) CFTypeRef gio_createView(int presentWithTrans, int software);
 __attribute__ ((visibility ("hidden"))) CFTypeRef gio_createWindow(CFTypeRef viewRef, CGFloat width, CGFloat height);
 __attribute__ ((visibility ("hidden"))) void gio_viewSetHandle(CFTypeRef viewRef, uintptr_t handle);
 
@@ -1043,7 +1044,11 @@ func newWindow(win *callbacks, options []Option) {
 		res <- struct{}{}
 		var cnf Config
 		cnf.apply(unit.Metric{}, options)
-		if err := w.init(cnf.CustomRenderer); err != nil {
+		software := !cnf.CustomRenderer && os.Getenv("MUSICFOX_RENDERER") == "software"
+		if software {
+			win.w.softwareFrame = w.drawSoftware
+		}
+		if err := w.init(cnf.CustomRenderer, software); err != nil {
 			w.ProcessEvent(DestroyEvent{Err: err})
 			return
 		}
@@ -1064,12 +1069,16 @@ func newWindow(win *callbacks, options []Option) {
 	<-res
 }
 
-func (w *window) init(customRenderer bool) error {
+func (w *window) init(customRenderer, useSoftware bool) error {
 	presentWithTrans := 1
 	if customRenderer {
 		presentWithTrans = 0
 	}
-	view := C.gio_createView(C.int(presentWithTrans))
+	var software C.int
+	if useSoftware {
+		software = 1
+	}
+	view := C.gio_createView(C.int(presentWithTrans), software)
 	if view == 0 {
 		return errors.New("newOSWindow: failed to create view")
 	}

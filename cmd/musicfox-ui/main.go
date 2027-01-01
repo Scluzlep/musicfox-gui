@@ -28,6 +28,10 @@ func main() {
 			_ = os.Setenv("LIBGL_ALWAYS_SOFTWARE", "1")
 		}
 	}
+	if runtime.GOOS == "darwin" && !cfg.DisableHWAccel {
+		// Restarting the UI inherits the previous process's software override.
+		_ = os.Unsetenv("MUSICFOX_RENDERER")
+	}
 	if cfg.ProxyMode != "system" {
 		_ = os.Setenv("MUSICFOX_PROXY_MODE", "direct")
 	} else {

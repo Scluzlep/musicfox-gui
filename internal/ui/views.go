@@ -2325,7 +2325,15 @@ func (a *App) layoutSettingsView(gtx layout.Context, v frameView) layout.Dimensi
 					genRows = append(genRows,
 						layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return a.settingsRow(gtx, v.pal, "硬件加速", func(gtx layout.Context) layout.Dimensions {
+							label := "硬件加速"
+								if runtime.GOOS == "darwin" {
+									if v.bootDisableHWAccel {
+										label += "（当前 CPU）"
+									} else {
+										label += "（当前 Metal）"
+									}
+								}
+								return a.settingsRow(gtx, v.pal, label, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return a.segOptionButton(gtx, v.pal, &a.btnHWAccelOn, "开启", !snap.DisableHWAccel, func() {
