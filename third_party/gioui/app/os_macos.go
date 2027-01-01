@@ -90,6 +90,24 @@ static CGFloat getViewBackingScale(CFTypeRef viewRef) {
 	}
 }
 
+// Only inset controls to the extent the view actually overlaps the sensor
+// housing. Some versions of AppKit already exclude the entire menu bar.
+static CGFloat fullscreenTopInset(CFTypeRef viewRef) {
+	@autoreleasepool {
+		NSView *view = (__bridge NSView *)viewRef;
+		NSWindow *win = view.window;
+		NSScreen *screen = win.screen;
+		if (@available(macOS 12.0, *)) {
+			CGFloat top = screen.safeAreaInsets.top;
+			if (top <= 0) return 0;
+			NSRect rect = [win convertRectToScreen:[view convertRect:view.bounds toView:nil]];
+			CGFloat gap = MAX(0, NSMaxY(screen.frame) - NSMaxY(rect));
+			return MAX(0, top - gap);
+		}
+		return 0;
+	}
+}
+
 static void setNeedsDisplay(CFTypeRef viewRef) {
 	@autoreleasepool {
 		NSView *view = (__bridge NSView *)viewRef;
@@ -450,6 +468,12 @@ func (w *window) Configure(options []Option) {
 
 	mask := C.getWindowStyleMask(window)
 	fullscreen := mask&C.NSWindowStyleMaskFullScreen != 0
+	// AppKit owns the style mask and restore frame during native transitions.
+	// Never write the pre-transition mask or fullscreen size back afterwards.
+	if fullscreen && (cnf.Mode == Windowed || cnf.Mode == Maximized) {
+		C.toggleFullScreen(window)
+		return
+	}
 	switch cnf.Mode {
 	case Fullscreen:
 		if C.isWindowMiniaturized(window) != 0 {
@@ -458,14 +482,12 @@ func (w *window) Configure(options []Option) {
 		if !fullscreen {
 			C.toggleFullScreen(window)
 		}
+		return
 	case Minimized:
 		C.hideWindow(window)
 	case Maximized:
 		if C.isWindowMiniaturized(window) != 0 {
 			C.unhideWindow(window)
-		}
-		if fullscreen {
-			C.toggleFullScreen(window)
 		}
 		w.setTitle(cnf.Title)
 		if C.isWindowZoomed(window) == 0 {
@@ -474,9 +496,6 @@ func (w *window) Configure(options []Option) {
 	case Windowed:
 		if C.isWindowMiniaturized(window) != 0 {
 			C.unhideWindow(window)
-		}
-		if fullscreen {
-			C.toggleFullScreen(window)
 		}
 		w.setTitle(cnf.Title)
 		w.config.Size = cnf.Size
@@ -940,11 +959,16 @@ func (w *window) draw() {
 		return
 	}
 	cfg := configFor(w.scale)
+	var insets Insets
+	if w.config.Mode == Fullscreen {
+		insets.Top = unit.Dp(C.fullscreenTopInset(w.view))
+	}
 	w.ProcessEvent(frameEvent{
 		FrameEvent: FrameEvent{
 			Now:    time.Now(),
 			Size:   sz,
 			Metric: cfg,
+			Insets: insets,
 		},
 		Sync: true,
 	})

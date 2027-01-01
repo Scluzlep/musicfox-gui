@@ -54,10 +54,6 @@ static CFTypeRef drawableTexture(CFTypeRef drawableRef) {
 	}
 }
 
-static int transactionMode(CFTypeRef layerRef) {
-	return ((__bridge CAMetalLayer *)layerRef).presentsWithTransaction;
-}
-
 static void setTransactionMode(CFTypeRef layerRef, int enabled) {
 	@autoreleasepool {
 		CAMetalLayer *layer = (__bridge CAMetalLayer *)layerRef;
@@ -92,15 +88,14 @@ static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 import "C"
 
 type mtlContext struct {
-	waitForFrame        func() bool
-	originalTransaction C.int
-	direct              C.int
-	dev                 C.CFTypeRef
-	view                C.CFTypeRef
-	layer               C.CFTypeRef
-	queue               C.CFTypeRef
-	drawable            C.CFTypeRef
-	texture             C.CFTypeRef
+	waitForFrame func() bool
+	direct       C.int
+	dev          C.CFTypeRef
+	view         C.CFTypeRef
+	layer        C.CFTypeRef
+	queue        C.CFTypeRef
+	drawable     C.CFTypeRef
+	texture      C.CFTypeRef
 }
 
 func newMtlContext(w *window) (*mtlContext, error) {
@@ -122,12 +117,18 @@ func newMtlContext(w *window) (*mtlContext, error) {
 	}
 	C.setupLayer(layer, dev)
 	c := &mtlContext{
-		dev:                 dev,
-		waitForFrame:        metalFramePolicy(w, dev),
-		originalTransaction: C.transactionMode(layer),
-		view:                view,
-		layer:               layer,
-		queue:               queue,
+		dev:          dev,
+		waitForFrame: metalFramePolicy(w, dev),
+		view:         view,
+		layer:        layer,
+		queue:        queue,
+	}
+	// Use one presentation mode for the lifetime of this layer. Switching
+	// modes on entry to fullscreen can expose a stale transaction-backed
+	// surface when AppKit composites the menu bar. Only the GPU wait varies.
+	if c.waitForFrame != nil {
+		C.setTransactionMode(layer, 0)
+		c.direct = 1
 	}
 	return c, nil
 }
@@ -136,21 +137,7 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 	if c.drawable != 0 || c.texture != 0 {
 		return nil, errors.New("metal:a previous RenderTarget wasn't Presented")
 	}
-	// Snapshot once so the same frame uses one presentation mode even
-	// during an AppKit fullscreen transition.
 	syncFrame := c.waitForFrame != nil && c.waitForFrame()
-	var direct C.int
-	if syncFrame {
-		direct = 1
-	}
-	if direct != c.direct {
-		mode := c.originalTransaction
-		if syncFrame {
-			mode = 0
-		}
-		C.setTransactionMode(c.layer, mode)
-		c.direct = direct
-	}
 	c.drawable = C.nextDrawable(c.layer)
 	if c.drawable == 0 {
 		return nil, errors.New("metal: [CAMetalLayer nextDrawable] failed")

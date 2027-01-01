@@ -3,6 +3,7 @@
 //go:build darwin && !ios
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 
 #include "_cgo_export.h"
 
@@ -35,15 +36,70 @@ __attribute__ ((visibility ("hidden"))) CALayer *gio_layerFactory(BOOL presentWi
   GioView *view = (GioView *)window.contentView;
 	gio_onDraw(view.handle);
 }
+// Limit expansion to the menu-bar strip on a single untiled display.
+// Never resize a split-view tile or a window with a smaller content limit.
+- (NSSize)window:(NSWindow *)window willUseFullScreenContentSize:(NSSize)proposed {
+	NSScreen *screen = window.screen;
+	NSSize size = screen.frame.size;
+	CGFloat gap = size.height - proposed.height;
+	CGFloat menu = NSMaxY(screen.frame) - NSMaxY(screen.visibleFrame);
+	if ((window.styleMask & NSWindowStyleMaskFullSizeContentView) &&
+		fabs(size.width - proposed.width) < 1 && gap > 0 &&
+		gap <= MAX(menu, NSApp.mainMenu.menuBarHeight) + 1 &&
+		window.maxFullScreenContentSize.height >= size.height) {
+		return size;
+	}
+	return proposed;
+}
+
 - (void)windowWillEnterFullScreen:(NSNotification *)notification {
-	NSWindow *window = (NSWindow *)[notification object];
-  GioView *view = (GioView *)window.contentView;
-	gio_onDraw(view.handle);
+	NSWindow *window = notification.object;
+	[window.contentView setNeedsDisplay:YES];
 }
 - (void)windowWillExitFullScreen:(NSNotification *)notification {
-	NSWindow *window = (NSWindow *)[notification object];
-  GioView *view = (GioView *)window.contentView;
-	gio_onDraw(view.handle);
+	NSWindow *window = notification.object;
+	[window.contentView setNeedsDisplay:YES];
+}
+
+- (void)syncFullscreenView:(NSWindow *)window entered:(BOOL)entered {
+	GioView *view = (GioView *)window.contentView;
+	NSScreen *screen = window.screen;
+	CGFloat safeTop = 0;
+	if (@available(macOS 12.0, *)) safeTop = screen.safeAreaInsets.top;
+	if (entered && safeTop > 0 && (window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
+		NSRect frame = window.frame, display = screen.frame;
+		CGFloat gap = NSMaxY(display) - NSMaxY(frame);
+		// AppKit can still position the window below the camera strip after
+		// accepting the requested content size. Only fill that specific gap.
+		if (fabs(NSMinX(frame)-NSMinX(display)) < 1 && fabs(NSMaxX(frame)-NSMaxX(display)) < 1 &&
+			fabs(NSMinY(frame)-NSMinY(display)) < 1 && gap > 0 &&
+			gap <= MAX(safeTop, NSApp.mainMenu.menuBarHeight) + 1 &&
+			window.maxFullScreenContentSize.height >= display.size.height) {
+			[window setFrame:display display:NO];
+		}
+	}
+	[view layoutSubtreeIfNeeded];
+	CALayer *layer = view.layer;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	layer.contentsScale = window.backingScaleFactor;
+	if (!CGSizeEqualToSize(layer.bounds.size, view.bounds.size)) {
+		layer.frame = view.frame;
+	}
+	[CATransaction commit];
+	[view setNeedsDisplay:YES];
+	[view displayIfNeeded];
+	CGSize drawable = CGSizeZero;
+	if ([layer isKindOfClass:[CAMetalLayer class]]) drawable = ((CAMetalLayer *)layer).drawableSize;
+	NSLog(@"MusicFox fullscreen=%d screen=%@ safeTop=%.1f window=%@ view=%@ layer=%@ scale=%.1f drawable=%@",
+		entered, NSStringFromRect(screen.frame), safeTop, NSStringFromRect(window.frame),
+		NSStringFromRect(view.bounds), NSStringFromRect(layer.bounds), layer.contentsScale, NSStringFromSize(drawable));
+}
+- (void)windowDidEnterFullScreen:(NSNotification *)notification {
+	[self syncFullscreenView:notification.object entered:YES];
+}
+- (void)windowDidExitFullScreen:(NSNotification *)notification {
+	[self syncFullscreenView:notification.object entered:NO];
 }
 - (void)windowDidChangeScreen:(NSNotification *)notification {
 	NSWindow *window = (NSWindow *)[notification object];

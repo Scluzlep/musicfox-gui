@@ -49,7 +49,9 @@ static void resizeDrawable(CFTypeRef viewRef, CFTypeRef layerRef) {
 		CGSize size = layer.bounds.size;
 		size.width *= layer.contentsScale;
 		size.height *= layer.contentsScale;
-		layer.drawableSize = size;
+		if (size.width > 0 && size.height > 0 && !CGSizeEqualToSize(layer.drawableSize, size)) {
+			layer.drawableSize = size;
+		}
 	}
 }
 */

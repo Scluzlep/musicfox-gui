@@ -16,6 +16,9 @@ func TestMetalFullscreenPolicy(t *testing.T) {
 		policy := fullscreenWaitPolicy(w, tc.affected, tc.override)
 		for _, full := range []bool{false, true, false} {
 			w.metalFullscreen.Store(full)
+			if direct := policy != nil; direct != tc.enabled {
+				t.Fatalf("policy %+v fullscreen=%v direct=%v", tc, full, direct)
+			}
 			if got := policy != nil && policy(); got != (full && tc.enabled) {
 				t.Fatalf("policy %+v fullscreen=%v wait=%v", tc, full, got)
 			}
