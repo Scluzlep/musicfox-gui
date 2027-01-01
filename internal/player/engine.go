@@ -2086,6 +2086,7 @@ type progressiveFile struct {
 	closed             bool
 	deferComplete      bool
 	completePending    bool
+	commitDisabled     bool
 	nonBlocking        atomic.Bool
 	stallTimeout       time.Duration
 	formatKind         string
@@ -2166,6 +2167,7 @@ func (p *progressiveFile) progress() (total, written int64, eof bool, dlErr erro
 
 func (p *progressiveFile) disableCommit() {
 	p.mu.Lock()
+	p.commitDisabled = true
 	p.onCommit = nil
 	p.cacheTarget = ""
 	p.mu.Unlock()
@@ -2174,7 +2176,7 @@ func (p *progressiveFile) disableCommit() {
 func (p *progressiveFile) markHeaderConfigured(formatKind, cacheDir, cacheTarget string, onCommit func(tmpPath, targetDir, targetPath string)) {
 	p.mu.Lock()
 	p.formatKind = formatKind
-	if cacheTarget != "" {
+	if !p.commitDisabled && cacheTarget != "" {
 		p.cacheDir = cacheDir
 		p.cacheTarget = cacheTarget
 		p.onCommit = onCommit
@@ -2225,8 +2227,8 @@ func (p *progressiveFile) endSize() (int64, error) {
 
 func (p *progressiveFile) verifyCompleteDuration() {
 	p.mu.Lock()
-	needCheck := !p.closed && p.dlErr == nil && p.onCommit != nil &&
-		p.fallbackDurationMs >= 60_000 && (p.formatKind == "mp3" || p.formatKind == "ogg") && p.written > 4096
+	needCheck := !p.closed && p.dlErr == nil && !p.commitDisabled && p.onCommit != nil &&
+		p.fallbackDurationMs >= 60_000 && isPrimaryAudioFormat(p.formatKind) && p.written > 4096
 	written := p.written
 	formatKind := p.formatKind
 	fbMs := p.fallbackDurationMs

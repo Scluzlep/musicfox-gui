@@ -1793,15 +1793,15 @@ func TestEngineNearEndFLACDecodeErrorTriggersOnEndedAndInvalidatesCache(t *testi
 		t.Fatalf("expected tail-corrupted cache %q to be invalidated, err=%v", cachePath, err)
 	}
 
-	// Mid-track error (~20% played) must still trigger onStreamError, NOT onEnded.
+	// Mid-track error (well before track end, accounting for async PCM buffer) must still trigger onStreamError, NOT onEnded.
 	endedCalled.Store(0)
 	errCalled.Store(0)
-	gen2 := eng.PreparePlay(10000)
-	midBroken := &non44100TestStreamer{len: 44100 * 10}
-	if err := eng.startDecodedWithMeta(nil, gen2, nil, nil, "", midBroken, beep.Format{SampleRate: 44100, NumChannels: 2}, 1.0, 10000); err != nil {
+	gen2 := eng.PreparePlay(30000)
+	midBroken := &non44100TestStreamer{len: 44100 * 30}
+	if err := eng.startDecodedWithMeta(nil, gen2, nil, nil, "", midBroken, beep.Format{SampleRate: 44100, NumChannels: 2}, 1.0, 30000); err != nil {
 		t.Fatal(err)
 	}
-	sink.drainFrames(44100 * 2) // 2s / 10s = 20%
+	sink.drainFrames(44100 * 2) // 2s drained (+ up to 6s async buffer) / 30s
 	midBroken.mu.Lock()
 	midBroken.err = errors.New("mid-stream decode error")
 	midBroken.mu.Unlock()

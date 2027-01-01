@@ -6,7 +6,7 @@
 
 - **全平台原生 BASS + BASSFLAC 音频引擎（大幅降低 Go PCM 轮询开销）**：
   - 集成官方 Un4seen **BASS 2.4** 与 **BASSFLAC 2.4** 原生解码与播放管线（macOS `arm64/amd64` `Contents/Frameworks/`、Windows `amd64` `CGO_ENABLED=0` `lib\`、Linux `amd64/arm64` `lib/` 或 `.deb` `/usr/lib/musicfox/`、Android 四架构 `16KB` 对齐 `jniLibs/`）。
-  - 播放缓冲与解码完全下沉至原生 C 线程（`2s` 原生播放缓冲 + `5s` 渐进式流缓冲 + `256 KiB` 异步文件预读），彻底消除 Go 调度抖动导致的爆音/卡顿。
+  - 播放缓冲与解码下沉至原生 C 线程（`2s` 原生播放缓冲 + `5s` 渐进式流缓冲 + `256 KiB` 异步文件预读），实时混音器不依赖 Go 调度，显著降低 Go 调度抖动导致的卡顿风险；macOS/Linux/Android 的渐进式文件读取与响度 DSP 均为纯 C 实现，Windows（`CGO_ENABLED=0`）使用原生 WASAPI 与 `BASS_ATTRIB_VOLDSP`，仅在渐进式缓存未命中时由 BASS 后台 `STREAMFILE_BUFFER` 线程通过 Go 回调读取压缩数据。
   - **纯私密应用内加载**：仅从应用私有目录加载官方库（编译期校验固定 SHA-256），不搜索全局 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。
   - **单请求渐进式流式播放与无感回退**：缓存未命中时通过单一 HTTP 请求直接向 BASS `STREAMFILE_BUFFER` 供给数据，支持中断/切歌即时唤醒、Seek 与下载完成后直切本地文件；若库不可用、遇到非常规格式或自定义设备模式不匹配，自动在已打开流上回退至传统引擎（不重复请求）。
   - **音频引擎模式可切换**：设置页「声音与输出 → 音频引擎」支持 `自动`（默认优先 BASS）/ `BASS` / `传统引擎` 切换，保留完整 Metal 全屏修复、响度均衡、进度时钟、取消/试听判定与设备切换行为。

@@ -134,6 +134,7 @@ func loadNativeBassForTest(t *testing.T) bassAPI {
 		}
 
 		setBassTestLibDirOverride(testNativeBassDir)
+		defer setBassTestLibDirOverride("")
 		api := newNativeBassAPI()
 		if err := api.Load(); err != nil {
 			testNativeBassErr = "native BASS Load() failed: " + err.Error()

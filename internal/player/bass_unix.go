@@ -3,7 +3,8 @@
 package player
 
 /*
-#cgo LDFLAGS: -ldl -lpthread -lm
+#cgo android LDFLAGS: -ldl -lm
+#cgo !android LDFLAGS: -ldl -lpthread -lm
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>

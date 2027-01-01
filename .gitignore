@@ -20,5 +20,5 @@ android/.gradle/
 android/build/
 android/app/build/
 android/app/src/main/jniLibs/
-android/app/src/main/assets/
+android/app/src/main/assets/THIRD_PARTY_NOTICES.txt
 android/local.properties

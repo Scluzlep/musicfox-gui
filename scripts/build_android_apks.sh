@@ -79,7 +79,7 @@ echo "==> Building MusicFox Android ${VERSION} (versionName=${VER_NO_V} versionC
 LDFLAGS="-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=${VER_NO_V}"
 JNILIBS_DIR="${REPO_ROOT}/android/app/src/main/jniLibs"
 ASSETS_DIR="${REPO_ROOT}/android/app/src/main/assets"
-rm -rf "$JNILIBS_DIR" "$ASSETS_DIR"
+rm -rf "$JNILIBS_DIR"
 mkdir -p "$ASSETS_DIR"
 cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.txt" "${ASSETS_DIR}/THIRD_PARTY_NOTICES.txt"
 
@@ -244,7 +244,6 @@ for variant in "${VARIANTS[@]}"; do
 done
 
 for variant in "${VARIANTS[@]}"; do
-  "$AAPT2" dump badging "${DIST_DIR}/MusicFox-${VERSION}-android-${variant}.apk" >/dev/null
   BADGING_DUMP="$("$AAPT2" dump badging "${DIST_DIR}/MusicFox-${VERSION}-android-${variant}.apk")"
   echo "$BADGING_DUMP" | grep -q "package: name='com\.scluzlep\.musicfox'"
   echo "$BADGING_DUMP" | grep -q "versionName='${VER_NO_V}'"

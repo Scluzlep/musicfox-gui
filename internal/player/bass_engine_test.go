@@ -53,6 +53,7 @@ type fakeBassAPI struct {
 	initedDevs     map[int]bool
 	activeDev      int
 	nextHandle     uint32
+	customLenBytes uint64
 	streams        map[uint32]*fakeBassStream
 	createCalls    int
 	progCalls      int
@@ -148,13 +149,17 @@ func (f *fakeBassAPI) CreateFileStream(device int, path string, offset, _ uint64
 	}
 	h := f.nextHandle
 	f.nextHandle++
+	lenB := f.customLenBytes
+	if lenB == 0 {
+		lenB = uint64(44100 * 2 * 4 * 10) // 10s float32 stereo
+	}
 	f.streams[h] = &fakeBassStream{
 		handle:   h,
 		path:     path,
 		offset:   offset,
 		flags:    flags,
 		info:     bassChannelInfo{Freq: 44100, Chans: 2, Flags: flags},
-		lenBytes: uint64(44100 * 2 * 4 * 10), // 10s float32 stereo
+		lenBytes: lenB,
 		device:   device,
 		attrs:    make(map[uint32]float32),
 	}
@@ -174,6 +179,10 @@ func (f *fakeBassAPI) CreateProgressiveStream(device int, pf *progressiveFile, b
 	}
 	h := f.nextHandle
 	f.nextHandle++
+	lenB := f.customLenBytes
+	if lenB == 0 {
+		lenB = uint64(44100 * 2 * 4 * 10)
+	}
 	st := &fakeBassStream{
 		handle:   h,
 		path:     pf.path,
@@ -181,7 +190,7 @@ func (f *fakeBassAPI) CreateProgressiveStream(device int, pf *progressiveFile, b
 		flags:    flags,
 		isProg:   true,
 		info:     bassChannelInfo{Freq: 44100, Chans: 2, Flags: flags},
-		lenBytes: uint64(44100 * 2 * 4 * 10),
+		lenBytes: lenB,
 		device:   device,
 		attrs:    make(map[uint32]float32),
 	}
@@ -923,4 +932,142 @@ func TestBassEngineConcurrentUpgradeAndStopRace(t *testing.T) {
 		fake.seekErr = nil
 		fake.mu.Unlock()
 	}
+}
+
+func TestBassEngineTruncatedProgressiveNonTrialNotCached(t *testing.T) {
+	shortWAV := buildTestWAV(44100, 44100*2) // 2s WAV
+	shortFLAC := buildTestFLAC(t, 44100, 44100*2)
+
+	// 1. Short non-trial progressive WAV (both completed file & buffered user stream) with 180s expected duration must NOT be cached.
+	for _, tc := range []struct {
+		name      string
+		trackID   int64
+		ext       string
+		data      []byte
+		slowTail  bool
+	}{
+		{"WAV_Complete", 701, "wav", shortWAV, false},
+		{"WAV_Buffered", 702, "wav", shortWAV, true},
+		{"FLAC_Buffered", 703, "flac", shortFLAC, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newFakeBassAPI()
+			fake.customLenBytes = uint64(44100 * 2 * 4 * 2) // 2s reported duration
+			cacheDir := t.TempDir()
+			eng := NewEngine(0.8, nil)
+			defer eng.Close()
+			eng.bassAPI = fake
+			eng.sink = newStubNoopSink()
+			if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+				t.Fatal(err)
+			}
+			eng.httpClient = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if !tc.slowTail {
+						return &http.Response{
+							StatusCode:    http.StatusOK,
+							ContentLength: int64(len(tc.data)),
+							Body:          io.NopCloser(bytes.NewReader(tc.data)),
+							Header:        make(http.Header),
+						}, nil
+					}
+					pr, pw := io.Pipe()
+					split := len(tc.data) - 1024
+					if split < len(tc.data)/2 {
+						split = len(tc.data) / 2
+					}
+					go func() {
+						_, _ = pw.Write(tc.data[:split])
+						time.Sleep(150 * time.Millisecond)
+						_, _ = pw.Write(tc.data[split:])
+						_ = pw.Close()
+					}()
+					return &http.Response{
+						StatusCode:    http.StatusOK,
+						ContentLength: int64(len(tc.data)),
+						Body:          pr,
+						Header:        make(http.Header),
+					}, nil
+				}),
+			}
+
+			gen := eng.PreparePlay(180_000)
+			err := eng.PlayTrackWithGen(gen, tc.trackID, "standard", 180_000, func(context.Context) (protocol.ResolvedStream, error) {
+				return protocol.ResolvedStream{
+					URL:           "http://example.invalid/short." + tc.ext,
+					Ext:           tc.ext,
+					ActualQuality: "standard",
+					IsTrial:       false,
+				}, nil
+			})
+			if err != nil {
+				t.Fatalf("PlayTrackWithGen failed: %v", err)
+			}
+			// Wait for download to finish before stopping.
+			time.Sleep(260 * time.Millisecond)
+			eng.Stop()
+			if st := eng.CacheStats(); st.Files != 0 {
+				t.Fatalf("%s: expected 0 cached files for truncated non-trial track, got %+v", tc.name, st)
+			}
+		})
+	}
+
+	// 2. Verify sticky disableCommit prevents markHeaderConfigured from re-enabling commit.
+	f, err := os.CreateTemp(t.TempDir(), "sticky-*.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf := newProgressiveFileFromFile(f, int64(len(shortWAV)))
+	pf.disableCommit()
+	pf.markHeaderConfigured("wav", t.TempDir(), filepath.Join(t.TempDir(), "should_not_commit.wav"), func(_, _, _ string) {
+		t.Fatal("onCommit must not be called after disableCommit")
+	})
+	pf.mu.Lock()
+	hasCommit := pf.onCommit != nil || pf.cacheTarget != "" || !pf.commitDisabled
+	pf.mu.Unlock()
+	_ = pf.Close()
+	if hasCommit {
+		t.Fatal("markHeaderConfigured re-enabled commit after disableCommit")
+	}
+
+	// 3. Full-length non-trial progressive track (durMs == fallbackDurationMs) IS cached.
+	t.Run("FullTrackCached", func(t *testing.T) {
+		fake := newFakeBassAPI()
+		fake.customLenBytes = uint64(44100 * 2 * 4 * 2) // matches real 2s WAV
+		cacheDir := t.TempDir()
+		eng := NewEngine(0.8, nil)
+		defer eng.Close()
+		eng.bassAPI = fake
+		eng.sink = newStubNoopSink()
+		if err := eng.ConfigureCache(cacheDir, 64, nil); err != nil {
+			t.Fatal(err)
+		}
+		eng.httpClient = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode:    http.StatusOK,
+					ContentLength: int64(len(shortWAV)),
+					Body:          io.NopCloser(bytes.NewReader(shortWAV)),
+					Header:        make(http.Header),
+				}, nil
+			}),
+		}
+		gen := eng.PreparePlay(2_000)
+		err := eng.PlayTrackWithGen(gen, 704, "standard", 2_000, func(context.Context) (protocol.ResolvedStream, error) {
+			return protocol.ResolvedStream{
+				URL:           "http://example.invalid/full.wav",
+				Ext:           "wav",
+				ActualQuality: "standard",
+				IsTrial:       false,
+			}, nil
+		})
+		if err != nil {
+			t.Fatalf("PlayTrackWithGen failed: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
+		eng.Stop()
+		if st := eng.CacheStats(); st.Files != 1 {
+			t.Fatalf("expected full non-trial track to be cached (Files=1), got %+v", st)
+		}
+	})
 }

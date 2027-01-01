@@ -74,9 +74,6 @@ foreach ($tool in @($zipalign, $apksigner, $aapt2)) {
 
 $jniLibsDir = Join-Path $repoRoot 'android\app\src\main\jniLibs'
 $assetsDir = Join-Path $repoRoot 'android\app\src\main\assets'
-if (Test-Path $assetsDir) {
-    Remove-Item -LiteralPath $assetsDir -Recurse -Force
-}
 New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
 Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $assetsDir 'THIRD_PARTY_NOTICES.txt') -Force
 $abis = @(

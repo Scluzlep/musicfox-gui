@@ -383,7 +383,7 @@ func (e *Engine) startBassTrack(
 		durMs = fallbackDurationMs
 	}
 
-	if pf != nil && fallbackDurationMs >= 60_000 && durMs > 0 && !isBufferedUser {
+	if pf != nil && fallbackDurationMs >= 60_000 && durMs > 0 && (!isBufferedUser || (formatKind != "mp3" && formatKind != "ogg")) {
 		if durMs < fallbackDurationMs-15_000 {
 			pf.disableCommit()
 		}
