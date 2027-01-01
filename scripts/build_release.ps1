@@ -1,5 +1,5 @@
 param(
-    [string]$Version = "v3.1.4"
+    [string]$Version = "v3.2.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -85,7 +85,10 @@ try {
     Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", (Join-Path $appDir "musicfox-core.exe"), "./cmd/musicfox-core")
     Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -H=windowsgui -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-tags", "noopengl", "-o", (Join-Path $appDir "musicfox-ui.exe"), "./cmd/musicfox-ui")
     Invoke-GoBuild -Arguments @("build", "-trimpath", "-ldflags=-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=$cleanVer", "-o", (Join-Path $appDir "musicfox-ctl.exe"), "./cmd/musicfox-ctl")
+    Write-Host "Staging verified official BASS & BASSFLAC runtime libraries for windows/amd64..."
+    & (Join-Path $PSScriptRoot "fetch_bass.ps1") -Platform windows -Arch amd64 -OutDir (Join-Path $appDir "lib")
     Copy-Item -LiteralPath (Join-Path $repoRoot "README.md") -Destination (Join-Path $appDir "README.md") -Force
+    Copy-Item -LiteralPath (Join-Path $repoRoot "THIRD_PARTY_NOTICES.txt") -Destination (Join-Path $appDir "THIRD_PARTY_NOTICES.txt") -Force
 
     $setupOut = Join-Path $distDir "MusicFox-$Version-windows-amd64-Setup.exe"
     $portableOut = Join-Path $distDir "MusicFox-$Version-windows-amd64-Portable.zip"

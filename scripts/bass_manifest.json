@@ -1,0 +1,61 @@
+{
+  "version": "2.4",
+  "archives": {
+    "bass24.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bass24.zip",
+        "https://us.un4seen.com/files/bass24.zip"
+      ],
+      "sha256": "3a03ec9a33d0f4f9d167660da51c8bb1432e8977496995455ab137277d69636e"
+    },
+    "bassflac24.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bassflac24.zip",
+        "https://us.un4seen.com/files/bassflac24.zip"
+      ],
+      "sha256": "147280210f62a80e52094e1822e73a16fd3b1a8c9c857c24dcca7dcfcb4ffa14"
+    },
+    "bass24-osx.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bass24-osx.zip",
+        "https://us.un4seen.com/files/bass24-osx.zip"
+      ],
+      "sha256": "dfadd6238896b02b144b2870655fb9ee2445fc84d5c00f7e1c56faf9343ce59c"
+    },
+    "bassflac24-osx.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bassflac24-osx.zip",
+        "https://us.un4seen.com/files/bassflac24-osx.zip"
+      ],
+      "sha256": "866f03fa23dfce1036930a8dbec9a3c51028d36f53a1b891689346e2b46275ad"
+    },
+    "bass24-linux.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bass24-linux.zip",
+        "https://us.un4seen.com/files/bass24-linux.zip"
+      ],
+      "sha256": "9bf723dbf750d665c14cfc099f96a056483dc35de6850d2df76af8b640435ca9"
+    },
+    "bassflac24-linux.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bassflac24-linux.zip",
+        "https://us.un4seen.com/files/bassflac24-linux.zip"
+      ],
+      "sha256": "3b42ca51bc5376576314f3cae6d7ea419610d56e254591bf988987a7eafb2861"
+    },
+    "bass24-android.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bass24-android.zip",
+        "https://us.un4seen.com/files/bass24-android.zip"
+      ],
+      "sha256": "236c9017728a910dfe74e79d36d98ad6784f3558c21e8812cfcbafe9bd0fef41"
+    },
+    "bassflac24-android.zip": {
+      "urls": [
+        "https://www.un4seen.com/files/bassflac24-android.zip",
+        "https://us.un4seen.com/files/bassflac24-android.zip"
+      ],
+      "sha256": "59c62fd60185450e157e727910be2460a0f66dedd2d6ea1bb3f1c80657dd0da8"
+    }
+  }
+}

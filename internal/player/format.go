@@ -531,6 +531,34 @@ func detectFormatFromSeeker(rs io.ReadSeeker, extHint, rawURL string) (string, i
 	return "mp3", id3End
 }
 
+func detectID3OffsetFromPF(ctx context.Context, pf *progressiveFile) int64 {
+	if pf == nil {
+		return 0
+	}
+	var (
+		off int64
+		hdr [10]byte
+	)
+	for i := 0; i < maxID3Tags; i++ {
+		if off+10 > maxID3ProbeWait {
+			break
+		}
+		if !pf.isEOF() && pf.writtenBytes() < off+10 {
+			_ = pf.waitForBytesTimeout(ctx, off+10, 2*time.Second)
+		}
+		n, _ := pf.readAtNonBlocking(hdr[:], off)
+		if n < 10 {
+			break
+		}
+		tagLen, ok := parseID3v2TagLen(hdr[:n])
+		if !ok || tagLen <= 10 || off+tagLen > maxID3ProbeWait {
+			break
+		}
+		off += tagLen
+	}
+	return off
+}
+
 func detectFormatFromPF(ctx context.Context, pf *progressiveFile, extHint, rawURL string) string {
 	if pf == nil {
 		return detectFormat(nil, extHint, rawURL)

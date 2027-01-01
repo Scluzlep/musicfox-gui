@@ -3321,7 +3321,35 @@ func (a *App) layoutAudioSettingsCard(gtx layout.Context, v frameView) layout.Di
 		if len(children) > 0 {
 			children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
 		}
+		engMode := config.NormalizeAudioEngine(snap.AudioEngine)
+		autoLabel := "自动"
+		if snap.ActiveAudioBackend == "bass" && engMode == "auto" {
+			autoLabel = "自动 (BASS)"
+		} else if snap.ActiveAudioBackend == "legacy" && engMode == "auto" {
+			autoLabel = "自动 (传统)"
+		}
 		children = append(children,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return a.settingsRow(gtx, v.pal, "音频引擎", func(gtx layout.Context) layout.Dimensions {
+					return a.layoutWrappedRow(gtx, unit.Dp(6), unit.Dp(6), 3, func(gtx layout.Context, idx int) layout.Dimensions {
+						switch idx {
+						case 0:
+							return a.segOptionButton(gtx, v.pal, &a.btnAudioEngineAuto, autoLabel, engMode == "auto", func() {
+								a.sendControl(protocol.ControlRequest{Action: "set_audio_engine", AudioEngine: "auto"})
+							})
+						case 1:
+							return a.segOptionButton(gtx, v.pal, &a.btnAudioEngineBass, "BASS", engMode == "bass", func() {
+								a.sendControl(protocol.ControlRequest{Action: "set_audio_engine", AudioEngine: "bass"})
+							})
+						default:
+							return a.segOptionButton(gtx, v.pal, &a.btnAudioEngineLegacy, "传统引擎", engMode == "legacy", func() {
+								a.sendControl(protocol.ControlRequest{Action: "set_audio_engine", AudioEngine: "legacy"})
+							})
+						}
+					})
+				})
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.settingsRow(gtx, v.pal, "响度均衡", func(gtx layout.Context) layout.Dimensions {
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,

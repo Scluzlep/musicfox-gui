@@ -931,6 +931,17 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 			_ = config.SaveConfig(cfg)
 			s.broadcastSnapshot()
 		}
+	case "set_audio_engine":
+		mode := config.NormalizeAudioEngine(req.AudioEngine)
+		s.mu.Lock()
+		s.cfg.AudioEngine = mode
+		cfg := s.cfg
+		s.mu.Unlock()
+		if s.player != nil {
+			s.player.SetAudioEngineMode(mode)
+		}
+		_ = config.SaveConfig(cfg)
+		s.broadcastSnapshot()
 	case "set_audio_device":
 		devID := strings.TrimSpace(req.AudioDeviceID)
 		if devID == "" {

@@ -110,11 +110,18 @@ func (s *speakerSink) SetOutputConfig(deviceID string, enhancements bool) error 
 type Engine struct {
 	mu                sync.Mutex
 	speakerOpMu       sync.Mutex
+	bassOpMu          sync.Mutex
 	gen               atomic.Uint64
 	playing           atomic.Bool
 	sink              audioSink
+	audioEngineMode   string
 	audioDeviceID     string
 	audioEnhancements bool
+	bassAPI           bassAPI
+	bassInited        bool
+	bassDefaultDev    int
+	bassDevs          map[int]bool
+	bass              *bassTrack
 
 	ctrl            *beep.Ctrl
 	vol             *effects.Volume
@@ -164,6 +171,7 @@ type Engine struct {
 
 type detachedState struct {
 	sink            audioSink
+	bass            *bassTrack
 	cancelDL        context.CancelFunc
 	pendingCancel   context.CancelFunc
 	streamCloser    io.Closer
@@ -190,8 +198,10 @@ func NewEngine(initialVolume float64, onEnded func()) *Engine {
 	tr.ResponseHeaderTimeout = 20 * time.Second
 	analyzeCtx, analyzeCancel := context.WithCancel(context.Background())
 	e := &Engine{
-		audioDeviceID: "default",
-		volumeLevel:   initialVolume,
+		audioEngineMode: "auto",
+		audioDeviceID:   "default",
+		bassDefaultDev:  -1,
+		volumeLevel:     initialVolume,
 		onEnded:       onEnded,
 		httpTrans:     tr,
 		cache:         NewAudioCache("", 0, nil),
@@ -305,7 +315,23 @@ func (e *Engine) SetOutputConfig(deviceID string, enhancements bool) error {
 	e.audioDeviceID = dev
 	e.audioEnhancements = enhancements
 	sink := e.sink
+	bt := e.bass
+	mode := e.audioEngineMode
 	e.mu.Unlock()
+
+	if bt != nil && mode != "legacy" {
+		if reqDev, ok := e.resolveBassDevice(bt.api, dev); ok {
+			if actualDev, err := e.ensureBassDeviceInit(bt.api, reqDev); err == nil && actualDev >= 0 {
+				if h := bt.currentHandle(); h != 0 {
+					if err := bt.api.ChannelSetDevice(h, uint32(actualDev)); err == nil {
+						bt.mu.Lock()
+						bt.deviceID = actualDev
+						bt.mu.Unlock()
+					}
+				}
+			}
+		}
+	}
 
 	if sink != nil {
 		return sink.SetOutputConfig(dev, enhancements)
@@ -350,9 +376,13 @@ func (e *Engine) SetVolume(v float64) {
 	e.volumeLevel = v
 	vol := e.vol
 	sink := e.sink
+	bt := e.bass
 	curGen := e.gen.Load()
 	e.mu.Unlock()
 
+	if bt != nil && e.gen.Load() == curGen {
+		bt.SetVolume(v)
+	}
 	if vol != nil && sink != nil {
 		gain, silent := volumeToGain(v)
 		sink.Lock()
@@ -375,9 +405,13 @@ func (e *Engine) SetLoudnessNormalization(enabled bool) {
 	e.loudnessEnabled.Store(enabled)
 	e.mu.Lock()
 	loud := e.loud
+	bt := e.bass
 	e.mu.Unlock()
 	if loud != nil {
 		loud.SetEnabled(enabled)
+	}
+	if bt != nil {
+		bt.SetLoudness(enabled, 0, 0, false)
 	}
 }
 
@@ -397,6 +431,9 @@ func (e *Engine) applyAnalyzedLoudness(myGen uint64, gainDB, peak float64) {
 		e.loudValid = true
 		if e.loud != nil {
 			e.loud.SetGain(gainDB, peak)
+		}
+		if e.bass != nil {
+			e.bass.SetLoudness(e.loudnessEnabled.Load(), gainDB, peak, true)
 		}
 	}
 	e.mu.Unlock()
@@ -521,6 +558,9 @@ func (e *Engine) PreparePlayAtAsync(fallbackDurationMs, initialSeekMs int64) (ui
 	if prev.pcmBuf != nil {
 		prev.pcmBuf.SignalStop()
 	}
+	if prev.bass != nil {
+		prev.bass.AbortIO()
+	}
 
 	var once sync.Once
 	return myGen, func() {
@@ -533,7 +573,7 @@ func (e *Engine) PreparePlayAtAsync(fallbackDurationMs, initialSeekMs int64) (ui
 // HasLoadedTrack reports whether a track is buffering or actively loaded into the player.
 func (e *Engine) HasLoadedTrack() bool {
 	e.mu.Lock()
-	loaded := e.pending || e.pcmBuf != nil || e.streamer != nil
+	loaded := e.pending || e.bass != nil || e.pcmBuf != nil || e.streamer != nil
 	e.mu.Unlock()
 	return loaded
 }
@@ -584,9 +624,11 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 	}
 	e.mu.Unlock()
 
-	if err := e.ensureSpeaker(); err != nil {
-		e.clearPendingIfGen(myGen)
-		return err
+	if e.effectiveAudioEngineMode() == "legacy" {
+		if err := e.ensureSpeaker(); err != nil {
+			e.clearPendingIfGen(myGen)
+			return err
+		}
 	}
 
 	attemptPlay := func(targetQuality string, isFallback bool) (retryStandard bool, err error) {
@@ -612,11 +654,39 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 				return false, nil
 			}
 			e.cache.AcquireActive(cachedPath)
-			formatKind, _ := detectFormatFromSeeker(f, strings.TrimPrefix(filepath.Ext(cachedPath), "."), cachedPath)
+			formatKind, id3Off := detectFormatFromSeeker(f, strings.TrimPrefix(filepath.Ext(cachedPath), "."), cachedPath)
+			initLoud, hasInitLoud := e.cache.GetLoudness(trackID)
+			bassBaseOff := int64(0)
+			if formatKind != "mp3" && id3Off > 0 {
+				bassBaseOff = id3Off
+			}
+			if handled, startErr := e.tryOpenBassStreamFromFile(myGen, cachedPath, formatKind, bassBaseOff, f, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); handled {
+				cancel()
+				if startErr != nil {
+					_ = f.Close()
+					e.cache.ReleaseActive(cachedPath)
+					return true, startErr
+				}
+				if !hasInitLoud && trackID > 0 {
+					e.startAnalyzeCachedTrack(myGen, trackID, cachedPath, formatKind)
+				}
+				return true, nil
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				_ = f.Close()
+				e.cache.ReleaseActive(cachedPath)
+				return false, nil
+			}
+			if err := e.ensureSpeaker(); err != nil {
+				cancel()
+				_ = f.Close()
+				e.cache.ReleaseActive(cachedPath)
+				e.clearPendingIfGen(myGen)
+				return true, err
+			}
 			decoded, format, decErr := decodeAudioReader(formatKind, f)
 			if decErr == nil {
 				cancel()
-				initLoud, hasInitLoud := e.cache.GetLoudness(trackID)
 				if startErr := e.startDecodedWithLoudness(nil, myGen, f, nil, cachedPath, decoded, format, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); startErr != nil {
 					return true, startErr
 				}
@@ -840,6 +910,33 @@ func (e *Engine) playTrackWithGen(myGen uint64, trackID int64, quality string, f
 				e.clearPendingIfGen(myGen)
 				return false, nil
 			}
+		}
+
+		// Try native BASS engine first on the already-opened progressiveFile (zero second HTTP request!).
+		bassBaseOff := int64(0)
+		if formatKind != "mp3" {
+			bassBaseOff = detectID3OffsetFromPF(ctx, pf)
+		}
+		if handled, bassErr := e.tryOpenBassStreamFromPF(myGen, pf, formatKind, bassBaseOff, cancel, volLevel, fallbackDurationMs, trackID, initLoud, hasInitLoud); handled {
+			if bassErr != nil {
+				pf.disableCommit()
+				cancel()
+				_ = pf.Close()
+				e.clearPendingIfGen(myGen)
+				return false, bassErr
+			}
+			if !stream.IsTrial {
+				e.cache.RememberTier(trackID, quality, cacheQuality)
+			}
+			pf.markHeaderConfigured(formatKind, cacheDir, cacheTarget, onCommit)
+			return false, nil
+		}
+
+		if err := e.ensureSpeaker(); err != nil {
+			cancel()
+			_ = pf.Close()
+			e.clearPendingIfGen(myGen)
+			return false, err
 		}
 
 		var decoded beep.StreamSeekCloser
@@ -1298,12 +1395,22 @@ func (e *Engine) Pause() {
 	e.mu.Lock()
 	ctrl := e.ctrl
 	sink := e.sink
+	bt := e.bass
 	curGen := e.gen.Load()
-	if e.pending && ctrl == nil {
+	if e.pending && ctrl == nil && bt == nil {
 		e.pendingPaused = true
 	}
 	e.playing.Store(false)
 	e.mu.Unlock()
+	if bt != nil {
+		if h := bt.currentHandle(); h != 0 && e.gen.Load() == curGen {
+			_ = bt.api.ChannelPause(h)
+			bt.mu.Lock()
+			bt.paused = true
+			bt.mu.Unlock()
+		}
+		return
+	}
 	if ctrl != nil && sink != nil {
 		sink.Lock()
 		if e.gen.Load() == curGen {
@@ -1320,14 +1427,24 @@ func (e *Engine) Resume() {
 	e.mu.Lock()
 	ctrl := e.ctrl
 	sink := e.sink
+	bt := e.bass
 	curGen := e.gen.Load()
-	if e.pending && ctrl == nil {
+	if e.pending && ctrl == nil && bt == nil {
 		e.pendingPaused = false
 	}
-	if ctrl != nil {
+	if ctrl != nil || bt != nil {
 		e.playing.Store(true)
 	}
 	e.mu.Unlock()
+	if bt != nil {
+		if h := bt.currentHandle(); h != 0 && e.gen.Load() == curGen {
+			_ = bt.api.ChannelPlay(h, false)
+			bt.mu.Lock()
+			bt.paused = false
+			bt.mu.Unlock()
+		}
+		return
+	}
 	if ctrl != nil && sink != nil {
 		sink.Lock()
 		if e.gen.Load() == curGen {
@@ -1344,10 +1461,11 @@ func (e *Engine) Toggle() bool {
 	e.mu.Lock()
 	playing := e.playing.Load()
 	ctrl := e.ctrl
+	bt := e.bass
 	pending := e.pending
 	pendingPaused := e.pendingPaused
 	e.mu.Unlock()
-	if ctrl == nil {
+	if ctrl == nil && bt == nil {
 		if pending {
 			if pendingPaused {
 				e.Resume()
@@ -1373,11 +1491,16 @@ func (e *Engine) SeekMs(ms int64) error {
 	e.mu.Lock()
 	st := e.streamer
 	sink := e.sink
+	bt := e.bass
 	fmtInfo := e.format
 	pf := e.streamFile
 	durMs := e.durationMs
 	waitDur := e.seekWaitTimeout
 	curGen := e.gen.Load()
+	if bt != nil {
+		e.mu.Unlock()
+		return e.seekBassTrack(bt, ms)
+	}
 	if st == nil && e.pending {
 		if durMs > 0 && ms > durMs {
 			ms = durMs
@@ -1514,6 +1637,7 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 	e.mu.Lock()
 	st := e.streamer
 	sink := e.sink
+	bt := e.bass
 	fmtInfo := e.format
 	pcmBuf := e.pcmBuf
 	pending := e.pending
@@ -1522,6 +1646,13 @@ func (e *Engine) PositionMs() (posMs int64, durMs int64, playing bool) {
 	durMs = e.durationMs
 	curGen := e.gen.Load()
 	e.mu.Unlock()
+	if bt != nil {
+		p, d := bt.PositionMs()
+		if d <= 0 {
+			d = durMs
+		}
+		return p, d, playing
+	}
 	if pcmBuf != nil {
 		return pcmBuf.PlayedMs(), pcmBuf.DurationMs(durMs), playing
 	}
@@ -1576,6 +1707,21 @@ func (e *Engine) Close() {
 		_ = sink.Close()
 	}
 	e.speakerOpMu.Unlock()
+
+	e.bassOpMu.Lock()
+	e.mu.Lock()
+	bAPI := e.bassAPI
+	devs := e.bassDevs
+	e.bassDevs = nil
+	e.bassInited = false
+	e.mu.Unlock()
+	if bAPI != nil {
+		for devIdx := range devs {
+			bAPI.FreeDevice(devIdx)
+		}
+		bAPI.Close()
+	}
+	e.bassOpMu.Unlock()
 }
 
 func (e *Engine) detachLocked() detachedState {
@@ -1585,6 +1731,7 @@ func (e *Engine) detachLocked() detachedState {
 	e.pendingSeekMs = 0
 	d := detachedState{
 		sink:            e.sink,
+		bass:            e.bass,
 		cancelDL:        e.cancelDL,
 		pendingCancel:   e.pendingCancel,
 		streamCloser:    e.streamCloser,
@@ -1593,6 +1740,7 @@ func (e *Engine) detachLocked() detachedState {
 		pcmBuf:          e.pcmBuf,
 		streamer:        e.streamer,
 	}
+	e.bass = nil
 	e.cancelDL = nil
 	e.pendingCancel = nil
 	e.streamCloser = nil
@@ -1619,6 +1767,10 @@ func (e *Engine) cleanupDetached(d detachedState) {
 	}
 	if d.pendingCancel != nil {
 		d.pendingCancel()
+	}
+	if d.bass != nil {
+		d.bass.AbortIO()
+		d.bass.cleanup()
 	}
 	if d.pcmBuf != nil {
 		d.pcmBuf.SignalStop()
@@ -1943,6 +2095,24 @@ type progressiveFile struct {
 	onCommit           func(tmpPath, targetDir, targetPath string)
 	onAbort            func(tmpPath string)
 	onComplete         func()
+	onProgress         func(written, total int64, eof bool)
+	onClose            func()
+}
+
+func (p *progressiveFile) setProgressHooks(onProgress func(written, total int64, eof bool), onClose func()) {
+	p.mu.Lock()
+	p.onProgress = onProgress
+	p.onClose = onClose
+	p.mu.Unlock()
+}
+
+func (p *progressiveFile) notifyClosed() {
+	p.mu.Lock()
+	fn := p.onClose
+	p.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 func newProgressiveFileFromFile(f *os.File, contentLength int64) *progressiveFile {
@@ -2091,15 +2261,23 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 	stallErr := fmt.Errorf("audio download stalled after %s", timeout)
 	timer := time.AfterFunc(timeout, func() {
 		stalled.Store(true)
+		var progFn func(int64, int64, bool)
+		var w, tot int64
 		p.mu.Lock()
 		if !p.closed && !p.eof {
 			if p.dlErr == nil {
 				p.dlErr = stallErr
 			}
 			p.eof = true
+			progFn = p.onProgress
+			w = p.written
+			tot = p.totalSize
 			p.cond.Broadcast()
 		}
 		p.mu.Unlock()
+		if progFn != nil {
+			progFn(w, tot, true)
+		}
 		if cancel != nil {
 			cancel()
 		}
@@ -2137,10 +2315,15 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 			p.mu.Unlock()
 			if !closed && wf != nil {
 				wn, werr := wf.Write(buf[:n])
+				var progFn func(int64, int64, bool)
+				var pw, pt int64
 				p.mu.Lock()
 				p.activeIO--
 				if wn > 0 {
 					p.written += int64(wn)
+					progFn = p.onProgress
+					pw = p.written
+					pt = p.totalSize
 				}
 				if werr != nil && p.dlErr == nil {
 					p.dlErr = werr
@@ -2149,6 +2332,9 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 					p.cond.Broadcast()
 				}
 				p.mu.Unlock()
+				if progFn != nil {
+					progFn(pw, pt, false)
+				}
 			}
 		} else if err == nil {
 			time.Sleep(5 * time.Millisecond)
@@ -2164,14 +2350,22 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 					if p.dlErr == nil && !p.closed {
 						p.completePending = true
 					}
+					progFn := p.onProgress
+					pw := p.written
+					pt := p.totalSize
 					p.cond.Broadcast()
 					p.mu.Unlock()
+					if progFn != nil {
+						progFn(pw, pt, true)
+					}
 					return
 				}
 				p.mu.Unlock()
 				p.verifyCompleteDuration()
 			}
 			var onComplete func()
+			var progFn func(int64, int64, bool)
+			var pw, pt int64
 			p.mu.Lock()
 			if err != io.EOF && p.dlErr == nil {
 				if stalled.Load() {
@@ -2184,11 +2378,17 @@ func (p *progressiveFile) consumeWithCancel(ctx context.Context, cancel context.
 				p.totalSize = p.written
 			}
 			p.eof = true
+			progFn = p.onProgress
+			pw = p.written
+			pt = p.totalSize
 			if err == io.EOF && !stalled.Load() && p.dlErr == nil && !p.closed {
 				onComplete = p.onComplete
 			}
 			p.cond.Broadcast()
 			p.mu.Unlock()
+			if progFn != nil {
+				progFn(pw, pt, true)
+			}
 			if onComplete != nil {
 				go onComplete()
 			}
@@ -2587,7 +2787,13 @@ func (p *progressiveFile) Close() error {
 	}
 	p.closed = true
 	p.completePending = false
+	closeFn := p.onClose
 	p.cond.Broadcast()
+	if closeFn != nil {
+		p.mu.Unlock()
+		closeFn()
+		p.mu.Lock()
+	}
 	for p.activeIO > 0 {
 		p.cond.Wait()
 	}

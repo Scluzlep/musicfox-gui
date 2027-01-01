@@ -168,10 +168,11 @@ build_arch() {
   local stage_dir="$DIST_DIR/.stage-darwin-$goarch"
   local app_dir="$stage_dir/MusicFox.app"
   local macos_dir="$app_dir/Contents/MacOS"
+  local frameworks_dir="$app_dir/Contents/Frameworks"
   local res_dir="$app_dir/Contents/Resources"
 
   rm -rf "$stage_dir"
-  mkdir -p "$macos_dir" "$res_dir"
+  mkdir -p "$macos_dir" "$frameworks_dir" "$res_dir"
 
   echo "Building MusicFox ${VERSION} for darwin/${goarch} (clang -arch ${clang_arch}, min macOS 13.0)..."
   export CGO_ENABLED=1
@@ -193,8 +194,13 @@ build_arch() {
     chmod 0755 "$macos_dir/$out_name"
   done
 
+  echo "Staging verified official BASS & BASSFLAC runtime libraries for darwin/${goarch}..."
+  bash "$ROOT_DIR/scripts/fetch_bass.sh" darwin "$goarch" "$frameworks_dir"
+
   cp "$ICNS_PATH" "$res_dir/AppIcon.icns"
   chmod 0644 "$res_dir/AppIcon.icns"
+  cp "$ROOT_DIR/THIRD_PARTY_NOTICES.txt" "$res_dir/THIRD_PARTY_NOTICES.txt"
+  chmod 0644 "$res_dir/THIRD_PARTY_NOTICES.txt"
   if [[ "$HAS_ASSETS_CAR" -eq 1 ]]; then
     cp "$ASSETS_CAR_PATH" "$res_dir/Assets.car"
     chmod 0644 "$res_dir/Assets.car"
@@ -242,12 +248,18 @@ PLIST
 
   if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
     echo "Signing MusicFox.app with Developer ID: ${APPLE_SIGN_IDENTITY}"
+    for dylib in "$frameworks_dir/libbass.dylib" "$frameworks_dir/libbassflac.dylib"; do
+      codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$dylib"
+    done
     for out_name in musicfox-core musicfox-ui musicfox-ctl MusicFox; do
       codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$macos_dir/$out_name"
     done
     codesign --force --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$app_dir"
   else
     echo "Ad-hoc signing MusicFox.app..."
+    for dylib in "$frameworks_dir/libbass.dylib" "$frameworks_dir/libbassflac.dylib"; do
+      codesign --force --sign - "$dylib"
+    done
     codesign --force --deep --sign - "$app_dir"
   fi
   codesign --verify --deep --strict --verbose=2 "$app_dir"

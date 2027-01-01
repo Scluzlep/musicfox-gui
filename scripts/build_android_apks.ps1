@@ -73,6 +73,12 @@ foreach ($tool in @($zipalign, $apksigner, $aapt2)) {
 }
 
 $jniLibsDir = Join-Path $repoRoot 'android\app\src\main\jniLibs'
+$assetsDir = Join-Path $repoRoot 'android\app\src\main\assets'
+if (Test-Path $assetsDir) {
+    Remove-Item -LiteralPath $assetsDir -Recurse -Force
+}
+New-Item -ItemType Directory -Force -Path $assetsDir | Out-Null
+Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $assetsDir 'THIRD_PARTY_NOTICES.txt') -Force
 $abis = @(
     @{ Name = 'arm64-v8a';   GoArch = 'arm64'; GoArm = '';  Triple = 'aarch64-linux-android28' },
     @{ Name = 'armeabi-v7a'; GoArch = 'arm';   GoArm = '7'; Triple = 'armv7a-linux-androideabi28' },
@@ -138,6 +144,20 @@ try {
         }
         if ($nlOut -match 'libc\+\+_shared\.so') {
             throw "Unexpected dynamic libc++_shared.so dependency in $($abi.Name)"
+        }
+
+        Write-Host "==> Staging verified official BASS & BASSFLAC libraries for $($abi.Name)"
+        & (Join-Path $PSScriptRoot 'fetch_bass.ps1') -Platform android -Arch $abi.Name -OutDir $outDir
+        foreach ($bassLib in @('libbass.so', 'libbassflac.so')) {
+            $bp = Join-Path $outDir $bassLib
+            $bph = (& $llvmReadobj --program-headers $bp) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw "llvm-readobj failed on $bp" }
+            $bLoads = [regex]::Matches($bph, '(?s)ProgramHeader\s*\{\s*Type:\s*PT_LOAD\b.*?\n\s*\}')
+            foreach ($bm in $bLoads) {
+                if ($bm.Value -notmatch 'Alignment:\s*16384\b') {
+                    throw "ELF 16KB page alignment check failed in $($abi.Name)/$bassLib"
+                }
+            }
         }
     }
 }

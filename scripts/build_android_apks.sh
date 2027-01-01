@@ -78,7 +78,30 @@ echo "==> Building MusicFox Android ${VERSION} (versionName=${VER_NO_V} versionC
 
 LDFLAGS="-s -w -X github.com/Scluzlep/musicfox-gui/internal/config.AppVersion=${VER_NO_V}"
 JNILIBS_DIR="${REPO_ROOT}/android/app/src/main/jniLibs"
-rm -rf "$JNILIBS_DIR"
+ASSETS_DIR="${REPO_ROOT}/android/app/src/main/assets"
+rm -rf "$JNILIBS_DIR" "$ASSETS_DIR"
+mkdir -p "$ASSETS_DIR"
+cp "${REPO_ROOT}/THIRD_PARTY_NOTICES.txt" "${ASSETS_DIR}/THIRD_PARTY_NOTICES.txt"
+
+verify_elf_16k() {
+  local so_path="$1"
+  "$LLVM_READOBJ" --program-headers "$so_path" | awk -v f="$so_path" '
+    /ProgramHeader \{/ { in_ph = 1; is_load = 0; align_ok = 0; next }
+    in_ph && /Type: PT_LOAD/ { is_load = 1 }
+    in_ph && $1 == "Alignment:" && $2 == "16384" { align_ok = 1 }
+    in_ph && /\}/ {
+      if (is_load) {
+        load_cnt++
+        if (!align_ok) {
+          print "PT_LOAD without 16384 alignment in " f "!" > "/dev/stderr"
+          exit 1
+        }
+      }
+      in_ph = 0
+    }
+    END { if (load_cnt == 0) { print "No PT_LOAD segments in " f "!" > "/dev/stderr"; exit 1 } }
+  '
+}
 
 build_abi() {
   local abi="$1" goarch="$2" goarm="$3" triple="$4"
@@ -119,6 +142,11 @@ build_abi() {
     echo "error: unexpected libc++_shared.so dependency in ${abi}" >&2
     exit 1
   fi
+
+  echo "==> Staging verified official BASS & BASSFLAC libraries for ${abi}"
+  bash "${REPO_ROOT}/scripts/fetch_bass.sh" android "$abi" "$out_dir"
+  verify_elf_16k "${out_dir}/libbass.so"
+  verify_elf_16k "${out_dir}/libbassflac.so"
 }
 
 build_abi "arm64-v8a"   "arm64" ""  "aarch64-linux-android28"
@@ -216,9 +244,17 @@ for variant in "${VARIANTS[@]}"; do
 done
 
 for variant in "${VARIANTS[@]}"; do
+  "$AAPT2" dump badging "${DIST_DIR}/MusicFox-${VERSION}-android-${variant}.apk" >/dev/null
   BADGING_DUMP="$("$AAPT2" dump badging "${DIST_DIR}/MusicFox-${VERSION}-android-${variant}.apk")"
   echo "$BADGING_DUMP" | grep -q "package: name='com\.scluzlep\.musicfox'"
   echo "$BADGING_DUMP" | grep -q "versionName='${VER_NO_V}'"
+done
+
+for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+  APK_LIST="$(unzip -Z1 "${DIST_DIR}/MusicFox-${VERSION}-android-${abi}.apk")"
+  echo "$APK_LIST" | grep -qx "lib/${abi}/libbass.so"
+  echo "$APK_LIST" | grep -qx "lib/${abi}/libbassflac.so"
+  echo "$APK_LIST" | grep -qx "assets/THIRD_PARTY_NOTICES.txt"
 done
 
 ARM64_APK="${DIST_DIR}/MusicFox-${VERSION}-android-arm64-v8a.apk"

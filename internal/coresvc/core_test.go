@@ -962,6 +962,36 @@ func TestPlaybackProgressPersistenceAndResume(t *testing.T) {
 	}
 }
 
+func TestSetAudioEngineControlAndPersistence(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("MUSICFOX_DATA_DIR", dir)
+	inst, err := StartEmbedded(Options{DataDir: dir, CacheDir: t.TempDir(), DisableShell: true})
+	if err != nil {
+		t.Fatalf("StartEmbedded: %v", err)
+	}
+	defer inst.Shutdown()
+
+	if got := inst.Snapshot().AudioEngine; got != "auto" {
+		t.Fatalf("initial AudioEngine = %q, want auto", got)
+	}
+	if err := inst.Control(protocol.ControlRequest{Action: "set_audio_engine", AudioEngine: "legacy"}); err != nil {
+		t.Fatalf("set_audio_engine(legacy): %v", err)
+	}
+	snap := inst.Snapshot()
+	if snap.AudioEngine != "legacy" || snap.ActiveAudioBackend != "legacy" {
+		t.Fatalf("after legacy: engine=%q backend=%q", snap.AudioEngine, snap.ActiveAudioBackend)
+	}
+	if loaded := config.LoadConfig().AudioEngine; loaded != "legacy" {
+		t.Fatalf("persisted AudioEngine = %q, want legacy", loaded)
+	}
+	if err := inst.Control(protocol.ControlRequest{Action: "set_audio_engine", AudioEngine: "invalid"}); err != nil {
+		t.Fatalf("set_audio_engine(invalid): %v", err)
+	}
+	if got := inst.Snapshot().AudioEngine; got != "auto" {
+		t.Fatalf("normalized invalid AudioEngine = %q, want auto", got)
+	}
+}
+
 func TestSetLoudnessNormControlAndPersistence(t *testing.T) {
 	svc := newTestCoreService(t)
 	ts := httptest.NewServer(svc.routes())

@@ -607,6 +607,9 @@ type App struct {
 	btnAudioEnhOn           widget.Clickable
 	btnAudioEnhOff          widget.Clickable
 	btnAudioEnhInfo         widget.Clickable
+	btnAudioEngineAuto      widget.Clickable
+	btnAudioEngineBass      widget.Clickable
+	btnAudioEngineLegacy    widget.Clickable
 	btnLoudnessNormOn       widget.Clickable
 	btnLoudnessNormOff      widget.Clickable
 
@@ -967,6 +970,7 @@ func Run(client *protocol.Client) {
 				NPLyricFontSize:     cfg.NPLyricFontSize,
 				LyricsBackground:    cfg.LyricsBackground,
 				ShowClock:           cfg.ShowClock,
+				AudioEngine:         cfg.AudioEngine,
 				AudioDeviceID:       cfg.AudioDeviceID,
 				AudioEnhancements:   cfg.AudioEnhancements,
 				LoudnessNorm:        cfg.LoudnessNorm,
@@ -2593,6 +2597,8 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		a.AutoStartOpenUI != b.AutoStartOpenUI ||
 		a.UIFontFamily != b.UIFontFamily ||
 		a.ShowClock != b.ShowClock ||
+		a.AudioEngine != b.AudioEngine ||
+		a.ActiveAudioBackend != b.ActiveAudioBackend ||
 		a.AudioDeviceID != b.AudioDeviceID ||
 		a.AudioEnhancements != b.AudioEnhancements ||
 		a.LoudnessNorm != b.LoudnessNorm ||

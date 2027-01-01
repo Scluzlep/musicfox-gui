@@ -11,6 +11,27 @@ import (
 	"testing"
 )
 
+func TestNormalizeAudioEngine(t *testing.T) {
+	cases := map[string]string{
+		"":         "auto",
+		"auto":     "auto",
+		" AUTO ":   "auto",
+		"bass":     "bass",
+		"BASS":     "bass",
+		"legacy":   "legacy",
+		" Legacy ": "legacy",
+		"unknown":  "auto",
+	}
+	for in, want := range cases {
+		if got := NormalizeAudioEngine(in); got != want {
+			t.Fatalf("NormalizeAudioEngine(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if def := DefaultConfig().AudioEngine; def != "auto" {
+		t.Fatalf("DefaultConfig().AudioEngine = %q, want auto", def)
+	}
+}
+
 func TestNormalizeLyricConfig(t *testing.T) {
 	l := LyricConfig{
 		Width:          100,

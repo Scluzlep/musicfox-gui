@@ -52,11 +52,16 @@ jobs:
           GOARCH: amd64
         run: go test -tags noopengl -v -count=1 -skip '^TestIndexPositionRunes$' ./internal/ops ./layout ./widget ./text ./gpu
 
+      - name: Stage verified official BASS runtime for headless tests
+        shell: pwsh
+        run: ./scripts/fetch_bass.ps1 -Platform windows -Arch amd64 -OutDir dist/bass-test-windows
+
       - name: Run tests
         env:
           CGO_ENABLED: '0'
           GOOS: windows
           GOARCH: amd64
+          MUSICFOX_REQUIRE_NATIVE_BASS_TESTS: '1'
         run: go test -tags noopengl -v -count=1 ./assets ./cmd/... ./internal/...
 
       - name: Build release packages
@@ -141,11 +146,18 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: go vet ./...
 
+      - name: Stage verified official BASS runtime for headless tests
+        run: |
+          sed -i 's/\r$//' scripts/fetch_bass.sh
+          chmod +x scripts/fetch_bass.sh
+          bash scripts/fetch_bass.sh linux "${{ matrix.goarch }}" dist/bass-test-linux-${{ matrix.goarch }}
+
       - name: Run tests
         env:
           CGO_ENABLED: '1'
           GOOS: linux
           GOARCH: ${{ matrix.goarch }}
+          MUSICFOX_REQUIRE_NATIVE_BASS_TESTS: '1'
         run: go test -timeout 3m -v -count=1 ./assets ./cmd/... ./internal/...
 
       - name: Build Linux tar.gz and deb packages
@@ -287,12 +299,19 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: go vet ./...
 
+      - name: Stage verified official BASS runtime for headless tests
+        run: |
+          perl -pi -e 's/\r\n/\n/g' scripts/fetch_bass.sh
+          chmod +x scripts/fetch_bass.sh
+          bash scripts/fetch_bass.sh darwin arm64 dist/bass-test-darwin-arm64
+
       - name: Run tests (darwin/arm64)
         env:
           CGO_ENABLED: '1'
           GOOS: darwin
           GOARCH: arm64
           MACOSX_DEPLOYMENT_TARGET: '13.0'
+          MUSICFOX_REQUIRE_NATIVE_BASS_TESTS: '1'
         run: go test -timeout 3m -v -count=1 ./assets ./cmd/... ./internal/...
 
       - name: Import optional Apple Developer ID certificate

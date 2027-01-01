@@ -35,9 +35,10 @@ TAR_ROOT="$STAGE_DIR/$PKG_NAME"
 DEB_ROOT="$STAGE_DIR/deb-root"
 
 rm -rf "$STAGE_DIR"
-mkdir -p "$DIST_DIR" "$TAR_ROOT" \
+mkdir -p "$DIST_DIR" "$TAR_ROOT" "$TAR_ROOT/lib" \
   "$DEB_ROOT/DEBIAN" \
   "$DEB_ROOT/usr/bin" \
+  "$DEB_ROOT/usr/lib/musicfox" \
   "$DEB_ROOT/usr/share/applications" \
   "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
   "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps" \
@@ -103,8 +104,13 @@ StartupWMClass=musicfox
 DESKTOP
 chmod 0644 "$TAR_ROOT/musicfox.desktop"
 
+echo "Staging verified official BASS & BASSFLAC runtime libraries for linux/${GOARCH}..."
+bash "$ROOT_DIR/scripts/fetch_bass.sh" linux "$GOARCH" "$TAR_ROOT/lib"
+
 cp "$ROOT_DIR/README.md" "$TAR_ROOT/README.md"
 chmod 0644 "$TAR_ROOT/README.md"
+cp "$ROOT_DIR/THIRD_PARTY_NOTICES.txt" "$TAR_ROOT/THIRD_PARTY_NOTICES.txt"
+chmod 0644 "$TAR_ROOT/THIRD_PARTY_NOTICES.txt"
 
 TAR_FILE="$DIST_DIR/${PKG_NAME}.tar.gz"
 rm -f "$TAR_FILE"
@@ -132,8 +138,11 @@ StartupWMClass=musicfox
 DESKTOP
 chmod 0644 "$DEB_ROOT/usr/share/applications/musicfox.desktop"
 
+install -m 0644 "$TAR_ROOT/lib/libbass.so" "$DEB_ROOT/usr/lib/musicfox/libbass.so"
+install -m 0644 "$TAR_ROOT/lib/libbassflac.so" "$DEB_ROOT/usr/lib/musicfox/libbassflac.so"
 install -m 0644 "$ROOT_DIR/assets/musicfox.png" "$DEB_ROOT/usr/share/icons/hicolor/512x512/apps/musicfox.png"
 install -m 0644 "$ROOT_DIR/README.md" "$DEB_ROOT/usr/share/doc/musicfox/README.md"
+install -m 0644 "$ROOT_DIR/THIRD_PARTY_NOTICES.txt" "$DEB_ROOT/usr/share/doc/musicfox/THIRD_PARTY_NOTICES.txt"
 
 INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
 cat >"$DEB_ROOT/DEBIAN/control" <<CONTROL

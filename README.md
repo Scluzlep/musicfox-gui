@@ -1,6 +1,16 @@
-# MusicFox v3.1.4
+# MusicFox v3.2.0
 
-零 Chromium / 零 WebView2 / 纯 Go 原生架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+零 Chromium / 零 WebView2 / 原生 Go 架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.2.0 核心亮点
+
+- **全平台原生 BASS + BASSFLAC 音频引擎（大幅降低 Go PCM 轮询开销）**：
+  - 集成官方 Un4seen **BASS 2.4** 与 **BASSFLAC 2.4** 原生解码与播放管线（macOS `arm64/amd64` `Contents/Frameworks/`、Windows `amd64` `CGO_ENABLED=0` `lib\`、Linux `amd64/arm64` `lib/` 或 `.deb` `/usr/lib/musicfox/`、Android 四架构 `16KB` 对齐 `jniLibs/`）。
+  - 播放缓冲与解码完全下沉至原生 C 线程（`2s` 原生播放缓冲 + `5s` 渐进式流缓冲 + `256 KiB` 异步文件预读），彻底消除 Go 调度抖动导致的爆音/卡顿。
+  - **纯私密应用内加载**：仅从应用私有目录加载官方库（编译期校验固定 SHA-256），不搜索全局 `PATH` / `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH`。
+  - **单请求渐进式流式播放与无感回退**：缓存未命中时通过单一 HTTP 请求直接向 BASS `STREAMFILE_BUFFER` 供给数据，支持中断/切歌即时唤醒、Seek 与下载完成后直切本地文件；若库不可用、遇到非常规格式或自定义设备模式不匹配，自动在已打开流上回退至传统引擎（不重复请求）。
+  - **音频引擎模式可切换**：设置页「声音与输出 → 音频引擎」支持 `自动`（默认优先 BASS）/ `BASS` / `传统引擎` 切换，保留完整 Metal 全屏修复、响度均衡、进度时钟、取消/试听判定与设备切换行为。
+  - **第三方声明**：分发包内附 `THIRD_PARTY_NOTICES.txt`（BASS / BASSFLAC 仅限非商业免费使用，商业用途需联系 Un4seen Developments 授权）。
 
 ## v3.1.4 核心亮点
 

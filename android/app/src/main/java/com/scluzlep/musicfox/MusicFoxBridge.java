@@ -44,6 +44,14 @@ public final class MusicFoxBridge {
                 return;
             }
             appContext = app;
+            try {
+                System.loadLibrary("bass");
+                try {
+                    System.loadLibrary("bassflac");
+                } catch (Throwable ignored) {
+                }
+            } catch (Throwable ignored) {
+            }
             Gio.init(app);
             int sampleRate = queryNativeOutputSampleRate(app);
             nativeInit(

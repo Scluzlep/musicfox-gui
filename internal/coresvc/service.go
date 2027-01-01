@@ -340,6 +340,7 @@ func startService(opts Options, flags coreFlags, drv PlatformDriver) (*Instance,
 		sysVolPct:   -1,
 	}
 	svc.player = player.NewEngine(cfg.Volume, svc.onTrackEnded)
+	svc.player.SetAudioEngineMode(cfg.AudioEngine)
 	svc.player.SetLoudnessNormalization(cfg.LoudnessNorm)
 	svc.player.SetOnStreamError(svc.onStreamError)
 	svc.player.SetOnDownloadComplete(svc.triggerPrefetchNext)
@@ -509,6 +510,13 @@ func (s *coreService) shutdown() {
 	s.quitOnce.Do(func() {
 		close(s.quitCh)
 	})
+}
+
+func (s *coreService) activeAudioBackendName() string {
+	if s.player == nil {
+		return ""
+	}
+	return s.player.ActiveBackendName()
 }
 
 func (s *coreService) effectivePositionMs() (posMs, durMs int64, playing bool) {
@@ -1114,6 +1122,8 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		LyricsBackground:    s.cfg.LyricsBackground,
 		Source:              clonePlaySource(s.playSource),
 		ShowClock:           s.cfg.ShowClock,
+		AudioEngine:         config.NormalizeAudioEngine(s.cfg.AudioEngine),
+		ActiveAudioBackend:  s.activeAudioBackendName(),
 		AudioDeviceID:       s.cfg.AudioDeviceID,
 		AudioEnhancements:   s.cfg.AudioEnhancements,
 		LoudnessNorm:        s.cfg.LoudnessNorm,

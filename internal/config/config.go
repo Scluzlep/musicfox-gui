@@ -114,6 +114,7 @@ type Config struct {
 	NPLyricFontSize   float32       `json:"np_lyric_font_size"`   // 14..32 (default 20)
 	LyricsBackground  string        `json:"lyrics_background"`    // "off" | "gradient" | "blur" | "dynamic"
 	ShowClock         bool          `json:"show_clock"`
+	AudioEngine       string        `json:"audio_engine"` // "auto" (default) | "bass" | "legacy"
 	AudioDeviceID     string        `json:"audio_device_id"`
 	AudioEnhancements bool          `json:"audio_enhancements"`
 	LoudnessNorm      bool          `json:"loudness_norm"`
@@ -345,6 +346,7 @@ func DefaultConfig() Config {
 		NPLyricFontSize:   20,
 		LyricsBackground:  "blur",
 		ShowClock:         true,
+		AudioEngine:       "auto",
 		AudioDeviceID:     "default",
 		AudioEnhancements: false,
 		LoudnessNorm:      false,
@@ -426,6 +428,7 @@ func LoadConfig() Config {
 	cfg.NPLyricFontWeight = NormalizeNPLyricFontWeight(cfg.NPLyricFontWeight)
 	cfg.NPLyricFontSize = NormalizeNPLyricFontSize(cfg.NPLyricFontSize)
 	cfg.LyricsBackground = NormalizeLyricsBackground(cfg.LyricsBackground)
+	cfg.AudioEngine = NormalizeAudioEngine(cfg.AudioEngine)
 	cfg.AudioDeviceID = strings.TrimSpace(cfg.AudioDeviceID)
 	if cfg.AudioDeviceID == "" {
 		cfg.AudioDeviceID = "default"
@@ -549,6 +552,18 @@ func NormalizeNPLyricFontSize(sz float32) float32 {
 		return 32
 	}
 	return sz
+}
+
+// NormalizeAudioEngine returns "bass", "legacy", or "auto" (default).
+func NormalizeAudioEngine(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "bass":
+		return "bass"
+	case "legacy":
+		return "legacy"
+	default:
+		return "auto"
+	}
 }
 
 // NormalizeLyricsBackground normalizes NowPlaying background mode: off | gradient | blur | dynamic.

@@ -1,0 +1,50 @@
+MusicFox Third-Party Audio Library Notices
+===========================================
+
+This distribution may bundle runtime binaries of the following third-party
+audio libraries under their respective terms:
+
+1. BASS 2.4 Audio Library
+   Copyright (c) 1999-2025 Un4seen Developments Ltd. All rights reserved.
+   Website: https://www.un4seen.com/
+
+   Distribution / License Summary (from official bass.txt):
+   BASS is free for non-commercial use. If you are a non-commercial entity
+   (e.g. an individual) and you are not making any money from your product
+   (through sales/advertising/etc.), you can use BASS in it for free.
+   Commercial use requires a commercial licence from Un4seen Developments Ltd.
+   (see https://www.un4seen.com/ for current licensing terms and pricing).
+
+   TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, BASS IS PROVIDED "AS IS",
+   WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT
+   LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A
+   PARTICULAR PURPOSE. THE AUTHORS SHALL NOT BE HELD LIABLE FOR ANY DAMAGE THAT
+   MAY RESULT FROM THE USE OF BASS. YOU USE BASS ENTIRELY AT YOUR OWN RISK.
+
+   All trademarks and other registered names contained in the BASS package are
+   the property of their respective owners.
+
+   Credits included in BASS:
+   - MP3 decoding is based on minimp3 (https://github.com/lieff/minimp3).
+   - Ogg Vorbis decoding is based on libogg/vorbis,
+     Copyright (c) 2002-2020 Xiph.org Foundation.
+
+2. BASSFLAC 2.4 Add-on
+   Copyright (c) 2004-2026 Un4seen Developments Ltd. All rights reserved.
+   Website: https://www.un4seen.com/
+
+   Distribution / License Summary (from official bassflac.txt):
+   BASSFLAC is free to use with BASS under the same non-commercial / commercial
+   conditions and warranty disclaimer.
+
+   TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, BASSFLAC IS PROVIDED
+   "AS IS", WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED,
+   INCLUDING BUT NOT LIMITED TO THE IMPLIED WARRANTIES OF MERCHANTABILITY
+   AND/OR FITNESS FOR A PARTICULAR PURPOSE. THE AUTHORS SHALL NOT BE HELD
+   LIABLE FOR ANY DAMAGE THAT MAY RESULT FROM THE USE OF BASSFLAC. YOU USE
+   BASSFLAC ENTIRELY AT YOUR OWN RISK.
+
+   Credits included in BASSFLAC:
+   - FLAC decoding is based on libFLAC,
+     Copyright (c) 2000-2009 Josh Coalson,
+     Copyright (C) 2011-2025 Xiph.Org Foundation.

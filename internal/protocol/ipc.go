@@ -223,6 +223,8 @@ type PlayerSnapshot struct {
 	LyricsBackground    string               `json:"lyrics_background,omitempty"`
 	Source              *PlaySource          `json:"source,omitempty"`
 	ShowClock           bool                 `json:"show_clock"`
+	AudioEngine         string               `json:"audio_engine,omitempty"`
+	ActiveAudioBackend  string               `json:"active_audio_backend,omitempty"`
 	AudioDeviceID       string               `json:"audio_device_id"`
 	AudioEnhancements   bool                 `json:"audio_enhancements"`
 	LoudnessNorm        bool                 `json:"loudness_norm"`
@@ -286,6 +288,7 @@ type ControlRequest struct {
 	NPLyricFontSize     *float32              `json:"np_lyric_font_size,omitempty"`
 	LyricsBackground    *string               `json:"lyrics_background,omitempty"`
 	ShowClock           *bool                 `json:"show_clock,omitempty"`
+	AudioEngine         string                `json:"audio_engine,omitempty"`
 	AudioDeviceID       string                `json:"audio_device_id,omitempty"`
 	AudioEnhancements   *bool                 `json:"audio_enhancements,omitempty"`
 	LoudnessNorm        *bool                 `json:"loudness_norm,omitempty"`

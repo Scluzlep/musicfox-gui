@@ -381,7 +381,10 @@ func Uninstall(opts UninstallOptions) error {
 		"musicfox-ui.exe",
 		"musicfox-ctl.exe",
 		"README.md",
+		"THIRD_PARTY_NOTICES.txt",
 		"portable.mode",
+		filepath.Join("lib", "bass.dll"),
+		filepath.Join("lib", "bassflac.dll"),
 	}
 	for _, name := range appFiles {
 		p := filepath.Join(absInstallDir, name)
@@ -389,6 +392,7 @@ func Uninstall(opts UninstallOptions) error {
 			return fmt.Errorf("remove %s: %w", name, err)
 		}
 	}
+	_ = os.Remove(filepath.Join(absInstallDir, "lib"))
 	if err := removeAllWithRetry(filepath.Join(absInstallDir, "cache"), removeMaxAttempts, removeRetryDelay); err != nil {
 		return fmt.Errorf("remove cache directory: %w", err)
 	}
