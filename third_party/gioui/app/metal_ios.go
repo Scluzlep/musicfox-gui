@@ -43,6 +43,8 @@ import "C"
 
 func configureMetalPresentation(_, _ C.CFTypeRef) bool { return true }
 
+func (c *mtlContext) waitForMetalFrame() bool { return false }
+
 func getMetalLayer(view C.CFTypeRef) C.CFTypeRef {
 	return C.getMetalLayer(view)
 }

@@ -64,6 +64,7 @@ static CFTypeRef newCommandQueue(CFTypeRef devRef) {
 import "C"
 
 type mtlContext struct {
+	window      *window
 	transaction bool
 	dev         C.CFTypeRef
 	view        C.CFTypeRef
@@ -92,6 +93,7 @@ func newMtlContext(w *window) (*mtlContext, error) {
 	}
 	C.setupLayer(layer, dev)
 	return &mtlContext{
+		window:      w,
 		dev:         dev,
 		transaction: configureMetalPresentation(layer, dev),
 		view:        view,
@@ -116,6 +118,7 @@ func (c *mtlContext) RenderTarget() (gpu.RenderTarget, error) {
 		Texture:                 uintptr(c.texture),
 		Drawable:                uintptr(c.drawable),
 		PresentsWithTransaction: c.transaction,
+		WaitForCompletion:       c.waitForMetalFrame(),
 	}, nil
 }
 

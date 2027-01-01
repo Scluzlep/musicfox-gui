@@ -94,6 +94,12 @@ func metalUsesTransaction(name, override string) bool {
 	return !strings.Contains(name, "adreno") && !strings.Contains(name, "unixnu") && !strings.Contains(name, "nativemetal")
 }
 
+// Keep the layer policy stable even when the menu bar covers fullscreen.
+// Only NativeMetal needs the render fence before acquiring another drawable.
+func (c *mtlContext) waitForMetalFrame() bool {
+	return !c.transaction && c.window.metalFullscreen.Load()
+}
+
 func getMetalLayer(view C.CFTypeRef) C.CFTypeRef {
 	return C.getMetalLayer(view)
 }

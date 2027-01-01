@@ -12,6 +12,7 @@ import (
 	"runtime"
 	"runtime/cgo"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -370,6 +371,8 @@ type window struct {
 
 	scale  float32
 	config Config
+	// The renderer reads the AppKit mode from a different goroutine.
+	metalFullscreen atomic.Bool
 
 	keysDown map[key.Name]struct{}
 	// cmdKeys is for storing the current key event while
@@ -923,6 +926,7 @@ func gio_firstRectForCharacterRange(h C.uintptr_t, crng C.NSRange, actual C.NSRa
 func (w *window) draw() {
 	cnf := w.config
 	w.updateWindowMode()
+	w.metalFullscreen.Store(w.config.Mode == Fullscreen)
 	if w.config != cnf {
 		w.ProcessEvent(ConfigEvent{Config: w.config})
 	}

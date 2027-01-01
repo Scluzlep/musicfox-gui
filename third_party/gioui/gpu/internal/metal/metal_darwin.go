@@ -524,11 +524,17 @@ func newMetalDevice(api driver.Metal) (driver.Device, error) {
 	return b, nil
 }
 
-func (b *Backend) BeginFrame(target driver.RenderTarget, clear bool, viewport image.Point) driver.Texture {
+func (b *Backend) waitForLastFrame() {
 	if b.lastCmdBuffer != 0 {
 		C.cmdBufferWaitUntilCompleted(b.lastCmdBuffer)
+		C.CFRelease(b.lastCmdBuffer)
+		b.lastCmdBuffer = 0
 		b.stagingOff = 0
 	}
+}
+
+func (b *Backend) BeginFrame(target driver.RenderTarget, clear bool, viewport image.Point) driver.Texture {
+	b.waitForLastFrame()
 	b.target = driver.MetalRenderTarget{}
 	if target == nil {
 		return nil
@@ -589,6 +595,11 @@ func (b *Backend) EndFrame() {
 	target := b.target
 	b.target = driver.MetalRenderTarget{}
 	b.endCmdBuffer(false, target)
+	// nextDrawable runs before BeginFrame. For synchronous targets wait
+	// here, while the context still owns the drawable, instead of there.
+	if target.WaitForCompletion {
+		b.waitForLastFrame()
+	}
 }
 
 func (b *Backend) endCmdBuffer(wait bool, target driver.MetalRenderTarget) {

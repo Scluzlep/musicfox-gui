@@ -34,6 +34,8 @@ type MetalRenderTarget struct {
 	Drawable uintptr
 	// PresentsWithTransaction must match the drawable's CAMetalLayer.
 	PresentsWithTransaction bool
+	// WaitForCompletion moves the render fence before EndFrame returns.
+	WaitForCompletion bool
 }
 
 type VulkanRenderTarget struct {
