@@ -549,11 +549,11 @@ type App struct {
 	btnSetEnabled   widget.Clickable
 	btnSetMenuBar   widget.Clickable
 
- btnMenuAuto widget.Clickable
- btnMenuFixed widget.Clickable
- btnMenuApply widget.Clickable
-    menuWidthEditor widget.Editor
-    lastMenuWidth int
+	btnMenuAuto     widget.Clickable
+	btnMenuFixed    widget.Clickable
+	btnMenuApply    widget.Clickable
+	menuWidthEditor widget.Editor
+	lastMenuWidth   int
 
 	btnSetLock      widget.Clickable
 	btnSetDouble    widget.Clickable
