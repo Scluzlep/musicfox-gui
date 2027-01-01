@@ -41,7 +41,7 @@ void mf_tray_create(const uint8_t *icon_rgba, int icon_w, int icon_h);
 void mf_tray_update_menu(const char *track_label, int playing, int liked, int has_track,
                          const char *play_mode, int lyric_enabled, int menubar_enabled,
                          int lyric_locked, int double_line);
-void mf_tray_update_lyric(const char *text, int show_lyric);
+void mf_tray_update_lyric(const char *text, int show_lyric, int fixed, int width, double duration, double elapsed, int playing);
 void mf_tray_destroy(void);
 
 // Desktop floating lyric overlay (NSPanel + CoreText/CoreGraphics)

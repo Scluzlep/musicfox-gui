@@ -40,7 +40,7 @@
 ## v3.1.0 核心亮点
 
 - **macOS 原生桌面端（Apple Silicon `darwin-arm64` 与 Intel `darwin-amd64`）**：基于 Gio Metal 原生渲染、CoreAudio（`oto/v3`）音频输出与 CoreText 系统 CJK 字体加载（自动探测 `PingFang SC` / `Hiragino Sans GB` / `STHeiti` 等系统字体），支持无边框窗口与自定义标题栏、深色模式与系统强调色同步、窗口位置记忆及原生 `NSOpenPanel` 目录选择。
-- **macOS 菜单栏托盘、菜单栏歌词与桌面悬浮歌词**：顶部 `NSStatusItem` 原生状态栏托盘与可独立开关的实时菜单栏歌词（基于原生 `attributedTitle` 限宽截断，兼容 macOS 26 Tahoe）；无边框透明 `NSPanel` 桌面悬浮歌词（CoreText/CoreGraphics 描边与逐字高亮扫光，兼容多桌面与全屏辅助空间，支持锁定穿透与解锁拖拽/滚轮调字号）。
+- **macOS 菜单栏托盘、菜单栏歌词与桌面悬浮歌词**：顶部 `NSStatusItem` 原生状态栏托盘与可独立开关的实时菜单栏歌词（设置 → 桌面歌词 → 菜单栏歌词宽度，默认自适应至 210 pt，也可输入 40–600 pt 的固定宽度并按回车或点“应用”。两种模式下长句都会自动滚动，短句保持静止）；无边框透明 `NSPanel` 桌面悬浮歌词（CoreText/CoreGraphics 描边与逐字高亮扫光，兼容多桌面与全屏辅助空间，支持锁定穿透与解锁拖拽/滚轮调字号）。
 - **macOS 系统集成与应用内更新**：接入 `MPNowPlayingInfoCenter` + `MPRemoteCommandCenter` 媒体控制与耳机播控、Carbon `RegisterEventHotKey` 全局快捷键、CoreAudio 输出设备枚举与系统声音设置跳转、`LaunchAgents` 开机自启、Homebrew `ffmpeg` 解码兜底探测（`/opt/homebrew/bin/ffmpeg`、`/usr/local/bin/ffmpeg`），以及 `.dmg` / `.tar.gz` 应用内更新（支持可写 `.app` 包安全原子替换）。
 - **Go 工具链升级至 `1.27.5`**：同步升级 `go.mod`、`third_party/gioui/go.mod` 与 CI 构建环境。
 

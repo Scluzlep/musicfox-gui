@@ -187,12 +187,15 @@ func (d *darwinDriver) UpdateOverlay(ov OverlayState) {
 	d.mu.Unlock()
 	if mgr != nil {
 		mgr.UpdateLyric(darwin.OverlayState{
-			Line1:      ov.Line1,
-			Line2:      ov.Line2,
-			SweepRatio: ov.SweepRatio,
-			Locked:     ov.Locked,
-			DoubleLine: ov.DoubleLine,
-			Playing:    ov.Playing,
+			LineStartMs:    ov.LineStartMs,
+			LineElapsedMs:  ov.LineElapsedMs,
+			LineDurationMs: ov.LineDurationMs,
+			Line1:          ov.Line1,
+			Line2:          ov.Line2,
+			SweepRatio:     ov.SweepRatio,
+			Locked:         ov.Locked,
+			DoubleLine:     ov.DoubleLine,
+			Playing:        ov.Playing,
 		})
 	}
 }

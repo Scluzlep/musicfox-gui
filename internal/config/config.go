@@ -27,6 +27,8 @@ const (
 type LyricConfig struct {
 	Enabled            bool    `json:"enabled"`
 	MenuBarEnabled     bool    `json:"menu_bar_enabled"`
+	MenuBarFixed       bool    `json:"menu_bar_fixed"`
+	MenuBarWidth       int     `json:"menu_bar_width"`
 	Locked             bool    `json:"locked"`
 	X                  int     `json:"x"`
 	Y                  int     `json:"y"`
@@ -357,6 +359,7 @@ func DefaultConfig() Config {
 		Lyric: LyricConfig{
 			Enabled:            true,
 			MenuBarEnabled:     runtime.GOOS == "darwin",
+			MenuBarWidth:       DefaultMenuBarWidth,
 			Locked:             true,
 			X:                  -1,
 			Y:                  -3,
@@ -595,8 +598,19 @@ func NormalizeCacheConfig(c *Config) {
 	}
 }
 
+// Menu bar widths describe the text area in AppKit points, excluding the icon.
+const (
+	MinMenuBarWidth     = 40
+	DefaultMenuBarWidth = 210
+	MaxMenuBarWidth     = 600
+)
+
 // NormalizeLyricConfig clamps and normalizes desktop lyric dimensions, typography, and colors.
 func NormalizeLyricConfig(l *LyricConfig) {
+	if l.MenuBarWidth == 0 {
+		l.MenuBarWidth = DefaultMenuBarWidth
+	}
+	l.MenuBarWidth = min(MaxMenuBarWidth, max(MinMenuBarWidth, l.MenuBarWidth))
 	if l.Width == 0 {
 		l.Width = 1100
 	} else if l.Width < 400 {

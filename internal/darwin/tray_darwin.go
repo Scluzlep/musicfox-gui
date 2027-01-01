@@ -18,12 +18,14 @@ import (
 )
 
 type TrayController struct {
-	mu      sync.Mutex
-	closed  bool
-	cfg     config.Config
-	shell   ShellState
-	lastLyr string
-	lastShow bool
+	mu                                   sync.Mutex
+	closed                               bool
+	cfg                                  config.Config
+	shell                                ShellState
+	lastLyr                              string
+	lastShow                             bool
+	lastStart, lastDuration, lastElapsed int64
+	lastPlaying                          bool
 }
 
 func NewTray(cfg config.Config) *TrayController {
@@ -36,8 +38,8 @@ func NewTray(cfg config.Config) *TrayController {
 	} else {
 		C.mf_tray_create(nil, 0, 0)
 	}
-	t := &TrayController{cfg: cfg}
-	t.syncMenuLocked()
+	t := &TrayController{}
+	t.ApplyConfig(cfg)
 	return t
 }
 
@@ -50,14 +52,15 @@ func (t *TrayController) ApplyConfig(cfg config.Config) {
 		t.mu.Unlock()
 		return
 	}
+	prev := t.cfg.Lyric
 	t.cfg = cfg
+	t.syncMenuLocked()
 	show := cfg.Lyric.MenuBarEnabled
-	lyr := t.lastLyr
-	t.lastShow = show
+	if t.lastShow != show || (show && (prev.MenuBarFixed != cfg.Lyric.MenuBarFixed || prev.MenuBarWidth != cfg.Lyric.MenuBarWidth)) {
+		t.lastShow = show
+		t.pushLyricLocked()
+	}
 	t.mu.Unlock()
-
-	t.syncMenu()
-	t.pushLyric(lyr, show)
 }
 
 func (t *TrayController) UpdateShell(st ShellState) {
@@ -105,28 +108,37 @@ func (t *TrayController) UpdateLyric(ov OverlayState) {
 		return
 	}
 	show := t.cfg.Lyric.MenuBarEnabled
-	if !show && !t.lastShow {
-		t.lastLyr = strings.TrimSpace(ov.Line1)
-		t.mu.Unlock()
-		return
-	}
-	line := strings.TrimSpace(ov.Line1)
-	if !t.shouldPushLyricLocked(line, show) {
-		t.mu.Unlock()
-		return
+	changed := t.shouldPushLyricLocked(strings.TrimSpace(ov.Line1), show)
+	delta := ov.LineElapsedMs - t.lastElapsed
+	timingChanged := delta < -100 || delta > 450 || t.lastStart != ov.LineStartMs || t.lastDuration != ov.LineDurationMs || t.lastPlaying != ov.Playing
+	t.lastElapsed = ov.LineElapsedMs
+	t.lastStart, t.lastDuration, t.lastPlaying = ov.LineStartMs, ov.LineDurationMs, ov.Playing
+	if changed || (show && timingChanged) {
+		t.pushLyricLocked()
 	}
 	t.mu.Unlock()
-	t.pushLyric(line, show)
 }
 
-func (t *TrayController) pushLyric(line string, show bool) {
-	cs := C.CString(line)
+// Enqueue on the main queue under the lock so a stale line cannot override a
+// newer width or re-enable the lyric after the user has switched it off.
+func (t *TrayController) pushLyricLocked() {
+	cs := C.CString(t.lastLyr)
 	defer C.free(unsafe.Pointer(cs))
-	s := C.int(0)
-	if show {
-		s = 1
+	var show, fixed, playing C.int
+	if t.lastShow {
+		show = 1
 	}
-	C.mf_tray_update_lyric(cs, s)
+	if t.cfg.Lyric.MenuBarFixed {
+		fixed = 1
+	}
+	if t.lastPlaying {
+		playing = 1
+	}
+	width := config.DefaultMenuBarWidth
+	if t.cfg.Lyric.MenuBarFixed && t.cfg.Lyric.MenuBarWidth > 0 {
+		width = t.cfg.Lyric.MenuBarWidth
+	}
+	C.mf_tray_update_lyric(cs, show, fixed, C.int(width), C.double(t.lastDuration)/1000, C.double(t.lastElapsed)/1000, playing)
 }
 
 func (t *TrayController) syncMenu() {

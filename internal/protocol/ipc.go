@@ -196,6 +196,8 @@ type PlayerSnapshot struct {
 	WordProgress        float64              `json:"word_progress"`
 	LyricEnabled        bool                 `json:"lyric_enabled"`
 	MenuBarLyricEnabled bool                 `json:"menu_bar_lyric_enabled,omitempty"`
+	MenuBarFixed        bool                 `json:"menu_bar_fixed,omitempty"`
+	MenuBarWidth        int                  `json:"menu_bar_width,omitempty"`
 	LyricLocked         bool                 `json:"lyric_locked"`
 	LyricWidth          int                  `json:"lyric_width"`
 	LyricFontSize       float32              `json:"lyric_font_size"`
@@ -266,6 +268,8 @@ type ControlRequest struct {
 	DeltaMs             int64                 `json:"delta_ms,omitempty"`
 	Locked              *bool                 `json:"locked,omitempty"`
 	Enabled             *bool                 `json:"enabled,omitempty"`
+	MenuBarFixed        *bool                 `json:"menu_bar_fixed,omitempty"`
+	MenuBarWidth        int                   `json:"menu_bar_width,omitempty"`
 	LyricWidth          int                   `json:"lyric_width,omitempty"`
 	LyricFontSize       float32               `json:"lyric_font_size,omitempty"`
 	LyricFontFamily     string                `json:"lyric_font_family,omitempty"`

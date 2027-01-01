@@ -15,7 +15,7 @@
 // ============================================================
 // Menu Bar Tray (NSStatusItem + NSMenu)
 // macOS 26 (Tahoe) safe: NEVER add custom NSView subviews to
-// statusItem.button — use native image + attributedTitle + menu.
+// statusItem.button — use the native template image and menu.
 // ============================================================
 
 @interface MFTrayTarget : NSObject
@@ -29,6 +29,8 @@
 @end
 
 static NSStatusItem *gStatusItem = nil;
+static NSImage *gTrayIcon = nil;
+static NSTimer *gLyricTimer = nil;
 static NSMenu *gTrayMenu = nil;
 static MFTrayTarget *gTrayTarget = nil;
 
@@ -91,6 +93,7 @@ void mf_tray_create(const uint8_t *icon_rgba, int icon_w, int icon_h) {
                 if (rgbaCopy) {
                     NSImage *img = mf_image_from_rgba((const uint8_t *)rgbaCopy.bytes, icon_w, icon_h, 18.0);
                     if (img) {
+                        gTrayIcon = img;
                         gStatusItem.button.image = img;
                     }
                 }
@@ -177,61 +180,74 @@ void mf_tray_update_menu(const char *track_label, int playing, int liked, int ha
     });
 }
 
-static NSString *mf_truncate_menubar_text(NSString *text, NSDictionary *attrs, CGFloat maxWidthPt) {
-    if (!text || text.length == 0) return @"";
-    NSSize sz = [text sizeWithAttributes:attrs];
-    if (sz.width <= maxWidthPt) return text;
-    // Binary search by composed character sequences to avoid splitting emoji/CJK surrogate pairs
-    NSString *ellipsis = @"…";
-    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
-    [text enumerateSubstringsInRange:NSMakeRange(0, text.length)
-                             options:NSStringEnumerationByComposedCharacterSequences
-                          usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) {
-        (void)sub; (void)er; (void)stop;
-        [ranges addObject:[NSValue valueWithRange:r]];
+// Keep a single template image so AppKit handles light/dark tint, selection
+// and click tracking. Only the text inside the viewport moves.
+static NSImage *mf_lyric_image(NSImage *icon, NSAttributedString *line, CGFloat width, CGFloat offset) {
+    CGFloat x = icon ? icon.size.width + 4 : 0;
+    NSSize size = NSMakeSize(x + width, 18);
+    CGFloat y = floor((size.height - line.size.height) / 2);
+    NSImage *image = [NSImage imageWithSize:size flipped:NO drawingHandler:^BOOL(NSRect rect) {
+        [icon drawAtPoint:NSZeroPoint fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1];
+        [NSGraphicsContext saveGraphicsState];
+        NSRectClip(NSMakeRect(x, 0, width, size.height));
+        [line drawAtPoint:NSMakePoint(x - offset, y)];
+        [NSGraphicsContext restoreGraphicsState];
+        return YES;
     }];
-    NSInteger lo = 0, hi = (NSInteger)ranges.count;
-    NSString *best = ellipsis;
-    while (lo <= hi) {
-        NSInteger mid = (lo + hi) / 2;
-        NSString *cand = ellipsis;
-        if (mid > 0) {
-            NSRange last = [ranges[(NSUInteger)(mid - 1)] rangeValue];
-            NSUInteger end = last.location + last.length;
-            cand = [[text substringToIndex:end] stringByAppendingString:ellipsis];
-        }
-        if ([cand sizeWithAttributes:attrs].width <= maxWidthPt) {
-            best = cand;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return best;
+    [image setTemplate:YES];
+    return image;
 }
 
-void mf_tray_update_lyric(const char *text, int show_lyric) {
-    NSString *nsText = text ? [NSString stringWithUTF8String:text] : @"";
+// Hold both ends briefly. Timed lines reveal the tail before the next cue.
+// Untimed titles scroll at a steady pace and repeat while playing.
+static CGFloat mf_lyric_offset(CGFloat overflow, double duration, double elapsed) {
+    if (overflow <= 0) return 0;
+    double hold = duration > 0 ? fmin(0.55, duration * 0.15) : 0.65;
+    double travel = duration > 0 ? duration - 2 * hold : overflow / 38.0;
+    if (duration <= 0) elapsed = fmod(elapsed, travel + 2 * hold);
+    return overflow * fmin(1, fmax(0, (elapsed - hold) / travel));
+}
+
+void mf_tray_update_lyric(const char *text, int show_lyric, int fixed, int width,
+                          double duration, double elapsed, int playing) {
+    NSString *clean = text ? [NSString stringWithUTF8String:text] : @"";
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
-            if (!gStatusItem || !gStatusItem.button) return;
-            NSString *clean = [nsText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (!show_lyric || clean.length == 0) {
-                gStatusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:@""];
-                gStatusItem.button.title = @"";
-                gStatusItem.button.imagePosition = NSImageOnly;
+            [gLyricTimer invalidate];
+            gLyricTimer = nil;
+            NSStatusBarButton *button = gStatusItem.button;
+            if (!button) return;
+            if (!show_lyric || (!fixed && !clean.length)) {
+                button.image = gTrayIcon;
+                [button setAccessibilityLabel:@"MusicFox"];
                 return;
             }
-            NSFont *font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
-            NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
-            ps.lineBreakMode = NSLineBreakByTruncatingTail;
-            NSDictionary *attrs = @{
-                NSFontAttributeName: font,
-                NSParagraphStyleAttributeName: ps,
-            };
-            NSString *shown = mf_truncate_menubar_text([@" " stringByAppendingString:clean], attrs, 210.0);
-            gStatusItem.button.attributedTitle = [[NSAttributedString alloc] initWithString:shown attributes:attrs];
-            gStatusItem.button.imagePosition = NSImageLeft;
+            NSAttributedString *line = [[NSAttributedString alloc] initWithString:clean ?: @"" attributes:@{
+                NSFontAttributeName: [NSFont systemFontOfSize:12 weight:NSFontWeightMedium],
+                NSForegroundColorAttributeName: NSColor.blackColor,
+            }];
+            CGFloat natural = ceil(line.size.width);
+            CGFloat viewport = fixed ? width : MIN(natural, width);
+            CGFloat overflow = natural - viewport;
+            [button setAccessibilityLabel:(clean.length ? clean : @"MusicFox")];
+            __block CGFloat offset = mf_lyric_offset(overflow, duration, elapsed);
+            button.image = mf_lyric_image(gTrayIcon, line, viewport, offset);
+            if (!playing || overflow <= 0 || (duration > 0 && offset >= overflow)) return;
+
+            double start = NSProcessInfo.processInfo.systemUptime - elapsed;
+            gLyricTimer = [NSTimer timerWithTimeInterval:1.0 / 30 repeats:YES block:^(NSTimer *timer) {
+                double t = NSProcessInfo.processInfo.systemUptime - start;
+                CGFloat next = mf_lyric_offset(overflow, duration, t);
+                if (next != offset) {
+                    offset = next;
+                    button.image = mf_lyric_image(gTrayIcon, line, viewport, offset);
+                }
+                if (duration > 0 && offset >= overflow) {
+                    [timer invalidate];
+                    gLyricTimer = nil;
+                }
+            }];
+            [[NSRunLoop mainRunLoop] addTimer:gLyricTimer forMode:NSRunLoopCommonModes];
         }
     });
 }
@@ -239,6 +255,9 @@ void mf_tray_update_lyric(const char *text, int show_lyric) {
 void mf_tray_destroy(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
+            [gLyricTimer invalidate];
+            gLyricTimer = nil;
+            gTrayIcon = nil;
             if (gStatusItem) {
                 [[NSStatusBar systemStatusBar] removeStatusItem:gStatusItem];
                 gStatusItem = nil;

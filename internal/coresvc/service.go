@@ -1024,6 +1024,14 @@ func (s *coreService) computeOverlayStateLocked(posMs int64, playing bool) (ov O
 	if activeLine >= 0 && activeLine < len(s.lyrics) {
 		cur := s.lyrics[activeLine]
 		line1 = cur.Text
+		ov.LineStartMs = cur.StartMs
+		ov.LineElapsedMs = posMs + s.cfg.Lyric.OffsetMs - cur.StartMs
+		ov.LineDurationMs = cur.EndMs - cur.StartMs
+		if activeLine+1 < len(s.lyrics) {
+			if gap := s.lyrics[activeLine+1].StartMs - cur.StartMs; gap > 0 && (ov.LineDurationMs <= 0 || gap < ov.LineDurationMs) {
+				ov.LineDurationMs = gap
+			}
+		}
 		if s.cfg.Lyric.DoubleLine {
 			if cur.Translation != "" {
 				line2 = cur.Translation
@@ -1038,14 +1046,10 @@ func (s *coreService) computeOverlayStateLocked(posMs int64, playing bool) (ov O
 		}
 	}
 
-	ov = OverlayState{
-		Line1:      line1,
-		Line2:      line2,
-		SweepRatio: sweep,
-		Locked:     s.cfg.Lyric.Locked,
-		DoubleLine: s.cfg.Lyric.DoubleLine,
-		Playing:    playing,
-	}
+	ov.Line1, ov.Line2 = line1, line2
+	ov.SweepRatio = sweep
+	ov.Locked, ov.DoubleLine = s.cfg.Lyric.Locked, s.cfg.Lyric.DoubleLine
+	ov.Playing = playing
 	return ov, activeLine, hasYRC
 }
 
@@ -1095,6 +1099,8 @@ func (s *coreService) buildSnapshotAndOverlay(lite bool) (protocol.PlayerSnapsho
 		WordProgress:        sweep,
 		LyricEnabled:        s.cfg.Lyric.Enabled,
 		MenuBarLyricEnabled: s.cfg.Lyric.MenuBarEnabled,
+		MenuBarFixed:        s.cfg.Lyric.MenuBarFixed,
+		MenuBarWidth:        s.cfg.Lyric.MenuBarWidth,
 		LyricLocked:         s.cfg.Lyric.Locked,
 		LyricWidth:          s.cfg.Lyric.Width,
 		LyricFontSize:       s.cfg.Lyric.FontSize,

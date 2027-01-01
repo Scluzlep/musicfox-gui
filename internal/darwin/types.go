@@ -29,12 +29,15 @@ type ActionCallbacks struct {
 }
 
 type OverlayState struct {
-	Line1      string
-	Line2      string
-	SweepRatio float64
-	Locked     bool
-	DoubleLine bool
-	Playing    bool
+	LineStartMs    int64
+	LineElapsedMs  int64
+	LineDurationMs int64
+	Line1          string
+	Line2          string
+	SweepRatio     float64
+	Locked         bool
+	DoubleLine     bool
+	Playing        bool
 }
 
 type MiniTrackItem struct {

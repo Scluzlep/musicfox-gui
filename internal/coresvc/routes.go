@@ -790,6 +790,12 @@ func (s *coreService) handleControl(req protocol.ControlRequest) error {
 		s.broadcastSnapshot()
 	case "set_lyric_style":
 		s.mu.Lock()
+		if req.MenuBarFixed != nil {
+			s.cfg.Lyric.MenuBarFixed = *req.MenuBarFixed
+		}
+		if req.MenuBarWidth > 0 {
+			s.cfg.Lyric.MenuBarWidth = req.MenuBarWidth
+		}
 		if req.LyricWidth > 0 {
 			s.cfg.Lyric.Width = req.LyricWidth
 		}

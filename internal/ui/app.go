@@ -548,6 +548,13 @@ type App struct {
 	qualityClicks       []widget.Clickable
 	btnSetEnabled   widget.Clickable
 	btnSetMenuBar   widget.Clickable
+
+ btnMenuAuto widget.Clickable
+ btnMenuFixed widget.Clickable
+ btnMenuApply widget.Clickable
+    menuWidthEditor widget.Editor
+    lastMenuWidth int
+
 	btnSetLock      widget.Clickable
 	btnSetDouble    widget.Clickable
 	btnSetTriple    widget.Clickable
@@ -981,6 +988,8 @@ func Run(client *protocol.Client) {
 				PlayMode:            cfg.PlayMode,
 				LyricEnabled:        cfg.Lyric.Enabled,
 				MenuBarLyricEnabled: cfg.Lyric.MenuBarEnabled,
+				MenuBarFixed:        cfg.Lyric.MenuBarFixed,
+				MenuBarWidth:        cfg.Lyric.MenuBarWidth,
 				LyricLocked:         cfg.Lyric.Locked,
 				LyricWidth:          cfg.Lyric.Width,
 				LyricFontSize:       cfg.Lyric.FontSize,
@@ -1036,6 +1045,9 @@ func Run(client *protocol.Client) {
 		a.cacheDirEditor.Submit = true
 		a.cacheMaxEditor.SingleLine = true
 		a.cacheMaxEditor.Submit = true
+		a.menuWidthEditor.SingleLine = true
+		a.menuWidthEditor.Submit = true
+		a.menuWidthEditor.Filter = "0123456789"
 		a.lyricColorEditor.SingleLine = true
 		a.lyricColorEditor.Submit = true
 		a.fontSearchEditor.SingleLine = true
@@ -1638,6 +1650,7 @@ func (a *App) isAnyEditorFocused(gtx layout.Context) bool {
 		gtx.Focused(&a.cloudSearchEditor) ||
 		gtx.Focused(&a.cacheDirEditor) ||
 		gtx.Focused(&a.cacheMaxEditor) ||
+		gtx.Focused(&a.menuWidthEditor) ||
 		gtx.Focused(&a.lyricColorEditor) ||
 		gtx.Focused(&a.accentHexEditor) ||
 		gtx.Focused(&a.fontSearchEditor) ||
@@ -2575,6 +2588,7 @@ func snapshotStructuralChanged(a, b protocol.PlayerSnapshot) bool {
 		len(a.Lyrics) != len(b.Lyrics) ||
 		a.LyricEnabled != b.LyricEnabled ||
 		a.MenuBarLyricEnabled != b.MenuBarLyricEnabled ||
+		a.MenuBarFixed != b.MenuBarFixed || a.MenuBarWidth != b.MenuBarWidth ||
 		a.LyricLocked != b.LyricLocked ||
 		a.LyricWidth != b.LyricWidth ||
 		math.Abs(float64(a.LyricFontSize-b.LyricFontSize)) > 0.1 ||

@@ -6150,6 +6150,64 @@ var (
 	}
 )
 
+func (a *App) menuBarWidthRow(gtx layout.Context, pal ThemePalette, snap protocol.PlayerSnapshot) layout.Dimensions {
+	width := snap.MenuBarWidth
+	if width == 0 {
+		width = config.DefaultMenuBarWidth
+	}
+	if a.lastMenuWidth != width {
+		a.menuWidthEditor.SetText(strconv.Itoa(width))
+		a.lastMenuWidth = width
+	}
+	apply := func() {
+		n, err := strconv.Atoi(a.menuWidthEditor.Text())
+		if err != nil || n < config.MinMenuBarWidth || n > config.MaxMenuBarWidth {
+			a.setError(fmt.Sprintf("菜单栏歌词宽度请输入 %d–%d 之间的整数（pt）", config.MinMenuBarWidth, config.MaxMenuBarWidth))
+			return
+		}
+		fixed := true
+		a.sendControl(protocol.ControlRequest{Action: "set_lyric_style", MenuBarFixed: &fixed, MenuBarWidth: n})
+	}
+	for {
+		ev, ok := a.menuWidthEditor.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, ok := ev.(widget.SubmitEvent); ok {
+			apply()
+		}
+	}
+	return a.settingsRow(gtx, pal, "菜单栏歌词宽度", func(gtx layout.Context) layout.Dimensions {
+		return a.layoutWrappedRow(gtx, 6, 6, 5, func(gtx layout.Context, i int) layout.Dimensions {
+			switch i {
+			case 0:
+				return a.segOptionButton(gtx, pal, &a.btnMenuAuto, "自适应", !snap.MenuBarFixed, func() {
+					fixed := false
+					a.sendControl(protocol.ControlRequest{Action: "set_lyric_style", MenuBarFixed: &fixed})
+				})
+			case 1:
+				return a.segOptionButton(gtx, pal, &a.btnMenuFixed, "固定", snap.MenuBarFixed, apply)
+			case 2:
+				w := min(gtx.Dp(72), gtx.Constraints.Max.X)
+				gtx.Constraints.Min.X, gtx.Constraints.Max.X = w, w
+				return drawBox(gtx, gtx.Dp(8), pal.InputBg, pal.Border, 1, true, func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: 6, Bottom: 6, Left: 10, Right: 10}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						ed := material.Editor(a.th, &a.menuWidthEditor, strconv.Itoa(config.DefaultMenuBarWidth))
+						ed.TextSize, ed.Color, ed.HintColor = 13, pal.Text, pal.Muted
+						return ed.Layout(gtx)
+					})
+				})
+			case 3:
+				lbl := material.Label(a.th, 13, "pt")
+				lbl.Color = pal.Muted
+				return lbl.Layout(gtx)
+			default:
+				return a.pillButton(gtx, pal, &a.btnMenuApply, "应用", false, apply)
+			}
+		})
+	})
+}
+
 func (a *App) layoutDesktopLyricSettingsCard(gtx layout.Context, v frameView) layout.Dimensions {
 	snap := v.snap
 	curSize := snap.LyricFontSize
@@ -6264,6 +6322,14 @@ func (a *App) layoutDesktopLyricSettingsCard(gtx layout.Context, v frameView) la
 					}
 				})
 			}),
+		}
+		if isDarwin {
+			rows = append(rows, layout.Rigid(layout.Spacer{Height: 12}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return a.menuBarWidthRow(gtx, v.pal, snap)
+				}))
+		}
+		rows = append(rows,
 			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return a.settingsRow(gtx, v.pal, "偏移", func(gtx layout.Context) layout.Dimensions {
@@ -6326,7 +6392,7 @@ func (a *App) layoutDesktopLyricSettingsCard(gtx layout.Context, v frameView) la
 					})
 				})
 			}),
-		}
+		)
 		if runtime.GOOS != "android" {
 			rows = append(rows,
 				layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
