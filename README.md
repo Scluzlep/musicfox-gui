@@ -1,6 +1,12 @@
-# MusicFox v3.2.1
+# MusicFox v3.2.2
 
 零 Chromium / 零 WebView2 / 原生 Go 架构的网易云音乐客户端与首行贴顶桌面歌词，全面支持 **Windows (`amd64`)**、**Linux (`amd64` / `arm64`)**、**macOS (`arm64` / `amd64`)** 与 **Android Phone & Pad (`arm64-v8a` / `armeabi-v7a` / `x86` / `x86_64`)** 四端发布。
+
+## v3.2.2 更新
+
+- 在「设置 → 常规与主题 → 硬件加速」选择「关闭」，点击「重启界面」后，主窗口使用 Core Graphics 在 CPU 上绘制。设置页会显示当前使用的 CPU 或 Metal 模式。软件绘制可能增加 CPU 占用。
+- 调整 Adreno / UniXNU 上的 Metal 呈现方式，进出原生全屏后重新同步图层并重绘。若唤出菜单栏时仍闪回旧帧，可切换到 CPU 模式对照。
+- 保留 macOS 原生全屏和系统安全区。部分显示器顶部仍会显示黑色区域。
 
 ## v3.2.1 更新
 
